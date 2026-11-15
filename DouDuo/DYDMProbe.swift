@@ -1,25 +1,26 @@
 import Foundation
-#if DEBUG
 import WebKit
 import SwiftUI
 
-/// DEBUG-only DM activity probe. Disabled unless Xcode's Run scheme sets
-/// `DOUDUO_DM_PROBE` to `1`. A home-screen launch does not receive scheme
-/// environment variables, so the probe stays off.
+/// Foreground DM monitoring. Off unless the user turns on in-app notifications.
 enum DYDMProbe {
-    static var enabled: Bool {
-        ProcessInfo.processInfo.environment["DOUDUO_DM_PROBE"] == "1" && !DYMessageFixture.enabled
-    }
-
-    /// Separate from probe, banner, and sender. Off unless this exact variable is `1`.
-    /// The shape probe reports JavaScript type codes only. It does not copy message values.
+    static var enabled: Bool { DYDMNotificationSettings.notificationsOn && !blocksFixture }
+    /// Direct opening uses the same user switch. It does not reveal sender identity.
+    static var directEnabled: Bool { enabled }
+    #if DEBUG
+    /// Development-only. Release builds never report message shape.
     static var shapeEnabled: Bool {
         enabled && ProcessInfo.processInfo.environment["DOUDUO_DM_SHAPE"] == "1"
     }
-
-    /// Off unless this exact variable is `1`. Banner taps then keep the Messages list.
-    static var directEnabled: Bool {
-        enabled && ProcessInfo.processInfo.environment["DOUDUO_DM_DIRECT_CHAT"] == "1"
+    #else
+    static var shapeEnabled: Bool { false }
+    #endif
+    static var blocksFixture: Bool {
+        #if DEBUG
+        DYMessageFixture.enabled
+        #else
+        false
+        #endif
     }
 }
 
@@ -849,7 +850,7 @@ final class DYChatWebSession {
         started = true
         getrusage(RUSAGE_SELF, &cpuMark)
         cpuAt = Date()
-        DYLiveModel.log("DDDM start gate=env")
+        DYLiveModel.log("DDDM start gate=setting")
         loop = Task { @MainActor in
             while !Task.isCancelled {
                 await DYChatWebSession.shared.tick()
@@ -858,7 +859,39 @@ final class DYChatWebSession {
         }
     }
 
+    func setMonitoring(_ on: Bool) {
+        guard on, DYDMProbe.enabled else {
+            stopMonitoring()
+            return
+        }
+        startIfNeeded()
+        Task { await armExistingWeb() }
+    }
+
+    private func stopMonitoring() {
+        loop?.cancel()
+        loop = nil
+        started = false
+        pendingRoute = nil
+        expectingRouteSeq = nil
+        DYDMBannerCenter.shared.cancelDirect()
+        DYDMBannerCenter.shared.dismiss()
+        guard let web = DYMessageCache.shared.chatModel.web else { return }
+        Task { @MainActor in
+            _ = try? await web.evaluateJavaScript("""
+            if (window.__ddDMObserver) { window.__ddDMObserver.disconnect(); window.__ddDMObserver = null; }
+            window.__ddDMWatchRoot = null; window.__ddDMDirect = 0; window.__ddDMShape = 0; true
+            """)
+        }
+    }
+
+    private func armExistingWeb() async {
+        guard DYDMProbe.enabled, let web = DYMessageCache.shared.chatModel.web else { return }
+        _ = try? await web.evaluateJavaScript(DYDMProbeScript.install + " window.__ddDMDirect = 1; if (window.__ddDMWatch) window.__ddDMWatch();")
+    }
+
     private func tick() async {
+        guard DYDMProbe.enabled else { return }
         ticks += 1
         let cache = DYMessageCache.shared
         if !settled || ticks % 15 == 0 {
@@ -1147,4 +1180,3 @@ struct DYChatProbeSurface: UIViewRepresentable {
         func unbind(_ view: UIView) { DYChatWebSession.shared.detachMessages(view) }
     }
 }
-#endif

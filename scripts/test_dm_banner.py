@@ -12,10 +12,11 @@ probe = (root / "DouDuo/DYDMProbe.swift").read_text()
 start = banner.index("// BEGIN DYDMBannerPolicy\n")
 end = banner.index("// END DYDMBannerPolicy\n", start)
 policy = banner[start:end].replace("// BEGIN DYDMBannerPolicy\n", "").replace("// END DYDMBannerPolicy\n", "")
-assert "DOUDUO_DM_PROBE" in banner and "DOUDUO_DM_BANNER" in banner
-assert "DOUDUO_DM_SENDER" in banner
-assert 'environment["DOUDUO_DM_SENDER"] == "1"' in banner
-assert banner.strip().startswith("import Foundation\n#if DEBUG")
+assert "doudou.dm.notify.v1" in banner and "doudou.dm.detail.v1" in banner
+assert "DOUDUO_DM_SENDER" not in banner and "DOUDUO_DM_BANNER" not in banner
+assert "DOUDUO_DM_SHAPE" not in banner
+shape_at = probe.index("DOUDUO_DM_SHAPE")
+assert "#if DEBUG" in probe[max(0, shape_at - 240):shape_at]
 assert "noteIncoming" in probe
 assert probe.index("DDDM event class=") < probe.index("noteIncoming")
 assert probe.split("case .diagnostic")[1].split("case .event")[0].count("noteIncoming") == 0
@@ -40,7 +41,7 @@ func input(
 let off = DYDMBannerPolicy.decide(input(banner: false))
 precondition(off == .ignore, "banner switch defaults to off")
 precondition(DYDMBannerPolicy.decide(input(probe: false)) == .ignore, "probe alone is not implied")
-precondition(DYDMBannerPolicy.decide(input(release: true)) == .ignore, "release stays off")
+precondition(DYDMBannerPolicy.decide(input(release: true)) == .present, "a release build still follows the user switch")
 precondition(DYDMBannerPolicy.decide(input()) == .present, "both switches present one banner")
 precondition(DYDMBannerPolicy.decide(input(incoming: 0)) == .ignore, "outgoing and other activity stay quiet")
 precondition(DYDMBannerPolicy.decide(input(baseline: true)) == .ignore)
@@ -123,6 +124,26 @@ route.apply(keep: false, routeID: "conv-a")
 route.cancel()
 precondition(route.route == nil && route.claim(generation: 3, epoch: 2, enabled: true) == nil, "logout clears the route before a tap")
 precondition(DYDMRouteState.normalized(" conversation") == nil)
+let store = UserDefaults(suiteName: "dm-settings-test")!
+store.removePersistentDomain(forName: "dm-settings-test")
+precondition(DYDMNotificationSettings.notifications(in: store) == false && DYDMNotificationSettings.showsDetail(in: store) == false, "a fresh install leaves both settings off")
+store.set(true, forKey: DYDMNotificationSettings.detailKey)
+precondition(DYDMNotificationSettings.showsDetail(in: store) == false, "names stay hidden while notifications are off")
+store.set(true, forKey: DYDMNotificationSettings.notifyKey)
+precondition(DYDMNotificationSettings.notifications(in: store) && DYDMNotificationSettings.showsDetail(in: store))
+store.set(false, forKey: DYDMNotificationSettings.detailKey)
+precondition(DYDMNotificationSettings.notifications(in: store) && DYDMNotificationSettings.showsDetail(in: store) == false)
+var named = DYDMBannerPresentation()
+precondition(named.receive(present, first) == 1 && named.title == "甲" && named.enriched)
+named.concealIdentity()
+precondition(named.visible && named.title == "有新消息" && !named.enriched && named.events == 1, "turning off names clears the visible banner immediately")
+precondition(named.receive(refresh, first) == 2 && named.title == "甲", "a later event can show the name again while the banner is visible")
+named.concealIdentity()
+precondition(named.receive(refresh, generic) != nil && named.title == "有新消息" && !named.enriched)
+var kept = DYDMRouteState()
+kept.apply(keep: false, routeID: "conv-a")
+named.concealIdentity()
+precondition(kept.route == "conv-a", "anonymous mode keeps the direct route")
 precondition(DYDMDirectCommit.accept(opened: true, allowed: true))
 precondition(DYDMDirectCommit.accept(opened: true, allowed: false) == false, "a finished click is discarded after cancel")
 precondition(DYDMDirectCommit.undo(opened: true, allowed: false), "a finished click restores the list after cancel")

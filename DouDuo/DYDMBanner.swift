@@ -1,23 +1,33 @@
 import Foundation
-#if DEBUG
 import SwiftUI
 import UIKit
 import WebKit
 
-/// DEBUG-only. Both the probe and this switch must be set. A normal launch leaves the banner off.
+/// User setting for the foreground banner. Off until the person opts in.
 enum DYDMBannerGate {
-    static var enabled: Bool {
-        ProcessInfo.processInfo.environment["DOUDUO_DM_PROBE"] == "1"
-            && ProcessInfo.processInfo.environment["DOUDUO_DM_BANNER"] == "1"
-            && !DYMessageFixture.enabled
-    }
+    static var enabled: Bool { DYDMProbe.enabled }
 }
 
 enum DYDMSenderGate {
-    static var enabled: Bool { DYDMBannerGate.enabled && ProcessInfo.processInfo.environment["DOUDUO_DM_SENDER"] == "1" }
+    static var enabled: Bool { DYDMNotificationSettings.showsDetail && !DYDMProbe.blocksFixture }
 }
 
 // BEGIN DYDMBannerPolicy
+enum DYDMNotificationSettings {
+    static let notifyKey = "doudou.dm.notify.v1"
+    static let detailKey = "doudou.dm.detail.v1"
+
+    static func notifications(in store: UserDefaults) -> Bool { store.bool(forKey: notifyKey) }
+
+    /// Names and avatars require the notification switch as well.
+    static func showsDetail(in store: UserDefaults) -> Bool {
+        notifications(in: store) && store.bool(forKey: detailKey)
+    }
+
+    static var notificationsOn: Bool { notifications(in: .standard) }
+    static var showsDetail: Bool { showsDetail(in: .standard) }
+}
+
 enum DYDMBannerPolicy {
     struct Input: Equatable {
         var probeEnabled: Bool
@@ -46,7 +56,7 @@ enum DYDMBannerPolicy {
     }
 
     static func decide(_ input: Input) -> Decision {
-        if input.releaseBuild || !input.probeEnabled || !input.bannerEnabled { return .ignore }
+        if !input.probeEnabled || !input.bannerEnabled { return .ignore }
         if input.diagnosticOnly || input.baseline || input.incoming <= 0 { return .ignore }
         if !input.hasSession { return .suppress("session") }
         if !input.appActive { return .suppress("inactive") }
@@ -92,7 +102,7 @@ enum DYDMBannerPolicy {
 }
 
 struct DYDMBannerPresentation: Equatable {
-    static let genericTitle = "DouDou · 私信"
+    static let genericTitle = "有新消息"
     static let singleMessage = "你有新的私信活动"
     static let manyMessage = "有多条新的私信活动"
 
@@ -154,6 +164,11 @@ struct DYDMBannerPresentation: Equatable {
         events = 0
         title = Self.genericTitle
         message = Self.singleMessage
+        enriched = false
+    }
+
+    mutating func concealIdentity() {
+        title = Self.genericTitle
         enriched = false
     }
 }
@@ -233,7 +248,13 @@ final class DYDMBannerCenter: ObservableObject {
         let decision = DYDMBannerPolicy.decide(DYDMBannerPolicy.Input(
             probeEnabled: DYDMProbe.enabled,
             bannerEnabled: DYDMBannerGate.enabled,
-            releaseBuild: false,
+            releaseBuild: {
+                #if DEBUG
+                false
+                #else
+                true
+                #endif
+            }(),
             incoming: 1,
             baseline: false,
             diagnosticOnly: false,
@@ -267,6 +288,14 @@ final class DYDMBannerCenter: ObservableObject {
         display = nil
         pulse = presentation.pulse
         routes.apply(keep: false, routeID: nil)
+    }
+
+    func concealIdentity() {
+        presentation.concealIdentity()
+        guard var shown = display else { return }
+        shown.title = presentation.title
+        shown.avatarURL = nil
+        display = shown
     }
 
     func replaceRoute(_ id: String?) {
@@ -321,12 +350,14 @@ struct DYDMBannerModifier: ViewModifier {
     @ObservedObject private var cache = DYMessageCache.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(DYDMNotificationSettings.notifyKey) private var notifications = false
+    @AppStorage(DYDMNotificationSettings.detailKey) private var showDetail = false
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
             if DYDMBannerGate.enabled, center.visible, !messagesVisible {
                 DYDMBannerCard(
-                    title: center.display?.title ?? "DouDou · 私信",
+                    title: center.display?.title ?? DYDMBannerPresentation.genericTitle,
                     message: center.display?.message ?? "你有新的私信活动",
                     avatar: center.display?.avatarURL.flatMap { ImageCache.shared.memoryCached($0) },
                     reduceMotion: reduceMotion
@@ -353,6 +384,17 @@ struct DYDMBannerModifier: ViewModifier {
             center.cancelDirect()
             center.dismiss()
         }
+        .onChange(of: notifications) { _, on in
+            if !on {
+                center.cancelDirect()
+                center.dismiss()
+            }
+            DYChatWebSession.shared.setMonitoring(on)
+        }
+        .onChange(of: showDetail) { _, on in
+            if !on || !notifications { center.concealIdentity() }
+        }
+        .onAppear { DYChatWebSession.shared.setMonitoring(notifications) }
     }
 }
 
@@ -462,7 +504,7 @@ enum DYDMDirectOpen {
 }
 
 struct DYDMBannerCard: View {
-    var title: String = "DouDou · 私信"
+    var title: String = DYDMBannerPresentation.genericTitle
     var message: String = "你有新的私信活动"
     var avatar: UIImage? = nil
     var reduceMotion: Bool
@@ -504,7 +546,7 @@ struct DYDMBannerCard: View {
         .buttonStyle(.plain)
         .foregroundStyle(.white)
         .accessibilityIdentifier("douyin.dm.banner")
-        .accessibilityLabel(title == "DouDou · 私信" ? "DouDou，私信" : title)
+        .accessibilityLabel(title)
         .accessibilityValue(message)
         .accessibilityHint("打开消息")
         .accessibilityAddTraits(.isButton)
@@ -522,4 +564,15 @@ struct DYDMBannerCard: View {
     }
     .preferredColorScheme(.dark)
 }
-#endif
+
+struct DYDMMonitorHost: View {
+    @AppStorage(DYDMNotificationSettings.notifyKey) private var notifications = false
+    var body: some View {
+        if notifications && !DYDMProbe.blocksFixture {
+            DYChatWebParkHost()
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
