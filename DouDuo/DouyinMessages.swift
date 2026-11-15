@@ -151,6 +151,13 @@ final class DYMessageCache: ObservableObject {
                 DYLiveModel.log("DDMSGCACHE schema v<2 → pages cleared")
             }
             snapshot = cached; lastSavedData = data
+            // 旧版写进缓存的 ddimg:// 头像还原成原地址：原生列表加载不了 ddimg，那 20 个好友头像就是这么空的
+            var repaired = 0
+            for i in snapshot.conversations.indices {
+                let fixed = DYChatImageCache.originalURL(snapshot.conversations[i].avatar)
+                if fixed != snapshot.conversations[i].avatar { snapshot.conversations[i].avatar = fixed; repaired += 1 }
+            }
+            if repaired > 0 { lastSavedData = nil; save(); DYLiveModel.log("DDMSGCACHE repaired ddimg avatars=\(repaired)") }
         }
         selectedChat = nil; strangerRows = []; strangerUnread = nil; unfollowedRows = []
         follow = snapshot.follow ?? [:]; followChecked = []
@@ -238,7 +245,8 @@ final class DYMessageCache: ObservableObject {
 struct DYConversationRow: Identifiable, Codable, Equatable {
     let id: String
     let name: String
-    let avatar: String?
+    /// var：网页图片缓存改写过的 ddimg:// 地址要还原成原地址（见 DYChatImageCache.originalURL）
+    var avatar: String?
     let preview: String
     let time: String
     let badge: String
@@ -417,6 +425,8 @@ struct DYMessagesScreen: View {
     @State private var navigation = DYMessageNavigation()
     @State private var visitedRoutes: Set<DYMsgRoute> = []
     @State private var openingChat: String?
+    /// 网页 DOM 真的切到这条会话了没有：没切之前用原生遮罩盖住，避免闪一下会话列表
+    @State private var chatDOMReady = true
     @State private var sidebarVisible = false
     @AppStorage("douyin_message_sidebar_fraction_v1") private var sidebarFraction = 0.36
     @State private var sidebarWidth: CGFloat = 320
@@ -602,14 +612,24 @@ struct DYMessagesScreen: View {
                         do {
                             let item = try await self.bridge.awemeDetail(id)
                             self.videoPlay = DYMessagePlay(item: item)
-                            DYLiveModel.log("DDMSGVIDEO jump \(id)")
+                            DYLiveModel.log("DDMSGVIDEO jump \(id) kind=\(item.images.isEmpty ? "video" : "gallery\(item.images.count)")")
                         } catch {
                             DYLiveModel.log("DDMSGVIDEO detail fail \(id): \(error.localizedDescription)")
                         }
                     }
                 case "video-miss":
-                    // 抽不到 aweme_id 时回传卡片 HTML，用来迭代选择器
-                    DYLiveModel.log("DDVIDEOTAP miss " + String((obj["html"] as? String ?? "").prefix(500)))
+                    // 抽不到 aweme_id 时回传卡片线索（类名 / 图片数 / 链接 / payload 类型 / HTML 片段），用来迭代选择器
+                    let cls = obj["classes"] as? String ?? "-"
+                    let imgs = (obj["images"] as? NSNumber)?.intValue ?? -1
+                    let hrefs = (obj["hrefs"] as? [String])?.joined(separator: " ") ?? "-"
+                    let awe = obj["aweType"] as? String ?? "-"
+                    let keys = obj["keys"] as? String ?? "-"
+                    let iid = obj["itemId"] as? String ?? "-"
+                    DYLiveModel.log("DDVIDEOTAP miss cls=\(cls) img=\(imgs) awe=\(awe) id=\(iid) hrefs=\(hrefs) keys=\(keys)")
+                    let chain = obj["chain"] as? String ?? "-"
+                    let err = obj["err"] as? String ?? "-"
+                    DYLiveModel.log("DDVIDEOTAP chain=\(chain) err=\(err)")
+                    DYLiveModel.log("DDVIDEOTAP html " + String((obj["html"] as? String ?? "").prefix(400)))
                 case "video-probe":
                     let classes = (obj["classes"] as? [String]) ?? []
                     DYLiveModel.log("DDVIDEOPROBE " + classes.joined(separator: " | "))
@@ -619,8 +639,9 @@ struct DYMessagesScreen: View {
             }
         }
         .fullScreenCover(item: $videoPlay) { p in
+            // 信息里点开的分享视频：一关掉就把它的声音彻底收掉（见 DYListPlayer.hardStopOnDismiss）
             DYListPlayer(bridge: bridge, title: p.item.desc.isEmpty ? "视频" : p.item.desc,
-                         items: [p.item], start: 0, onAuthor: { _ in })
+                         items: [p.item], start: 0, onAuthor: { _ in }, hardStopOnDismiss: true)
         }
         .sheet(item: $chatAuthor) { author in
             NavigationStack {
@@ -731,7 +752,11 @@ struct DYMessagesScreen: View {
                     .accessibilityHidden(!navigation.hasDetail)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-            .onChange(of: geo.size, initial: true) { _, value in messageSize = value }
+            .onChange(of: geo.size, initial: true) { _, value in
+                messageSize = value
+                // 记住真实尺寸：下次关闭信息页时网页按这个尺寸留在后台，回来不用整页重排
+                DYChatWebSession.shared.noteMessagesSize(value)
+            }
         }
         .clipped()
         .modifier(DYEdgeSwipeBack(action: backFromMessage))
@@ -873,85 +898,81 @@ struct DYMessagesScreen: View {
         guard let web = chatModel.web else { return }
         let account = DYMessageCache.shared.accountScope
         guard !account.isEmpty else { return }
-        do {
-            _ = try? await web.callAsyncJavaScript("window.__ddAccountScope = scope;", arguments: ["scope": account], contentWorld: .page)
-            guard let result = try await web.evaluateJavaScript(Self.conversationsJS) as? String,
-                  let data = result.data(using: .utf8) else { return }
-            let delta = try JSONDecoder().decode(ConversationDelta.self, from: data)
-            guard DYMessageCache.shared.accountScope == account else { return }
-            if delta.items.isEmpty {
-                if conversations.isEmpty && delta.visible == 0 {
-                    let text = (try? await web.evaluateJavaScript("document.body.innerText")) as? String ?? ""
-                    chatStatus = text.contains("验证码登录") ? "私信需要登录，请使用网页版 / 登录" : "正在加载会话；如无记录可稍后重试"
-                } else {
-                    chatStatus = ""
-                }
-                _ = try? await web.callAsyncJavaScript(Self.conversationsAckJS, arguments: ["revision": delta.revision], contentWorld: .page)
-                return
-            }
-            let oldRows = Dictionary(conversations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            let capturedAt = Date().timeIntervalSince1970
-            let rows = delta.items.map { row -> DYConversationRow in
-                var next = row
-                if let old = oldRows[row.id], old.time == row.time, old.preview == row.preview {
-                    next.observedAt = old.observedAt ?? capturedAt
-                } else { next.observedAt = capturedAt }
-                return next
-            }
-            let updated = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            if let selected = cache.selectedChat, let row = updated[selected.id], row != selected {
+        // 读取与合并都交给 DYConversationSync：后台预热和消息页用的是同一套逻辑
+        let outcome = await DYConversationSync.read(web: web, account: account)
+        guard DYMessageCache.shared.accountScope == account else { return }
+        if let status = outcome.status { chatStatus = status }
+        if !outcome.rows.isEmpty {
+            if conversations != outcome.rows { conversations = outcome.rows }
+            if let selected = cache.selectedChat,
+               let row = outcome.rows.first(where: { $0.id == selected.id }), row != selected {
                 cache.selectedChat = row
             }
-            let existing = Set(conversations.map(\.id))
-            // 按最后消息时间倒序：有新信息的朋友排最上面
-            let merged = (rows.filter { !existing.contains($0.id) } + conversations.map { updated[$0.id] ?? $0 })
-                .sorted(by: DYConversationRow.byTimeDesc)
-            cache.reconcileHiddenConversations(merged)
-            if merged != conversations {
-                conversations = merged
-                DYMessageCache.shared.snapshot.conversations = merged
-                DYMessageCache.shared.save()
-            }
-            // 合并成功才推进网页差异基线；失败或换账号时下次仍会重发这些行。
-            _ = try? await web.callAsyncJavaScript(Self.conversationsAckJS, arguments: ["revision": delta.revision], contentWorld: .page)
-            DYMessageCache.shared.retainChat()
             chatStatus = ""
-            await cache.resolveFollow(conversations.compactMap { $0.kind == 1 ? $0.sec : nil })
             let unfollowed = unfollowedConversations
             if unfollowed != cache.unfollowedRows { cache.unfollowedRows = unfollowed }
-        } catch {
-            chatStatus = "私信加载失败，请稍后重试"
         }
     }
 
     private func openConversation(_ row: DYConversationRow) async {
         guard openingChat == nil else { return }
-        #if DEBUG
         let started = Date()
-        defer { DYLiveModel.log("DDCHAT_TIMING open_ms=\(Int(Date().timeIntervalSince(started) * 1000))") }
-        #endif
         openingChat = row.id
         defer { openingChat = nil }
         guard !composer.working else { return }
-        guard let web = chatModel.web else { return }
+        guard let web = chatModel.web else {
+            chatStatus = "私信页面还没准备好，请稍后再试"
+            DYLiveModel.log("DDCHAT open miss no-web")
+            return
+        }
+        // 乐观跳转：点下就进聊天界面（原生表头 + 转圈），DOM 切换在后台完成。
+        // 以前要等网页 DOM 切完才跳，那段时间就是老板说的「点了要等很久」。
+        chatDOMReady = false
+        cache.selectedChat = row
+        navigation.openChat(row.id, from: nil)
         var result = await DYChatOpener.open(row, web: web)
         if case .notReady = result {
-            try? await Task.sleep(for: .milliseconds(1500))
+            try? await Task.sleep(for: .milliseconds(1200))
             result = await DYChatOpener.open(row, web: web)
         }
         switch result {
         case .opened:
             openedFromShare = false
-            cache.selectedChat = row
-            DYLiveModel.log("DDCHAT open stranger=\(row.stranger)")
-            navigation.openChat(row.id, from: nil)
+            // 揭开前把所有「之后才会定」的布局一次定好（仍在黑底转圈后面做）：
+            //   ① 原生输入框接管：隐藏网页输入框、定高度和底部留白（以前要等 1s 轮询才做 → 输入框跳）
+            //   ② 顶部留白（原生表头高度）（以前默认 72，轮询后改成真实值 → 消息整体下移）
+            //   ③ 等列表和输入框位置不再变
+            let t1 = Date()
+            composer.setAccountScope(cache.accountScope)
+            await composer.refresh(web: web, id: row.id)
+            _ = await DYChatWebBridge.snapshot(web, headerInset: messageTopInset + 72)
+            let settled = await DYChatOpener.settle(web)
+            guard navigation.chatID == row.id else { return }
+            chatDOMReady = true
+            DYLiveModel.log("DDCHAT open stranger=\(row.stranger) ms=\(Int(Date().timeIntervalSince(started) * 1000)) prep_ms=\(Int(Date().timeIntervalSince(t1) * 1000)) settle=\(settled.frames)f/\(settled.ms)ms composer=\(composer.isConnected(to: row.id))")
+            Task { [weak web] in
+                guard let web else { return }
+                let shifts = await DYChatOpener.measureShifts(web)
+                DYLiveModel.log("DDCHAT_SHIFT id=\(row.id.suffix(6)) after_reveal=\(shifts)")
+            }
         case .notReady:
             chatStatus = "私信页面还没加载好，请稍后重试"
             DYLiveModel.log("DDCHAT open miss dom-not-ready")
+            rollbackOpen()
         case .notFound:
             chatStatus = "会话位置已变化，正在刷新，请再点一次"
+            DYLiveModel.log("DDCHAT open miss not-found")
+            rollbackOpen()
             await readConversations()
         }
+    }
+
+    /// 打开失败退回列表（乐观跳转的反向操作），别把人留在空白的聊天页
+    private func rollbackOpen() {
+        chatDOMReady = true
+        _ = navigation.back()
+        cache.selectedChat = nil
+        restoreConversationList()
     }
 
     private func openSharedConversation(_ receipt: DYForwardReceipt) async {
@@ -1006,6 +1027,7 @@ struct DYMessagesScreen: View {
 
     private func restoreConversationList() {
         // Native cached rows are available immediately; web cleanup is serialized below.
+        chatDOMReady = true
         let wasStranger = cache.selectedChat?.stranger == true
         cache.selectedChat = nil
         chatModel.web?.endEditing(true)
@@ -1077,7 +1099,17 @@ struct DYMessagesScreen: View {
         ZStack(alignment: .topLeading) {
             Color.black
             chatWeb
+                .opacity(chatDOMReady ? 1 : 0)
                 .accessibilityIdentifier("douyin.messages.chat.detail")
+            if !chatDOMReady, navigation.isChat {
+                // 打开会话期间：原生黑底 + 转圈，不露网页的会话列表
+                ZStack {
+                    Color.black
+                    ProgressView().tint(.white)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(true)
+            }
             if navigation.isChat, let row = selectedChat {
                 let author: DYAweme.Author? = row.kind == 1 && !(row.sec ?? "").isEmpty
                     ? .init(name: row.name, avatar: row.avatar, secUid: row.sec) : nil
@@ -1098,7 +1130,7 @@ struct DYMessagesScreen: View {
 
     /// 陌生人聚合项展开后，进第一屏里第一个真实会话（没有则停在陌生人列表，也能返回）
     /// 主列表：普通会话 + 陌生人聚合项。陌生人二级面板（StrangerConversationList）里的行不算主列表
-    private static let conversationsJS = #"""
+    static let conversationsJS = #"""
     (() => {
       const accountScope = window.__ddAccountScope || '';
       const inStranger = e => !!e.closest('[class*="StrangerConversationList"]');
@@ -1154,14 +1186,14 @@ struct DYMessagesScreen: View {
     """#
 
     /// 只有原生层成功合并后才推进差异基线；异常、换账号、乱序ACK不能吞掉更新。
-    private static let conversationsAckJS = #"""
+    static let conversationsAckJS = #"""
     const state = window.__ddConversationDelta;
     if (!state?.pending || state.pending.revision !== revision) return false;
     state.baseline = state.pending.rows; state.pending = null;
     return true;
     """#
 
-    private struct ConversationDelta: Decodable {
+    struct ConversationDelta: Decodable {
         let items: [DYConversationRow]
         let revision: String
         let visible: Int
@@ -1316,6 +1348,7 @@ struct DYMessagesScreen: View {
         guard !loading else { return }
         loading = true
         defer { loading = false }
+        let t0 = Date()
         let cache = DYMessageCache.shared
         await cache.prepare()
         // 先还原本地数据，不清空列表、不挡着等网络；随后只合并增量。
@@ -1325,6 +1358,8 @@ struct DYMessagesScreen: View {
             conversations = cache.snapshot.conversations.sorted(by: DYConversationRow.byTimeDesc)
         }
         recent = cache.page(700)?.items ?? []
+        // 进信息页的首屏成本：缓存直出花多久（老板要求「打开就不重新加载」）
+        DYLiveModel.log("DDMSGROOT cached_ms=\(Int(Date().timeIntervalSince(t0) * 1000)) chats=\(conversations.count) recent=\(recent.count)")
         #if DEBUG
         if DYMessageFixture.enabled { return }
         #endif
@@ -1527,6 +1562,13 @@ struct DYNoticeListScreen: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Capsule().fill(Color.white.opacity(0.1)))
                     .accessibilityIdentifier("douyin.notice.reply.input")
+                if replyFocused {
+                    Button { replyFocused = false } label: {
+                        Image(systemName: "keyboard.chevron.compact.down").font(.body)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.7))
+                    .accessibilityLabel("收起键盘")
+                }
                 let empty = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button { Task { await sendReply() } } label: {
                     if replySending { ProgressView().controlSize(.small).tint(.white) }
@@ -1814,6 +1856,52 @@ struct DYNoticeListScreen: View {
 @MainActor
 enum DYChatOpener {
     enum Result { case opened, notReady, notFound }
+
+    /// 等聊天网页「不再动」：消息列表高度、输入框位置连续 3 帧不变才算稳（最多 ~700ms）。
+    /// 揭开前调用——以前一切换就揭开，老板看到的是网页边渲染边挪输入框、挪消息。
+    /// 返回 (采样次数, 毫秒)。
+    static func settle(_ web: WKWebView) async -> (frames: Int, ms: Int) {
+        let js = #"""
+        const t0 = performance.now();
+        const sig = () => {
+          const list = document.querySelector('[class*="messageMessageListlist"]');
+          const input = document.querySelector('[class*="componentsRightPanelinputArea"]');
+          const r = input?.getBoundingClientRect();
+          return [list?.scrollHeight || 0, r ? Math.round(r.top) : -1, r ? Math.round(r.height) : -1].join('|');
+        };
+        let last = '', same = 0, n = 0;
+        while (n < 18 && same < 3) {
+          await new Promise(r => requestAnimationFrame(() => setTimeout(r, 30)));
+          const s = sig(); same = (s === last) ? same + 1 : 0; last = s; n++;
+        }
+        // 输入框最终位置定了，再定一次消息列表底部留白，免得揭开后再跳
+        const ir = document.querySelector('[class*="messageMsgInputinputRow"]')?.getBoundingClientRect();
+        if (ir && ir.height > 0) document.documentElement.style.setProperty('--dd-composer-inset', (innerHeight - ir.top + 16) + 'px');
+        return n + ',' + Math.round(performance.now() - t0);
+        """#
+        guard let r = (try? await web.callAsyncJavaScript(js, arguments: [:], contentWorld: .page)) as? String else { return (0, 0) }
+        let parts = r.split(separator: ",").compactMap { Int($0) }
+        return (parts.first ?? 0, parts.count > 1 ? parts[1] : 0)
+    }
+
+    /// 揭开后 1.5s 内输入框/列表还挪了几次（验证用，正常应为 0）
+    static func measureShifts(_ web: WKWebView) async -> Int {
+        let js = #"""
+        const sig = () => {
+          const list = document.querySelector('[class*="messageMessageListlist"]');
+          const input = document.querySelector('[class*="componentsRightPanelinputArea"]');
+          const r = input?.getBoundingClientRect();
+          return [list ? Math.round(list.getBoundingClientRect().top) : -1, r ? Math.round(r.top) : -1].join('|');
+        };
+        let last = sig(), shifts = 0;
+        for (let i = 0; i < 30; i++) {
+          await new Promise(r => setTimeout(r, 50));
+          const s = sig(); if (s !== last) { shifts++; last = s; }
+        }
+        return shifts;
+        """#
+        return ((try? await web.callAsyncJavaScript(js, arguments: [:], contentWorld: .page)) as? NSNumber)?.intValue ?? -1
+    }
 
     /// Serialize DOM mutations. Foreground navigation cancels the scan before
     /// acquiring this lock; scan cleanup must finish before a new chat opens.

@@ -807,6 +807,9 @@ struct DYListPlayer: View {
     let title: String
     @State var items: [DYAweme]
     @State private var currentID: String?
+    /// 滚动位置单独一个状态：直接绑 currentID 的话，SwiftUI 在下一条滑过中线时就把它设成当前条并开播，
+    /// 画面还在往上走就已经出声了。当前条只在收尾动画停住时（DYPagingSpeedBridge.didSettle）才切。
+    @State private var scrollPos: String?
     let loadMore: (() async -> [DYAweme])?
     let onAuthor: (DYAweme) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -821,12 +824,17 @@ struct DYListPlayer: View {
     @State private var web: DYWebTarget?
     /// 从消息点评论进来：自动开评论区并定位那条评论
     let commentFocus: DYCommentFocus?
+    /// 信息里点开的分享视频：关掉时彻底收掉声音（播放器、音频引擎、音频会话）
+    let hardStopOnDismiss: Bool
+    /// 打开期间把外层（首页/信息页底下的）播放压住；关掉时成对释放
+    @State private var coverHeld = false
 
     init(bridge: DouyinBridge, title: String, items: [DYAweme], start: Int,
          loadMore: (() async -> [DYAweme])? = nil, onAuthor: @escaping (DYAweme) -> Void,
-         commentFocus: DYCommentFocus? = nil) {
+         commentFocus: DYCommentFocus? = nil, hardStopOnDismiss: Bool = false) {
         self.bridge = bridge; self.title = title
         self.commentFocus = commentFocus
+        self.hardStopOnDismiss = hardStopOnDismiss
         _showComments = State(initialValue: commentFocus != nil)
         _items = State(initialValue: items)
         _currentID = State(initialValue: items.indices.contains(start) ? items[start].id : items.first?.id)
@@ -843,8 +851,7 @@ struct DYListPlayer: View {
             ZStack(alignment: .topLeading) {
                 Color.black.ignoresSafeArea()
                 ScrollView(.vertical) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(items) { item in
+                    DYPagerStack(items: items, currentID: currentID, page: { item in
                             DYVideoPage(item: item, isCurrent: item.id == currentID, insets: insets,
                                         resume: resume[item.id], liked: liked.contains(item.id), collected: collected.contains(item.id),
                                         onLike: { toggleLike(item.id, force: nil) }, onCollect: { toggleCollect(item.id) },
@@ -856,15 +863,14 @@ struct DYListPlayer: View {
                                         bridge: bridge, onToast: { show($0) },
                                         moreExtras: AnyView(Section { DYSettingsButton() }),
                                         onEnded: { playNext(after: item.id) })
-                                .containerRelativeFrame([.horizontal, .vertical])
-                                .id(item.id)
-                        }
-                    }
+                    })
                     .scrollTargetLayout()
                     .background(DYPagingSpeedBridge(ids: items.map(\.id), currentID: $currentID))
                 }
                 .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $currentID, anchor: .center)
+                .scrollPosition(id: $scrollPos, anchor: .center)
+                .onAppear { scrollPos = currentID }
+                .onChange(of: currentID) { _, new in if scrollPos != new { scrollPos = new } }
                 .scrollIndicators(.hidden)
                 .ignoresSafeArea()
 
@@ -894,6 +900,7 @@ struct DYListPlayer: View {
             if new == nil, let old { currentID = old; return }
             guard let i = items.firstIndex(where: { $0.id == new }) else { return }
             preloader.update(items, current: i)
+            // 不再预解首帧：界面已不用首帧图顶替（老板要纯黑直出），省 CPU 和解码
             if i >= items.count - 4, let loadMore, !loadingMore {
                 loadingMore = true
                 Task {
@@ -904,12 +911,24 @@ struct DYListPlayer: View {
                 }
             }
         }
-        .onAppear { if let i = items.firstIndex(where: { $0.id == currentID }) { preloader.update(items, current: i) } }
-        .onDisappear { preloader.clear() }
+        .onAppear { if let i = items.firstIndex(where: { $0.id == currentID }) {
+            preloader.update(items, current: i)
+            // 不再预解首帧：界面已不用首帧图顶替（老板要纯黑直出），省 CPU 和解码
+        } }
+        .onDisappear {
+            preloader.clear()
+            if hardStopOnDismiss {
+                // 关掉分享视频：播放器拆掉的同时，把音频引擎和会话一并停掉，
+                // 否则无缝音频引擎还在出声（以前返回后声音继续响）
+                DDAudioEngineHub.shared.pauseAll()
+                DYLiveModel.log("DDSHAREPLAY close hard-stop")
+            }
+        }
         .environment(\.dyOpenSettings, { showSettings = true })
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYSettingsScreen(onOpenWeb: { showSettings = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: DouyinWeb.home) } })
+                .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }   // 设置页也停掉视频
         }
         .fullScreenCover(item: $web) { t in DouyinWebScreen(start: t.url) }
     }
@@ -1673,6 +1692,8 @@ struct DYFollowFeed: View {
     private var list: DYPagedModelHolder { retainedList ?? ownedList }
     @State private var ownedID: String?
     private var currentID: Binding<String?> { preservedSelection ?? $ownedID }
+    /// 同上：滚动位置与「当前条」分开，停住才切当前条
+    @State private var scrollPos: String?
     @State private var preloader = DYPreloader()
     @State private var resume: [String: Double] = [:]
     @State private var liked: Set<String> = []
@@ -1706,8 +1727,7 @@ struct DYFollowFeed: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(m.items) { item in
+                    DYPagerStack(items: m.items, currentID: currentID.wrappedValue, page: { item in
                             DYVideoPage(item: item, isCurrent: active && item.id == currentID.wrappedValue, insets: insets,
                                         resume: resume[item.id], liked: liked.contains(item.id) || item.userDigged == 1,
                                         collected: collected.contains(item.id) || item.isCollect == 1,
@@ -1717,15 +1737,14 @@ struct DYFollowFeed: View {
                                         preloader: preloader, bridge: bridge, onToast: onToast,
                                         onNavigateLeft: onChannelDrag == nil ? onShowRecommendations : nil,
                                         onChannelDrag: onChannelDrag, onChannelDragEnd: onChannelDragEnd)
-                                .containerRelativeFrame([.horizontal, .vertical])
-                                .id(item.id)
-                        }
-                    }
+                    })
                     .scrollTargetLayout()
                     .background(DYPagingSpeedBridge(ids: m.items.map(\.id), currentID: currentID))
                 }
                 .scrollTargetBehavior(.paging)
-                .scrollPosition(id: currentID, anchor: .center)
+                .scrollPosition(id: $scrollPos, anchor: .center)
+                .onAppear { scrollPos = currentID.wrappedValue }
+                .onChange(of: currentID.wrappedValue) { _, new in if scrollPos != new { scrollPos = new } }
                 .scrollIndicators(.hidden)
                 .ignoresSafeArea()
             }

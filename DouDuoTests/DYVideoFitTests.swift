@@ -64,7 +64,6 @@ struct DYVideoFitTests {
     }
 
     @Test(arguments: [
-        DYVideoFit.Surface.upstreamMore,
         DYVideoFit.Surface.classicMore,
         DYVideoFit.Surface.classicOptions,
     ])
@@ -78,9 +77,15 @@ struct DYVideoFitTests {
         #expect(DYVideoFit.showsLabeledControl(on: .settings) == false)
     }
 
+    /// 默认/简洁/极简：右侧按钮栏收藏下已有铺满按钮，「更多」不重复
+    @Test func railMoreMenuDoesNotDuplicateTheRailButton() {
+        #expect(DYVideoFit.showsLabeledControl(on: .upstreamMore) == false)
+    }
+
+    /// 只有经典模式的「更多」放铺满开关；默认/简洁/极简靠右侧按钮栏收藏下那个
     @Test(arguments: ["classic", "rail", "minimal", "duoClassic"])
-    func everyChromeMoreMenuShowsFillWidth(chrome: String) {
-        #expect(DYVideoFit.showsLabeledControl(on: DYVideoFit.moreSurface(for: chrome)))
+    func onlyClassicMoreMenuShowsFillWidth(chrome: String) {
+        #expect(DYVideoFit.showsLabeledControl(on: DYVideoFit.moreSurface(for: chrome)) == (chrome == "duoClassic"))
     }
 
     @Test func widerPortraitCropsWhenFilledAndLetterboxesWhenFit() {

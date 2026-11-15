@@ -6,6 +6,7 @@
 // - 推荐流：GET /aweme/v1/web/tab/feed/（网页首页「推荐」竖屏流，不用精选 module/feed）；
 //   播放用 /aweme/v1/play/ 链接（302 到 CDN mp4，不需要 cookie，系统播放器直接播）。
 // - 评论：GET /aweme/v1/web/comment/list/。
+import QuartzCore
 import SwiftUI
 import Combine
 import WebKit
@@ -31,6 +32,8 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     let author: Author
     let stats: Stats
     let music: String
+    /// 图文作品的背景音乐地址（视频作品不用它）
+    var musicURL: String? = nil
     /// 该视频在你账号里是否已点赞 / 已收藏（未登录时一般没有这些字段）
     let userDigged: Int?
     let isCollect: Int?
@@ -920,18 +923,25 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     const mapA = a => {
       const v = a.video || {}, urls = (v.play_addr && v.play_addr.url_list) || [];
       const st = a.statistics || {};
+      const allURLs = [...urls, ...((v.bit_rate || []).flatMap(r => (r.play_addr && r.play_addr.url_list) || []))];
       const def = pickPlay(urls), br = bestRate(v), best = br ? pickPlay(br.play_addr.url_list) : null;
+      // 最优档没有重定向地址时，退而求其次找任意一档的重定向地址（直连 CDN 现在 403，不能用来起播）
+      const anyRedirect = pickRedirect(br ? br.play_addr.url_list : urls) || pickRedirect(allURLs);
       const fr = fastRate(v), fast = fr ? pickPlay(fr.play_addr.url_list) : null;
       const pd = v.play_addr || {};
       return {
         id: String(a.aweme_id), desc: a.desc || '',
         hashtagNames: [...new Set([...(a.text_extra || []).map(t => t.hashtag_name), ...(a.cha_list || []).map(t => t.cha_name)].filter(t => typeof t === 'string' && t.trim()))], width: v.width || 0, height: v.height || 0, duration: (v.duration || 0) / 1000,
-        play: best || def,
-        playAlt: pickRedirect(br ? br.play_addr.url_list : urls) || (best && def && best !== def ? def : null),
+        // ⚠️ 播放优先用重定向地址 /aweme/v1/play/：直连 CDN(douyinvod) 现在一律 403
+        //（2026-11 实测新拉的数据也是 403），拿它起播会一直等到 AVPlayer 超时（10–30 秒黑屏）。
+        // play = 重定向（能播、稳定）；playAlt = 直连 CDN（仅作兜底，下载仍优先用它快速重定向都行）
+        play: anyRedirect || best || def,
+        playAlt: best || def,
         playFast: fast && fast !== (best || def) ? fast : null,
         q: (br ? (br.gear_name || '?') + ' ' + resOf(br) + 'p h265=' + (br.is_h265 ? 1 : 0) + ' ' + Math.round((br.bit_rate || 0) / 1000) + 'k' : 'nolist')
           + ' | def ' + (pd.width || 0) + 'x' + (pd.height || 0) + ' | gears ' + (v.bit_rate || []).map(r => (r.gear_name || '?') + ':' + Math.round((r.bit_rate || 0) / 1000) + 'k' + (r.is_h265 ? 'h' : '')).join(','),
-        cover: first(v.cover) || first(v.origin_cover) || (a.images && a.images[0] && first(a.images[0])) || null,
+        // origin_cover = 原比例首帧（竖屏就是竖的）；cover 是网页推荐用的 4:3 横版裁切，会让竖屏视频先显示成横的
+        cover: first(v.origin_cover) || first(v.cover) || (a.images && a.images[0] && first(a.images[0])) || null,
         images: (a.images || []).map(i => first(i)).filter(Boolean),
         author: { name: (a.author && a.author.nickname) || '', avatar: a.author && first(a.author.avatar_thumb), secUid: a.author && a.author.sec_uid, uid: a.author && a.author.uid ? String(a.author.uid) : null, follow: a.author ? (a.author.follow_status || 0) : 0 },
         awemeType: a.aweme_type || 0,
@@ -939,6 +949,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         aiDeclaration: a.risk_infos && typeof a.risk_infos.content === 'string' && /(?:\bAI\b|人工智能)/i.test(a.risk_infos.content) ? (a.risk_infos.content.trim() || null) : null,
         stats: { digg: st.digg_count || 0, comment: st.comment_count || 0, collect: st.collect_count || 0, share: st.share_count || 0, play: st.play_count == null ? null : Number(st.play_count) },
         music: (a.music && a.music.title) || '',
+        musicURL: (a.music && a.music.play_url && (((a.music.play_url.url_list || [])[0]) || a.music.play_url.uri)) || null,
         userDigged: a.user_digged ? 1 : 0,
         isCollect: (a.is_collect || a.is_collected || (a.collect_stat === 1)) ? 1 : 0
       };
@@ -1056,7 +1067,15 @@ private struct DYPlayerLayerView: UIViewRepresentable {
 /// 封面同时预取。窗口外的立即释放（硬解码会话有限，不能无限开）。
 @MainActor
 final class DYPreloader {
-    static let ahead = 3   // 提前暖 3 条；微热降到 2、烫了 1
+    /// 提前暖几条 = 设置里的缓存条数（5 条缓存就暖 5 个播放器，上限 10）；
+    /// 只有过热/极热才降档省电
+    static var ahead: Int {
+        let n = DYVideoCache.limit
+        return min(max(n, 3), 10)
+    }
+    /// 最近几条做「预解码首帧 + preroll」（更远的只备播放器）；但**数据一到就登记可播**，
+    /// 这样「下一条没加载好就滑不动」不会变成每次都要滑两次
+    static let prerollAhead = 5
     private var players: [String: AVPlayer] = [:]
     private var handedOut: Set<String> = []
     private var obs: [String: NSKeyValueObservation] = [:]
@@ -1069,7 +1088,7 @@ final class DYPreloader {
     func update(_ items: [DYAweme], current index: Int) {
         guard !disabled, items.indices.contains(index) else { return }
         let th = ProcessInfo.processInfo.thermalState
-        let ahead = th == .nominal ? Self.ahead : (th == .fair ? 2 : 1)
+        let ahead = th == .critical ? 1 : (th == .serious ? min(2, Self.ahead) : Self.ahead)
         let lo = index + 1, hi = min(items.count - 1, index + ahead)
         let window = lo <= hi ? Array(items[lo...hi]) : []
         let ids = Set(window.map(\.id))
@@ -1080,20 +1099,38 @@ final class DYPreloader {
         for a in window where players[a.id] == nil && !handedOut.contains(a.id) {
             guard a.images.isEmpty, let s = a.play, let url = URL(string: s) else {
                 if let c = a.images.first.flatMap(URL.init(string:)) { Task { _ = await ImageCache.shared.load(c) } }
+                // 图文没有视频要解码，直接算「可播」，否则分页器会一直把它拦下（图文页根本划不过去）
+                DYReadiness.mark(a.id)
                 continue
             }
             let asset = DYMedia.asset(DYVideoCache.localURL(a.id) ?? url)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 6
+            // 紧挨着的下一条要「已经加载好」：不限制前向缓冲（0 = 交给系统，能把拿到的都先拿到）；
+            // 再后面的留 15 秒够起播，省流量
+            item.preferredForwardBufferDuration = index + 1 < items.count && a.id == items[index + 1].id ? 0 : 15
             let p = AVPlayer(playerItem: item)
             p.isMuted = true
             p.automaticallyWaitsToMinimizeStalling = true
             players[a.id] = p
             DDAudioPreloadPool.shared.prewarm(id: a.id, asset: asset, item: item)
-            // ready 后 preroll：把开头的数据和首帧解码好
-            obs[a.id] = item.observe(\.status, options: [.new]) { [weak p] it, _ in
+            // 数据一到位就登记「可播」——分页器据此放行（这里是预热池，跟页面挂没挂载无关，
+            // 所以窗口内的条目在滑到之前就已经是 ready 了）
+            let nearIndex = window.firstIndex(where: { $0.id == a.id }) ?? 0
+            obs[a.id] = item.observe(\.status, options: [.new]) { [weak self, weak p] it, _ in
+                if it.status == .failed {
+                    // 预热失败（之前直接把坏播放器交给页面 → 被判未就绪弹回 3 次再从零建，老板感觉「加载又慢了」）
+                    let e = it.error as NSError?
+                    let src = (it.asset as? AVURLAsset)?.url
+                    DYLiveModel.log("DDPRELOADFAIL \(a.id.suffix(6)) local=\(src?.isFileURL ?? false) err=\(e?.domain ?? "-")/\(e?.code ?? 0) under=\((e?.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain)/\($0.code)" } ?? "-")")
+                    DispatchQueue.main.async { self?.retry(a, remote: url, wasLocal: src?.isFileURL ?? false) }
+                    return
+                }
                 guard it.status == .readyToPlay else { return }
-                DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
+                DYReadiness.mark(a.id)
+                // 最近的几条再补一次 preroll，把首帧解码出来，滑过去就是真画面
+                if nearIndex < Self.prerollAhead {
+                    DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
+                }
             }
             if let c = a.cover.flatMap(URL.init(string:)) { Task { _ = await ImageCache.shared.load(c) } }
         }
@@ -1101,7 +1138,10 @@ final class DYPreloader {
 
     /// 页面起播时来领；领走后由页面负责释放
     func take(_ id: String) -> AVPlayer? {
-        guard let p = players.removeValue(forKey: id) else { return nil }
+        guard let p = players[id] else { return nil }
+        // 失败的预热播放器不交给页面（交出去页面就拿着一个坏播放器等超时）
+        if p.currentItem?.status == .failed { return nil }
+        players.removeValue(forKey: id)
         obs.removeValue(forKey: id)?.invalidate()
         handedOut.insert(id)
         return p
@@ -1113,7 +1153,35 @@ final class DYPreloader {
         handedOut.removeAll()
     }
 
+    /// 预热失败只重试一次：本地文件坏了就改用在线地址，在线失败就再建一次
+    private var retried: Set<String> = []
+    private func retry(_ a: DYAweme, remote: URL, wasLocal: Bool) {
+        guard let old = players[a.id], !retried.contains(a.id) else { return }
+        retried.insert(a.id)
+        release(a.id, old)
+        let item = AVPlayerItem(asset: DYMedia.asset(remote))
+        item.preferredForwardBufferDuration = 15
+        let p = AVPlayer(playerItem: item)
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        players[a.id] = p
+        obs[a.id] = item.observe(\.status, options: [.new]) { [weak p] it, _ in
+            if it.status == .failed {
+                DYLiveModel.log("DDPRELOADFAIL2 \(a.id.suffix(6)) err=\((it.error as NSError?).map { "\($0.domain)/\($0.code)" } ?? "-")")
+                // 两次都不行就别拦着用户了，放行给页面自己处理
+                DYReadiness.mark(a.id)
+                return
+            }
+            guard it.status == .readyToPlay else { return }
+            DYReadiness.mark(a.id)
+            DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
+        }
+        DYLiveModel.log("DDPRELOADRETRY \(a.id.suffix(6)) wasLocal=\(wasLocal) → 在线")
+    }
+
     private func release(_ id: String, _ p: AVPlayer) {
+        // 播放器都被释放了，就别再说它「可播」（否则分页器会放行到一条其实没准备好的）
+        if !handedOut.contains(id) { DYReadiness.clear(id) }
         obs.removeValue(forKey: id)?.invalidate()
         DDAudioPreloadPool.shared.discard(id: id)
         p.pause()
@@ -1556,12 +1624,24 @@ struct DYUpstreamFeedScreen: View {
             // 列表非空时把 nil 顶回上一个；刷新 / 重载会先清空列表再置 nil，不受影响。
             if new == nil, let old, feed.items.contains(where: { $0.id == old }) { currentID = old; return }
             scrollID = new
+            // 滑动起播那一帧的主线程耗时：超 16ms 就是肉眼可见的顿挫，分段记下来定位
+            let t0 = CACurrentMediaTime()
+            DYSwipeProbe.mark("curID(\(new?.suffix(4) ?? "-"))")
             focusCurrent()
+            let t1 = CACurrentMediaTime()
             saveSession()
+            let t2 = CACurrentMediaTime()
             reportWatch(old: old, new: new)
+            let t3 = CACurrentMediaTime()
+            if t3 - t0 > 0.016 {
+                DYLiveModel.log("DDSWIPECOST focus=\(Int((t1-t0)*1000))ms save=\(Int((t2-t1)*1000))ms watch=\(Int((t3-t2)*1000))ms n=\(feed.items.count)")
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             saveSession()
+        }
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            DYLiveModel.log(String(format: "DDMEM 常驻=%.0fMB 缓存条数=%d 暖机=%d", DYMemoryProbe.footprintMB, DYVideoCache.limit, DYPreloader.ahead))
         }
         .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in
             if DDPlayback.shared.appIsActive { saveSession() }
@@ -1578,10 +1658,12 @@ struct DYUpstreamFeedScreen: View {
                                       onOpen: { showComments = false }))
         .onChange(of: showComments) { _, shown in if shown { searchSession = nil } }
         .environment(\.dyOpenSettings, { showSettings = true })
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYSettingsScreen(onOpenWeb: { web = DYWebTarget(url: DouyinWeb.home) },
                              onRefresh: { Task { await refreshRecommendations() } },
                              onCacheCleared: { focusCurrent() })
+                // 老板要求：进设置页视频也停（以前只有信息页停）
+                .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
         .fullScreenCover(item: $web, onDismiss: {
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
@@ -1595,11 +1677,13 @@ struct DYUpstreamFeedScreen: View {
         }) { t in
             DouyinWebScreen(start: t.url)
         }
-        .fullScreenCover(isPresented: $showMessages) {
+        .fullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYMessagesScreen(bridge: bridge, onClose: { showMessages = false }, onWeb: { u in
                 showMessages = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: u) }
             })
+            // 信息页盖着时外层视频必须停，切后台再回来也不许自己恢复
+            .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
         .task { await refreshNoticeUnread() }
         .task {
@@ -1889,6 +1973,7 @@ struct DYUpstreamFeedScreen: View {
         #endif
         guard !refreshing, let i = currentIndex else { return }
         preloader.update(feed.items, current: i)
+        // 不再预解首帧：界面已不用首帧图顶替（老板要纯黑直出），省 CPU 和解码
         let curID = feed.items[i].id
         let ahead = Array(feed.items.dropFirst(i + 1))
         let currentItem = feed.items[i]
@@ -1962,10 +2047,11 @@ struct DYUpstreamFeedScreen: View {
             if t == .recommend { focusCurrent() } else { preloader.clear() }
             if t != .live { live.stop() }
         }
-        .fullScreenCover(isPresented: $showMine) {
+        .fullScreenCover(isPresented: $showMine, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYMineScreen(bridge: bridge,
                          onLogin: { showMine = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: DouyinWeb.home) } },
                          onAuthor: { a in authorTarget = a.author })
+                .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
         .sheet(item: $authorTarget) { a in
             NavigationStack {
@@ -2720,7 +2806,17 @@ struct DYClassicFeedScreen: View {
     }
     @State private var lastFeedPull = Date.distantPast
     @AppStorage(DYVideoCache.countKey) private var cacheCount = DYVideoCache.defaultCount
-    @State private var mainTab: DYMainTab = .home
+    /// 当前大页（首页/消息/我的/直播）持久化：
+    /// 以前是 @State + SwiftUI 的 TabView 选中态，重启后系统把界面恢复到「消息」，但代码里还是「首页」，
+    /// 于是停在信息页、外面的视频却在播。现在两边共用这一个值。
+    @AppStorage(DYMainTab.storageKey) private var mainTabRaw = DYMainTab.home.rawValue
+    private var mainTab: DYMainTab {
+        get { DYMainTab(rawValue: mainTabRaw) ?? .home }
+        nonmutating set { mainTabRaw = newValue.rawValue }
+    }
+    private var mainTabSelection: Binding<DYMainTab> {
+        Binding(get: { mainTab }, set: { mainTabRaw = $0.rawValue })
+    }
     @State private var forwardedChat: DYForwardReceipt?
     @State private var visibleVideo: DYAweme?
     @State private var cleanScreen = false
@@ -2737,6 +2833,8 @@ struct DYClassicFeedScreen: View {
     @State private var channelWidth: CGFloat = 0
     @State private var channelSettling = false
     @State private var playbackSuspended = false
+    /// 启动时就停在非首页：外层暂停只记一次，避免每次 scene 变化都加一层「被遮住」
+    @State private var restoredTabPauseApplied = false
     @StateObject private var followList = DYPagedModelHolder()
     @State private var followCurrentID: String?
     @State private var pendingUpdate: DDUpdate?
@@ -2876,9 +2974,18 @@ struct DYClassicFeedScreen: View {
             // 列表非空时把 nil 顶回上一个；刷新 / 重载会先清空列表再置 nil，不受影响。
             if new == nil, let old, feed.items.contains(where: { $0.id == old }) { currentID = old; return }
             scrollID = new
+            // 滑动起播那一帧的主线程耗时：超 16ms 就是肉眼可见的顿挫，分段记下来定位
+            let t0 = CACurrentMediaTime()
+            DYSwipeProbe.mark("curID(\(new?.suffix(4) ?? "-"))")
             focusCurrent()
+            let t1 = CACurrentMediaTime()
             saveSession()
+            let t2 = CACurrentMediaTime()
             reportWatch(old: old, new: new)
+            let t3 = CACurrentMediaTime()
+            if t3 - t0 > 0.016 {
+                DYLiveModel.log("DDSWIPECOST focus=\(Int((t1-t0)*1000))ms save=\(Int((t2-t1)*1000))ms watch=\(Int((t3-t2)*1000))ms n=\(feed.items.count)")
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             saveSession()
@@ -2891,10 +2998,12 @@ struct DYClassicFeedScreen: View {
         .onChange(of: feed.landscapeWhenWide) { _, _ in remixUpcoming() }
         .onDisappear { live.stop(); preloader.clear() }
         .environment(\.dyOpenSettings, { showSettings = true })
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYSettingsScreen(onOpenWeb: { web = DYWebTarget(url: DouyinWeb.home) },
                              onRefresh: { Task { await refreshRecommendations() } },
                              onCacheCleared: { focusCurrent() })
+                // 老板要求：进设置页视频也停（以前只有信息页停）
+                .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
         .fullScreenCover(item: $web, onDismiss: {
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
@@ -2956,7 +3065,7 @@ struct DYClassicFeedScreen: View {
     }
 
     private var systemTabs: some View {
-        TabView(selection: $mainTab) {
+        TabView(selection: mainTabSelection) {
             Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
                 DYMineScreen(bridge: bridge,
                              onLogin: { mainTab = .home; web = DYWebTarget(url: DouyinWeb.home) },
@@ -3008,9 +3117,19 @@ struct DYClassicFeedScreen: View {
         // existing default tint; explicitly styled buttons keep their colors.
         .tint(theme.accent.color(for: scheme))
         .toolbarVisibility(.visible, for: .statusBar)
-        .onChange(of: mainTab) { _, selected in
+        .onChange(of: mainTab) { old, selected in
             saveSession()
             if selected != .home { DDPlayback.shared.pauseAll(reason: .cover) }
+            else if old != .home { DDPlayback.shared.releaseCover() }   // 回首页要成对释放，否则一直算「被遮住」
+        }
+        .task {
+            // 重启恢复：直接落在消息/我的/直播页时，外层视频必须保持暂停（只做一次，避免重复计数）
+            if mainTab != .home, !restoredTabPauseApplied {
+                restoredTabPauseApplied = true
+                DDPlayback.shared.pauseAll(reason: .cover)
+            }
+            // 网页归属也要同步（onChange 在「启动就是消息页」时不会触发）
+            if DYDMProbe.enabled { DYChatWebSession.shared.setMessagesVisible(showMessages) }
         }
     }
 
@@ -3324,6 +3443,7 @@ struct DYClassicFeedScreen: View {
         #endif
         guard !refreshing, let i = currentIndex else { return }
         preloader.update(feed.items, current: i)
+        // 不再预解首帧：界面已不用首帧图顶替（老板要纯黑直出），省 CPU 和解码
         let curID = feed.items[i].id
         let ahead = Array(feed.items.dropFirst(i + 1))
         let currentItem = feed.items[i]
@@ -3699,6 +3819,9 @@ struct DYUpstreamVideoPage: View {
         ZStack(alignment: .bottomLeading) {
             if item.images.isEmpty, let s = item.play, let remote = URL(string: s) {
                 // 只用「整条缓存」或「在线流」：不再走头部缓存 + 接续（那一下切换必然闪/卡）
+                // 注意：不要拿「预存的第一段」起播——半截 MP4 的样本表指向文件尾，
+                // AVFoundation 会直接报 -11828（实测长横屏视频因此黑屏 14–28 秒）。
+                // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = DYVideoCache.localURL(item.id) ?? remote
                 // 复用影库播放器：横滑快进（带预览缩略图）、双击、长按 2 倍速、竖滑切视频、底部可拖进度条、VLC 兜底
                 PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
@@ -3714,7 +3837,7 @@ struct DYUpstreamVideoPage: View {
                                     onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
                                     onFillWidthChange: { autoFit = $0 },
                                     danmaku: danmakuOn ? danmaku : [],
-                                    altURL: item.playAlt.flatMap(URL.init(string:)),
+                                    altURL: nil,
                                     quality: item.q,
                                     fastURL: item.playFast.flatMap(URL.init(string:)),
                                     posterURL: item.cover.flatMap(URL.init(string:)),
@@ -3723,12 +3846,11 @@ struct DYUpstreamVideoPage: View {
                                     continuationURL: nil,
                                     boost: boost)
             } else {
-                TabView {
-                    ForEach(item.images, id: \.self) { s in
-                        CachedAsyncImage(url: URL(string: s)) { img in img.resizable().scaledToFit() } placeholder: { ProgressView() }
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .always))
+                // 图集也要有背景音乐（原来只翻图、没声音）
+                DYImageGallery(images: item.images,
+                               musicURL: item.musicURL.flatMap(URL.init(string:)),
+                               isActive: isCurrent,
+                               muted: muted)
             }
 
             if heart {
@@ -4208,6 +4330,9 @@ struct DYClassicVideoPage: View {
         ZStack(alignment: .bottomLeading) {
             if item.images.isEmpty, let s = item.play, let remote = URL(string: s) {
                 // 只用「整条缓存」或「在线流」：不再走头部缓存 + 接续（那一下切换必然闪/卡）
+                // 注意：不要拿「预存的第一段」起播——半截 MP4 的样本表指向文件尾，
+                // AVFoundation 会直接报 -11828（实测长横屏视频因此黑屏 14–28 秒）。
+                // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = DYVideoCache.localURL(item.id) ?? remote
                 // 复用播放器：左右切换作者/关注、双击点赞、分区长按、竖滑切视频、底部拖动进度及 VLC 兜底
                 PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
@@ -4223,7 +4348,7 @@ struct DYClassicVideoPage: View {
                                     onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
                                     onFillWidthChange: { autoFit = $0 },
                                     danmaku: danmakuOn ? danmaku : [],
-                                    altURL: item.playAlt.flatMap(URL.init(string:)),
+                                    altURL: nil,
                                     quality: item.q,
                                     fastURL: item.playFast.flatMap(URL.init(string:)),
                                     posterURL: item.cover.flatMap(URL.init(string:)),
@@ -4237,12 +4362,12 @@ struct DYClassicVideoPage: View {
                                     onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
                     .environment(\.duoContentInsets, contentInsets)
             } else {
-                TabView {
-                    ForEach(item.images, id: \.self) { s in
-                        CachedAsyncImage(url: URL(string: s)) { img in img.resizable().scaledToFit() } placeholder: { ProgressView() }
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: cleanScreen ? .never : .always))
+                // 图集也要有背景音乐（原来只翻图、没声音）
+                DYImageGallery(images: item.images,
+                               musicURL: item.musicURL.flatMap(URL.init(string:)),
+                               isActive: isCurrent,
+                               muted: DYGalleryAudio.globalMuted,
+                               hidesIndex: cleanScreen)
             }
 
             if heart && !cleanScreen {
@@ -4584,7 +4709,17 @@ struct DYCommentPanel: View {
     @Environment(\.dyOpenSearch) private var openSearch
     @State private var listAtTop = true
     @State private var bottomSafeArea = DYDuoMetrics.windowBottomInset
+    /// 评论区位置记忆：当前屏幕最上面那条一级评论（关掉再开时滚回这里）
+    @State private var topVisibleID: String?
+    @State private var restoredFromMemory = false
+    /// 恢复完数据后要滚到的那条：数据是在列表出现之后才填进来的，
+    /// 所以不能在列表 onAppear 里滚（那时还是空的），要等数据到了再滚
+    @State private var pendingRestoreID: String?
+    /// 滚回去之前别让可见性回调把「最上面那条」改成第一条
+    @State private var restoringScroll = false
     @FocusState private var inputFocused: Bool
+    /// 设置里的开关：点评论/名字回复时是否自动弹出键盘（关掉后只进入「回复 @某人」状态，点输入框才弹）
+    @AppStorage(DYCommentKeyboard.autoFocusKey) private var replyAutoKeyboard = true
     @Environment(\.dyCommentTrailingCleared) private var trailingCleared
 
     init(bridge: DouyinBridge, aweme: DYAweme, onClose: (() -> Void)?, focus: DYCommentFocus? = nil, fillsPane: Bool = false, trailingInset: CGFloat = 0) {
@@ -4643,9 +4778,14 @@ struct DYCommentPanel: View {
                         Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary).frame(maxWidth: .infinity)
                     }
                 }
+                .scrollTargetLayout()   // 评论位置记忆要知道哪条在屏幕最上面
                 .padding(16)
             }
             .accessibilityIdentifier("douyin.comments.list")
+            .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll))
+            .onChange(of: pendingRestoreID) { _, id in restoreCommentPosition(proxy, to: id) }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded { if inputFocused, !replyAutoKeyboard { inputFocused = false } })
             .onChange(of: highlight) { _, h in
                 guard let h else { return }
                 withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
@@ -4681,6 +4821,7 @@ struct DYCommentPanel: View {
         .fullScreenCover(item: $relatedQuery) { query in
             DYRelatedSearchScreen(bridge: bridge, word: query.word)
         }
+        .onDisappear { saveCommentPosition() }
     }
 
     private var classicBody: some View {
@@ -4757,12 +4898,17 @@ struct DYCommentPanel: View {
                         Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary).frame(maxWidth: .infinity)
                     }
                 }
+                .scrollTargetLayout()   // 评论位置记忆要知道哪条在屏幕最上面
                 .padding(16)
             }
             .clipped()
             .modifier(DYScrollTopObserver(atTop: $listAtTop))
             .modifier(DYPanelDismissGesture(isAtTop: listAtTop, allowsSwipeRight: true, onClose: onClose))
             .accessibilityIdentifier("douyin.comments.list")
+            .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll))
+            .onChange(of: pendingRestoreID) { _, id in restoreCommentPosition(proxy, to: id) }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded { if inputFocused, !replyAutoKeyboard { inputFocused = false } })
             .onChange(of: highlight) { _, h in
                 guard let h else { return }
                 withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
@@ -4787,6 +4933,37 @@ struct DYCommentPanel: View {
         .fullScreenCover(item: $relatedQuery) { query in
             DYRelatedSearchScreen(bridge: bridge, word: query.word)
         }
+        .onDisappear { saveCommentPosition() }
+    }
+
+    /// 关掉评论区：把已加载的评论、楼中楼和当前位置存下，同一条视频再打开时原样恢复
+    private func saveCommentPosition() {
+        guard focus == nil, !items.isEmpty else { return }
+        DYCommentMemory.shared.put(aweme.id, .init(
+            items: items, cursor: cursor, hasMore: hasMore, total: total,
+            replies: replies, replyCursor: replyCursor, replyMore: replyMore,
+            digged: digged, diggShown: diggShown, topID: topVisibleID))
+        DYLiveModel.log("DDCOMMENTMEM save aweme=\(aweme.id.suffix(6)) n=\(items.count) top=\(topVisibleID?.suffix(6) ?? "-")")
+    }
+
+    /// 打开评论区：数据恢复后滚回上次看到的那条（不带动画）。
+    /// LazyVStack 第一次布局还没量出远处行的高度，单次 scrollTo 可能停在半路，
+    /// 所以下一帧和稍后各补一次，最后再放开「最上面那条」的跟踪。
+    private func restoreCommentPosition(_ proxy: ScrollViewProxy, to id: String?) {
+        guard let id, items.contains(where: { $0.id == id }) else { restoringScroll = false; return }
+        var tx = Transaction(); tx.disablesAnimations = true
+        DispatchQueue.main.async {
+            withTransaction(tx) { proxy.scrollTo(id, anchor: .top) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                withTransaction(tx) { proxy.scrollTo(id, anchor: .top) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    withTransaction(tx) { proxy.scrollTo(id, anchor: .top) }
+                    restoringScroll = false
+                    pendingRestoreID = nil
+                    DYLiveModel.log("DDCOMMENTMEM scrolled aweme=\(aweme.id.suffix(6)) to=\(id.suffix(6)) top_now=\(topVisibleID?.suffix(6) ?? "-")")
+                }
+            }
+        }
     }
 
     private func searchRelated(_ word: String) {
@@ -4803,7 +4980,7 @@ struct DYCommentPanel: View {
                 HStack {
                     Text("回复 @\(r.name)").font(.caption).foregroundStyle(.themeTextSecondary).lineLimit(1)
                     Spacer()
-                    Button { replyTo = nil; replyParent = nil } label: { Image(systemName: "xmark.circle.fill").font(.caption) }
+                    Button { replyTo = nil; replyParent = nil; inputFocused = false } label: { Image(systemName: "xmark.circle.fill").font(.caption) }
                         .buttonStyle(.plain).foregroundStyle(.themeTextSecondary)
                 }
             }
@@ -4838,6 +5015,15 @@ struct DYCommentPanel: View {
                     .frame(minHeight: usesClassicComments ? 44 : nil)
                     .background(Capsule().fill(Color.primary.opacity(0.08)))
                     .accessibilityIdentifier("douyin.comment.input")
+                if inputFocused {
+                    Button { inputFocused = false } label: {
+                        Image(systemName: "keyboard.chevron.compact.down").font(.body)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.themeTextSecondary)
+                    .accessibilityLabel("收起键盘")
+                    .accessibilityIdentifier("douyin.comment.dismissKeyboard")
+                }
                 Button { Task { await send() } } label: {
                     if sending { ProgressView().controlSize(.small) }
                     else { Image(systemName: "paperplane.fill").font(.body.weight(.semibold)) }
@@ -4983,7 +5169,11 @@ struct DYCommentPanel: View {
         rowBody(c)
             .padding(.trailing, fillsPane && c.id == items.first?.id ? trailingInset : 0)
             .contentShape(Rectangle())
-            .onTapGesture { replyTo = c; replyParent = parent ?? c.parent; inputFocused = true }
+            .onTapGesture {
+                if inputFocused, replyTo?.id == c.id { inputFocused = false; return }   // 再点同一条 = 收键盘
+                replyTo = c; replyParent = parent ?? c.parent
+                if replyAutoKeyboard { inputFocused = true }
+            }
             .padding(highlight == c.id ? 6 : 0)
             .background {
                 if highlight == c.id {
@@ -5137,6 +5327,17 @@ struct DYCommentPanel: View {
     }
 
     private func load() async {
+        if items.isEmpty, focus == nil, !restoredFromMemory, let m = DYCommentMemory.shared.take(aweme.id) {
+            // 关掉再开：直接用上次加载好的评论和楼中楼，不重新拉
+            restoredFromMemory = true
+            items = m.items; cursor = m.cursor; hasMore = m.hasMore; total = m.total
+            replies = m.replies; replyCursor = m.replyCursor; replyMore = m.replyMore
+            digged = m.digged; diggShown = m.diggShown
+            topVisibleID = m.topID
+            if let t = m.topID, t != m.items.first?.id { restoringScroll = true; pendingRestoreID = t }
+            DYLiveModel.log("DDCOMMENTMEM restore aweme=\(aweme.id.suffix(6)) n=\(m.items.count) top=\(m.topID?.suffix(6) ?? "-")")
+            return
+        }
         guard !loading, hasMore else { return }
         loading = true
         defer { loading = false }
@@ -5370,14 +5571,12 @@ extension DYFeedModel {
     /// 启动秒开：先恢复上次会话；没有会话就从本地已缓存未看的视频按竖横比例挑 6 条。
     /// 返回要定位的当前条和各条进度；都没有返回 nil。
     func restoreForLaunch() -> (currentID: String?, positions: [String: Double])? {
+        // 启动先清掉上次看过的缓存，避免重启后又被当成「待看」塞回推荐里
+        Task { await DYVideoCache.shared.purgeWatched(); await DYVideoCache.shared.purgeHeads() }
         var result: (currentID: String?, positions: [String: Double])?
-        if items.isEmpty, let saved = DYFeedSession.load() {
-            items = allowedRecommendations(saved.items)
-            let cur = items.contains(where: { $0.id == saved.currentID }) ? saved.currentID : items.first?.id
-            result = (cur, saved.positions)
-            markAccountState(saved.items)
-            DYLiveModel.log("DDSESSION 恢复 id=\(saved.currentID) t=\(saved.positions[saved.currentID] ?? 0)")
-        }
+        // 启动不再恢复上次会话的条目：抖音播放地址带签名，过一段时间就 403，
+        // 拿旧条目起播会一直等到超时（实测有条等了 56.93 秒）。
+        // 启动先用「已缓存、还没看过」的本地视频秒开，随后由 loadMore 拉新推荐。
         if items.isEmpty {
             let cached = DYVideoCache.pendingSnapshot()
             if !cached.isEmpty {
@@ -5423,5 +5622,50 @@ private struct DYFitCornerGlyph: Shape {
             p.move(to: CGPoint(x: b - leg, y: b)); p.addLine(to: CGPoint(x: b, y: b)); p.addLine(to: CGPoint(x: b, y: b - leg))
         }
         return p
+    }
+}
+
+
+/// 评论区位置记忆（内存里，按视频 id，最多记 20 条视频）。
+/// 关掉评论区再打开：不重新加载，评论、展开的楼中楼、点赞状态原样恢复，并滚回上次看到的那条。
+@MainActor
+final class DYCommentMemory {
+    static let shared = DYCommentMemory()
+    struct Entry {
+        var items: [DYComment]; var cursor: Int; var hasMore: Bool; var total: Int
+        var replies: [String: [DYComment]]; var replyCursor: [String: Int]; var replyMore: [String: Bool]
+        var digged: Set<String>; var diggShown: [String: Int]
+        var topID: String?
+    }
+    private var store: [String: Entry] = [:]
+    private var order: [String] = []
+    private let limit = 20
+
+    func put(_ id: String, _ e: Entry) {
+        store[id] = e
+        order.removeAll { $0 == id }; order.append(id)
+        while order.count > limit { store[order.removeFirst()] = nil }
+    }
+    /// 取出不删：同一条视频反复开关都能恢复
+    func take(_ id: String) -> Entry? { store[id] }
+}
+
+/// 跟踪评论列表里「当前最上面那条」一级评论
+struct DYCommentTopTracker: ViewModifier {
+    let ids: [String]
+    @Binding var top: String?
+    /// 正在滚回记忆位置时暂停记录（否则刚打开那一帧会把「第一条」写进去，覆盖掉记忆）
+    var paused = false
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { visible in
+                guard !paused else { return }
+                // 可见集合按列表顺序取第一个，就是屏幕最上面那条
+                let set = Set(visible)
+                if let first = ids.first(where: { set.contains($0) }) { top = first }
+            }
+        } else {
+            content
+        }
     }
 }

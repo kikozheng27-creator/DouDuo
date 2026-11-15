@@ -370,6 +370,11 @@ struct PlayerPage: View {
     @State private var nextPrimedAt: Double = 0
     @State private var nextOpacity: Double = 0
     @State private var stalledTicks = 0
+    @State private var headCompleted = false
+    @State private var lastTick: Double = 0
+    /// 这条是不是从「预存的第一段」起播的（只有长视频会这样）
+    private var hadStagedHead: Bool { headEndSeconds != nil && continuationURL != nil }
+    @State private var telemetry = DYPlaybackTelemetry()
     @State private var fastT0 = Date()
     @State private var seamAudio = DDSeamlessController()
     @State private var playbackID = UUID()
@@ -383,20 +388,7 @@ struct PlayerPage: View {
             Color.black
             // All playback entry points share this backdrop. Mask the player's
             // opaque letterbox below so uncovered areas reveal the blurred cover.
-            if let posterURL {
-                GeometryReader { geometry in
-                    CachedAsyncImage(url: posterURL) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: { Color.black }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .blur(radius: 28)
-                    .overlay(Color.black.opacity(0.25))
-                    .clipped()
-                }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .accessibilityIdentifier("douyin.video.backdrop")
-            }
+            // 老板要求「不要封面、不要预览图」：没出画面就保持纯黑（原来这里铺模糊封面，起播时会闪一下）
             // 实时环境光：盖在模糊封面上，出第一帧后淡入；VLC 兜底时没有 AVPlayerItem，保留封面
             if ambientLevel > 0, vlc == nil, let player {
                 DYAmbientBackdrop(player: player, active: isActive, dim: Double(ambientLevel) / 100, fillWidth: fillWidth)
@@ -483,7 +475,19 @@ struct PlayerPage: View {
         .clipped()
         .sensoryFeedback(.impact(weight: .light), trigger: rateBoost) { old, new in !old && new }
         .onAppear {
-            if player == nil { setup() }
+            if player == nil {
+                // 动画帧里不建播放器：非当前页延迟到滑动结束后再建（抖音也是提前预渲染，不在滑动那一帧做）
+                if isActive { DYSwipeProbe.mark("setup-active(\(id.suffix(4)))"); setup() }
+                else if let pre = preparedPlayer?() {
+                    // 预热池里已经有这条（数据已缓冲、首帧已解码）：立刻挂画面层，手指往上拖时下一条就是真画面。
+                    // 以前这里一律延后 0.35s，结果拖动中看到的下一条永远是黑的、「刚加载上」。
+                    setup(prepared: pre)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + DYPlaybackTelemetry.setupDelay) { [self] in
+                        if player == nil { DYSwipeProbe.mark("setup-deferred(\(id.suffix(4)))"); setup() }
+                    }
+                }
+            }
             #if DEBUG
             DYSearchPlaybackProbe.register(playbackID, id: id) {
                 ["id": id, "instance": playbackID.uuidString,
@@ -502,6 +506,7 @@ struct PlayerPage: View {
             DYSearchPlaybackProbe.unregister(playbackID, id: id)
             #endif
             DDPlayback.shared.unregister(playbackID)
+            telemetry.end()
             teardown()
         }
         // 切后台 / 来电 / 下拉控制中心立刻停声（否则退出 App 声音还在响）
@@ -509,10 +514,18 @@ struct PlayerPage: View {
             pauseForBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            DDAudioSessionGate.invalidate()
             pictureInPicture.didEnterBackground()
             pauseForBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // 被信息页/我的/设置等盖住时不许自己起播：以前每个播放器都直接监听回前台并恢复，
+            // 绕过了 DDPlayback 的遮罩计数 → 停在信息页切出去再回来，外面的视频照样出声。
+            // 遮罩期间交给 DDPlayback.releaseCover() 在真正回到首页时统一恢复。
+            guard !DDPlayback.shared.coverHold else {
+                DYLiveModel.log("DDRESUME skip id=\(id.suffix(6)) cover")
+                return
+            }
             resumeAfterBackground()
         }
         .onChange(of: cleanScreen) { _, _ in
@@ -573,15 +586,26 @@ struct PlayerPage: View {
                 return
             }
             if active {
-                try? AVAudioSession.sharedInstance().setCategory(.playback)
-                try? AVAudioSession.sharedInstance().setActive(true)
+                DYSwipeProbe.active(id)
+                // 先开播：已缓冲够就跳过 AVPlayer 的「评估缓冲速率」等待，直接按目标速率走（抖音同款「零首帧」的关键）
+                DDAudioSessionGate.ensureActive()
+                isPlaying = true
+                if DYPlaybackTelemetry.bufferedAhead(p) >= 1.5, p.currentItem?.status == .readyToPlay,
+                   seamAudio.mode == .fallbackAVPlayer || seamAudio.mode == .noAudio {
+                    p.isMuted = seamAudio.mode == .noAudio || muted
+                    p.playImmediately(atRate: playRate)
+                }
+                seamAudio.setActive(true, isPlaying: true, rate: playRate, muted: muted)
+                DYSwipeProbe.rate()
+                let shown = firstFrame
+                telemetry.begin(p, id: id, duration: knownDuration)
+                DYLiveModel.log("DDFRAME \(id) shown=\(shown) t=\(String(format: "%.2f", p.currentTime().seconds)) audio=\(seamAudio.mode)")
                 #if DEBUG
                 logSwipeStart(p)
                 #endif
-                isPlaying = true
-                seamAudio.setActive(true, isPlaying: true, rate: playRate, muted: muted)
                 watchdog(p)
             } else {
+                telemetry.end()
                 let savedPos = seamAudio.currentMediaTime ?? p.currentTime().seconds
                 isPlaying = false
                 seamAudio.setActive(false, isPlaying: false, rate: 1, muted: true)
@@ -599,7 +623,7 @@ struct PlayerPage: View {
                 // 画面层真正有帧可显示（isReadyForDisplay）就撤掉封面：预加载 / 本地缓存的视频滑过来就是真画面，
                 // 不再「先闪一下封面再播」
                 ZStack {
-                    VideoSurface(player: player, fillWidth: fillWidth, onReady: { if !firstFrame { firstFrame = true } },
+                    VideoSurface(player: player, fillWidth: fillWidth, onReady: { if !firstFrame { firstFrame = true }; DYReadiness.mark(id) },
                                  pictureInPicture: pictureInPicture,
                                  pictureInPictureEnabled: cleanScreen && isActive,
                                  onPictureInPictureClose: {
@@ -627,20 +651,7 @@ struct PlayerPage: View {
                 VideoSurface(player: hd, fillWidth: fillWidth).ignoresSafeArea()
                     .opacity(hdVisible ? 1 : 0.001).allowsHitTesting(false)
             }
-            // 封面只给「还没缓存、还没出帧」的在线视频兜底；本地已缓存的直接等首帧（几十毫秒），不铺封面
-            if !firstFrame, !url.isFileURL, let posterURL {
-                GeometryReader { g in
-                    let screen = g.size.width / max(g.size.height, 1)
-                    let video = videoAspect > 0 ? videoAspect : screen
-                    let fills = DYVideoFit.presentation(fillWidth: fillWidth, videoAspect: video, screenAspect: screen) == .aspectFill
-                    CachedAsyncImage(url: posterURL) { img in
-                        img.resizable().aspectRatio(contentMode: fills ? .fill : .fit)
-                    } placeholder: { Color.clear }
-                    .frame(width: g.size.width, height: g.size.height)
-                }
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-            }
+            // 不再铺首帧图/封面临时顶替：出帧前就是纯黑，出帧即真画面（老板嫌「开头跳一下预览图」）
         }
     }
 
@@ -889,14 +900,15 @@ struct PlayerPage: View {
         seamAudio.bind(player: p, initialPosition: initialPos, isActive: active, isPlaying: playing, rate: playRate, muted: muted, useEngine: !cleanScreen && DDSeamlessController.engineWanted)
     }
 
-    private func setup() {
+    private func setup(prepared: AVPlayer? = nil) {
         #if DEBUG
         if ProcessInfo.processInfo.environment["DOUDUO_FORCE_VLC"] == "1" {
             if knownDuration > 0 { duration = knownDuration }
             startVLC(); return
         }
         #endif
-        let pre = preparedPlayer?()
+        let pre = prepared ?? preparedPlayer?()
+        DYLiveModel.log("DDSETUP \(id.suffix(6)) active=\(isActive) pre=\(pre != nil) status=\(pre?.currentItem?.status.rawValue ?? -1) buf=\(String(format: "%.1f", pre.map { DYPlaybackTelemetry.bufferedAhead($0) } ?? 0))s")
         #if DEBUG
         let preReady = pre?.currentItem?.status == .readyToPlay
         let preBuf = pre?.currentItem?.loadedTimeRanges.first.map { CMTimeGetSeconds($0.timeRangeValue.duration) } ?? 0
@@ -931,7 +943,11 @@ struct PlayerPage: View {
             try? AVAudioSession.sharedInstance().setActive(true)
             p.rate = playRate
         }
-        if shouldPlay { watchdog(p) }
+        if shouldPlay {
+            DYSwipeProbe.active(id)
+            watchdog(p); telemetry.begin(p, id: id, duration: knownDuration)
+        }
+        else { primeFirstFrame(p) }
         #if DEBUG
         if isActive {
             let t0 = Date()
@@ -1097,12 +1113,50 @@ struct PlayerPage: View {
         if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
     }
 
+    /// 提前挂载的相邻页：暂停的 AVPlayer 不会自己解第一帧，画面层一直是黑的，滑进来才开始解 → 「黑屏一下再播」。
+    /// 就绪后 preroll（解码首帧、填满开头缓冲）并把画面停在第一帧，滑过来直接有画面。
+    @State private var primeObs: NSKeyValueObservation?
+    private func primeFirstFrame(_ p: AVPlayer) {
+        guard let it = p.currentItem else { return }
+        let start = (resumePosition ?? 0) > 1 ? CMTime(seconds: resumePosition!, preferredTimescale: 600) : .zero
+        func prime() {
+            guard player === p, !isActive, p.rate == 0 else { return }
+            // 起点 0：开头就是关键帧，直接 preroll（解码首帧 + 缓冲起播所需数据），画面层随即有帧；
+            // 有续播位置时才 seek（容差放宽到前后 0.5 秒，落在最近的关键帧上，不做整段解码）
+            let preroll = {
+                DispatchQueue.main.async {
+                    guard player === p, !isActive, p.rate == 0, p.status == .readyToPlay else { return }
+                    p.preroll(atRate: 1) { _ in }
+                }
+            }
+            if start == .zero { preroll() }
+            else {
+                let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                p.seek(to: start, toleranceBefore: tol, toleranceAfter: tol) { _ in preroll() }
+            }
+        }
+        // 数据一到就登记可播：实测起播 0.10s，比等 preroll 回调快得多。
+        // 之前只在 preroll 完成/画面层出帧时登记，登记慢一步，就变成「每次都要滑第二次」。
+        func markReady() { DYReadiness.mark(id) }
+        if it.status == .readyToPlay { markReady(); prime(); return }
+        primeObs = it.observe(\.status, options: [.new]) { item, _ in
+            guard item.status == .readyToPlay else { return }
+            DispatchQueue.main.async { primeObs?.invalidate(); primeObs = nil; markReady(); prime() }
+        }
+    }
+
     /// 起播看门狗：当前屏 6 秒还没走（网络抖 / 预加载的 item 失效），重建播放项再来一次
     private func watchdog(_ p: AVPlayer) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+        // 起播看门狗：真失败(status=failed)立刻换路；只是还在加载(status=unknown)给到 5 秒再判，
+        // 别把正常加载中的长视频误判成卡死（上一版 2 秒就切，切到了已 403 的直连 CDN，反而黑屏 14–28 秒）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
             guard isActive, isPlaying, player === p, !seeking, vlc == nil else { return }
-            let stuck = p.currentItem == nil || p.currentItem?.status == .failed || p.currentTime().seconds < 0.1
+            let failedNow = p.currentItem?.status == .failed
+            let stuck = p.currentItem == nil || failedNow || p.currentTime().seconds < 0.1
             guard stuck else { return }
+            let st = p.currentItem?.status.rawValue ?? -1
+            let err = p.currentItem?.error.map { "\(($0 as NSError).domain)/\(($0 as NSError).code)" } ?? "-"
+            DYLiveModel.log("DDSTARTDIAG \(id) status=\(st) err=\(err) host=\(url.host ?? "-") alt=\(altURL?.host ?? "-") retried=\(avRetried)")
             if avRetried { startVLC() } else { avRetried = true; rebuild() }
         }
     }
@@ -1223,6 +1277,19 @@ struct PlayerPage: View {
                 let pos = seamAudio.currentMediaTime ?? t.seconds
                 if !seeking { current = pos }
                 if !firstFrame, t.seconds > 0.02 { firstFrame = true }
+                // 往回跳检测：当前页播放中时间倒退（非用户拖动/循环）就记一笔，用来验证「回弹一帧」是否还在
+                if isActive, !seeking, p.rate > 0, lastTick > 0.3, t.seconds + 0.12 < lastTick, t.seconds > 0.05 {
+                    DYLiveModel.log("DDBACKJUMP \(id.suffix(6)) \(String(format: "%.2f→%.2f", lastTick, t.seconds))")
+                }
+                lastTick = t.seconds
+                // 起播/卡顿等待数据时让缓存下载让路（否则长视频被下载抢死，实测等 12 秒）
+                let waiting = player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                DYVideoCache.shared.reportPlaybackWaiting(waiting && isActive)
+                // 长视频：播起来 10 秒后把剩下的几段并发补齐（老板设计，避免一开始就抢带宽）
+                if isActive, !headCompleted, t.seconds > 10, hadStagedHead {
+                    headCompleted = true
+                    Task { await DYVideoCache.shared.completeLong(id: id) }
+                }
                 if isActive { DDNowPlaying.id = id; DDNowPlaying.time = pos }
                 dmClock.sync(pos, playing: isPlaying && p.rate > 0 && !seeking, rate: Double(playRate))
                 refreshNowPlaying(pos)
@@ -1383,6 +1450,7 @@ struct PlayerPage: View {
     }
 
     private func teardown() {
+        primeObs?.invalidate(); primeObs = nil
         pictureInPicture.invalidate()
         cancelUpgrade()
         if let v = vlc { onSavePosition(v.current); v.onEnd = nil; v.onProgress = nil; v.stop(); vlc = nil }

@@ -88,8 +88,17 @@ struct DouDuoApp: App {
     @UIApplicationDelegateAdaptor(DouDuoAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // 信息里的图片/封面都走网页：默认的 URLCache 又小又是内存为主，进聊天每次都要重新下载。
+        // 放大到 512MB 磁盘（跨启动复用），能省掉大部分重复请求。
+        URLCache.shared = URLCache(memoryCapacity: 64 << 20,
+                                   diskCapacity: 512 << 20,
+                                   diskPath: "dd-url-cache")
+    }
+
     var body: some Scene {
         WindowGroup {
+            Group {
             #if DEBUG
             if ProcessInfo.processInfo.environment["DOUDUO_SHARE_LAYOUT"] == "1" {
                 DYForwardLayoutProbe()
@@ -107,6 +116,8 @@ struct DouDuoApp: App {
             DouyinFeedScreen()
                 .preferredColorScheme(.dark)
             #endif
+            }
+            .modifier(DYHingeStateRoot())
         }
         // 退到后台 / 锁屏：短视频按「后台播放」停声。直播走同一条恢复，是否出声看「后台直播声音」。
         // 回到前台会先经过 inactive。这里如果当成后台，会把刚刚恢复的直播立刻停掉。
