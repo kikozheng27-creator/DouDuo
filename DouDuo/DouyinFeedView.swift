@@ -1620,8 +1620,14 @@ struct DYUpstreamFeedScreen: View {
             await live.load(bridge, reset: true)
         }
         .onChange(of: showMessages) { _, open in
+            #if DEBUG
+            if DYDMProbe.enabled { DYChatWebSession.shared.setMessagesVisible(open) }
+            #endif
             if !open { Task { await refreshNoticeUnread() } }
         }
+        #if DEBUG
+        .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
+        #endif
         .task {
             // 启动查一次新版本；关掉后同一版本不再提示
             if let u = await DDUpdateChecker.check() { pendingUpdate = u }
@@ -2669,6 +2675,16 @@ struct DouyinFeedScreen: View {
             }
         }
         .modifier(DYHashtagFilterPresentation())
+        #if DEBUG
+        .background(alignment: .topLeading) {
+            if DYDMProbe.enabled {
+                DYChatWebParkHost()
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        #endif
     }
 }
 
@@ -2927,8 +2943,14 @@ struct DYClassicFeedScreen: View {
             await live.load(bridge, reset: true)
         }
         .onChange(of: showMessages) { _, open in
+            #if DEBUG
+            if DYDMProbe.enabled { DYChatWebSession.shared.setMessagesVisible(open) }
+            #endif
             if !open { Task { await refreshNoticeUnread() } }
         }
+        #if DEBUG
+        .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
+        #endif
         .task {
             // 启动查一次新版本；关掉后同一版本不再提示
             if let u = await DDUpdateChecker.check() { pendingUpdate = u }
