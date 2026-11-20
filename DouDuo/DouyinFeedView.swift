@@ -892,6 +892,9 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         return Task { @MainActor in
             defer { featuredPrefetchBusy = false }
             guard !Task.isCancelled, ready, session == followSession else { return nil }
+            #if DEBUG
+            DYLiveTrace.mark("pip-detail-prefetch-start", gen: input.generation)
+            #endif
             let room = await resolveLivePlaybackRoom(webRid: input.webRid)
             guard !Task.isCancelled, session == followSession,
                   let url = room.flatMap(input.replacement) else { return nil }

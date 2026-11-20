@@ -296,6 +296,11 @@ final class DYLiveModel: ObservableObject {
     private var featuredPrefetch: (input: DYFeaturedPiPInput, session: Int, bridge: DouyinBridge,
                                     task: Task<DYFeaturedPiPMetadata?, Never>)?
     private var pipActiveObserver: NSObjectProtocol?
+    #if DEBUG
+    private var traceFirstProgress: UUID?
+    private var traceVLCPlaying: AnyCancellable?
+    private var traceGap: (generation: UUID, start: TimeInterval, last: TimeInterval, longest: TimeInterval, ticks: Int)?
+    #endif
     var usesAVPlayerSurface: Bool { pipSession.hasTakenOver }
     /// 预备中的 HLS 画面层也要挂进窗口（压在 VLC 下面），首帧才会就绪。
     var mountsPiPLayer: Bool { pipSession.preparing || pipSession.prepared || pipSession.hasTakenOver }
@@ -403,6 +408,44 @@ final class DYLiveModel: ObservableObject {
         stop()
     }
 
+    #if DEBUG
+    nonisolated static func roomTraceTag(_ id: String?) -> String {
+        guard let id else { return "-" }
+        var hasher = Hasher()
+        hasher.combine(id)
+        return String(UInt(bitPattern: hasher.finalize()), radix: 16)
+    }
+
+    /// 记录首帧后 15 秒内 VLC 时钟推进的最大间隔。
+    private func traceProgress(_ time: Double) {
+        guard time > 0, let roomID = loadedRoom, roomID == currentID, roomID == roomRef?.id else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if traceFirstProgress != streamGeneration {
+            traceFirstProgress = streamGeneration
+            DYLiveTrace.mark("vlc-first-progress", gen: streamGeneration,
+                             "videoOut=\(vlc.mediaPlayer.hasVideoOut) sinceSource=\(now - startedAt)")
+        }
+        guard var gap = traceGap, gap.generation == streamGeneration else { return }
+        gap.longest = max(gap.longest, now - gap.last)
+        gap.last = now
+        gap.ticks += 1
+        if now - gap.start >= 15 {
+            DYLiveTrace.mark("vlc-gap", gen: gap.generation,
+                             "window=\(now - gap.start) max=\(gap.longest) ticks=\(gap.ticks) preparing=\(pipSession.preparing) takenOver=\(pipSession.hasTakenOver)")
+            traceGap = nil
+        } else {
+            traceGap = gap
+        }
+    }
+
+    private func traceFirstFrame(warm: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        traceGap = (streamGeneration, now, now, 0, 0)
+        DYLiveTrace.mark("vlc-first-frame", gen: streamGeneration,
+                         "room#=\(Self.roomTraceTag(loadedRoom)) sinceSource=\(now - startedAt) warm=\(warm)")
+    }
+    #endif
+
     /// 写日志不占主线程：时间戳在调用处取，落盘在后台串行队列（滑动起播那一帧不能做磁盘 IO）
     nonisolated static func log(_ s: String) {
         let now = Date()
@@ -435,9 +478,19 @@ final class DYLiveModel: ObservableObject {
 
     /// 回调只认当前这一路：换台后旧的那一路还要 0.6 秒才停，它的就绪 / 出错不能算到新的这一间头上
     private func bind(_ c: VLCPlayerController) {
+        #if DEBUG
+        traceVLCPlaying = c.$isPlaying.removeDuplicates().dropFirst().sink { [weak self, weak c] playing in
+            guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
+                  roomID == self.currentID, roomID == self.roomRef?.id else { return }
+            DYLiveTrace.mark("vlc-playing", gen: self.streamGeneration, "playing=\(playing)")
+        }
+        #endif
         c.onProgress = { [weak self, weak c] time in
             guard let self, let c, c === self.vlc,
                   !self.isPausedAfterPiPReturn, !self.pipSession.isAudibleOwner else { return }
+            #if DEBUG
+            self.traceProgress(time)
+            #endif
             if self.suspended {
                 self.reapplyBackgroundMuteIfNeeded()
             } else if self.vlc.mediaPlayer.audio?.isMuted != DYLivePlaybackGate.foregroundOutputMuted(userMuted: self.muted) {
@@ -450,6 +503,9 @@ final class DYLiveModel: ObservableObject {
             self.ready = true
             self.retryTask?.cancel()
             Self.log("DDLIVE_READY elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)) videoOut=true")
+            #if DEBUG
+            self.traceFirstFrame(warm: false)
+            #endif
             self.preparePiPHandoffWhenActive()
         }
         c.onVideoSize = { [weak self, weak c] size in
@@ -471,6 +527,10 @@ final class DYLiveModel: ObservableObject {
     }
 
     private func unbind(_ c: VLCPlayerController) {
+        #if DEBUG
+        traceVLCPlaying?.cancel()
+        traceVLCPlaying = nil
+        #endif
         c.onProgress = nil; c.onVideoSize = nil; c.onError = nil; c.onEnd = nil; c.onMediaAssigned = nil
     }
 
@@ -558,6 +618,10 @@ final class DYLiveModel: ObservableObject {
         loadedRoom = room.id
         sources = orderedSources(room)
         startCurrentSource()
+        #if DEBUG
+        DYLiveTrace.mark("room-selected", gen: streamGeneration,
+                         "room#=\(Self.roomTraceTag(room.id)) flvCount=\(sources.filter(\.isFLV).count) sourceCount=\(sources.count)")
+        #endif
     }
 
     /// 选了清晰度就把它排最前，起不来才退回其他档。全局清晰度跨直播间保留。
@@ -785,10 +849,20 @@ final class DYLiveModel: ObservableObject {
         vlc.mediaPlayer.audio?.volume = mute ? 0 : 100
         let hasFrame = vlc.mediaPlayer.hasVideoOut && vlc.current > 0
         ready = hasFrame
+        #if DEBUG
+        DYLiveTrace.mark("room-selected", gen: streamGeneration,
+                         "room#=\(Self.roomTraceTag(room.id)) flvCount=\(sources.filter(\.isFLV).count) sourceCount=\(sources.count) warm=true")
+        DYLiveTrace.mark("vlc-source", gen: streamGeneration, "flv=\(w.source.isFLV) cache=\(w.source.cacheMS) warm=true")
+        DYLiveTrace.mark("vlc-playing", gen: streamGeneration, "playing=\(vlc.isPlaying) warm=true")
+        #endif
         if !hasFrame { armSourceTimeout(generation: streamGeneration, flv: w.source.isFLV) }
         Self.log("DDLIVEPLAY protocol=\(w.source.isFLV ? "FLV" : "HLS") q=\(w.source.quality) warm=1 warmed=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms frame=\(hasFrame)")
         if hasFrame {
             Self.log("DDLIVE_READY elapsed=0.000 videoOut=true warm=1")
+            #if DEBUG
+            traceProgress(vlc.current)
+            traceFirstFrame(warm: true)
+            #endif
             preparePiPHandoffWhenActive()
         }
         return true
@@ -978,12 +1052,19 @@ final class DYLiveModel: ObservableObject {
             !Task.isCancelled && session == bridge.followSession && pendingFeaturedPiPInput == input
         }
         guard isCurrent() else { return }
+        #if DEBUG
+        let traceStartedAt = ProcessInfo.processInfo.systemUptime
+        DYLiveTrace.mark("pip-detail-start", gen: input.generation)
+        #endif
         var metadata: DYFeaturedPiPMetadata?
         if let early = featuredPrefetch, early.input == input, early.session == session, early.bridge === bridge {
             let result = await early.task.value
             guard isCurrent() else { return }
             if let result, result.isFresh(at: ProcessInfo.processInfo.systemUptime) { metadata = result }
         }
+        #if DEBUG
+        let usedPrefetch = metadata != nil
+        #endif
         if metadata == nil {
             let room = await bridge.resolveLivePlaybackRoom(webRid: input.webRid)
             guard isCurrent() else { return }
@@ -996,6 +1077,10 @@ final class DYLiveModel: ObservableObject {
         featuredPiPDetail = DYFeaturedPiPDetail(input: input, url: metadata?.url, session: session,
                                                 resolvedAt: metadata?.receivedAt ?? now,
                                                 originalFailure: pipAttempts.lastFailure, reused: false)
+        #if DEBUG
+        DYLiveTrace.mark("pip-detail-result", gen: input.generation,
+                         "prefetched=\(usedPrefetch) hasCandidate=\(metadata != nil) elapsed=\(now - traceStartedAt)")
+        #endif
         guard metadata != nil else { return }
         preparePiPHandoffIfNeeded()
     }
@@ -1004,6 +1089,9 @@ final class DYLiveModel: ObservableObject {
         releaseWarm(reason: "background")
         let reason = DDPlayback.shared.pauseReason
         if reason == .inactive || !visible { return }
+        #if DEBUG
+        pipSession.traceSnapshot("live-suspend", "reason=\(reason) visible=\(visible) retainsAudio=\(wantsBackgroundAudioSession)")
+        #endif
         cancelFeaturedPrefetch()
         if reason == .background,
            loadedRoom == currentID,
@@ -1088,7 +1176,13 @@ final class DYLiveModel: ObservableObject {
     }
 
     private func resumeFromBackground() {
+        #if DEBUG
+        pipSession.traceSnapshot("live-resume", "cover=\(DDPlayback.shared.coverHold)")
+        #endif
         if isPausedAfterPiPReturn {
+            #if DEBUG
+            DYLiveTrace.mark("pip-return-held", gen: streamGeneration, "ready=\(ready)")
+            #endif
             return
         }
         if DDPlayback.shared.coverHold { return }
@@ -1264,6 +1358,9 @@ final class DYLiveModel: ObservableObject {
         returnToVLCObserver = nil
         retryTask?.cancel()
         streamGeneration = UUID()
+        #if DEBUG
+        traceGap = nil
+        #endif
         cancelFeaturedPrefetch()
         lastPreparedHLS = nil
         featuredPiPDetail = nil
@@ -1289,7 +1386,14 @@ final class DYLiveModel: ObservableObject {
     private func preparePiPHandoffIfNeeded() {
         guard pipSession.pictureInPictureController.supported,
               let roomID = loadedRoom, roomID == currentID, roomID == roomRef?.id,
-              roomRef?.isAudioOnly != true, !audioInterrupted, !browsing else { return }
+              roomRef?.isAudioOnly != true, !audioInterrupted, !browsing else {
+            #if DEBUG
+            let sameRoom = loadedRoom != nil && loadedRoom == currentID && loadedRoom == roomRef?.id
+            DYLiveTrace.mark("pip-prep-skip", gen: streamGeneration,
+                             "supported=\(pipSession.pictureInPictureController.supported) sameRoom=\(sameRoom) audioOnly=\(roomRef?.isAudioOnly == true) interrupted=\(audioInterrupted) browsing=\(browsing)")
+            #endif
+            return
+        }
         let decision = pipHandoffDecision(
             vlcShowsPicture: ready && vlc.mediaPlayer.hasVideoOut,
             handoffInProgress: pipSession.phase != .idle,
@@ -1299,6 +1403,10 @@ final class DYLiveModel: ObservableObject {
               case .prepare(let quality, let warmsOnItemReady) = decision,
               liveCanProgress,
               let listedHLS = roomRef?.hlsURL(for: quality) else {
+            #if DEBUG
+            DYLiveTrace.mark("hls-prep-skip", gen: streamGeneration,
+                             "phase=\(pipSession.phase) failures=\(pipAttempts.failures) retryPending=\(pipRetryPending) app=\(UIApplication.shared.applicationState.rawValue) cover=\(DDPlayback.shared.coverHold)")
+            #endif
             return
         }
         let input = featuredPiPInput
@@ -1358,6 +1466,10 @@ final class DYLiveModel: ObservableObject {
             guard let self, let controller, self.ownsPiPSource(generation, roomID, controller) else { return false }
             return self.ready && controller.mediaPlayer.isPlaying && controller.mediaPlayer.hasVideoOut
         })
+        #if DEBUG
+        let candidate = detail?.url == nil ? "listed" : (detail?.reused == true ? "reused-detail" : "detail")
+        DYLiveTrace.mark("pip-candidate", gen: generation, "kind=\(candidate)")
+        #endif
         armPiPLimit(generation: generation, roomID: roomID, limit: DYLivePiPPolicy.liveHandoffPrepareLimit)
     }
 
@@ -1379,6 +1491,10 @@ final class DYLiveModel: ObservableObject {
                 phase: self.pipSession.phase, itemReady: self.pipSession.itemReady,
                 layerReady: self.pipSession.playerLayer.isReadyForDisplay)
             let failure = inferred ?? .stalled
+            #if DEBUG
+            DYLiveTrace.mark("hls-prep-timeout", gen: generation,
+                             "phase=\(self.pipSession.phase) layerReady=\(self.pipSession.playerLayer.isReadyForDisplay) \(self.pipSession.traceItem)")
+            #endif
             self.handlePiPPrepFailure(failure, generation: generation)
         }
     }
@@ -1392,10 +1508,17 @@ final class DYLiveModel: ObservableObject {
             verifiedFeaturedPiPDetail = nil
             featuredPiPDetail = nil
             pipAttempts = DYLivePiPAttempts()
+            #if DEBUG
+            DYLiveTrace.mark("pip-reused-detail-failed", gen: generation)
+            #endif
             preparePiPHandoffIfNeeded()
             return
         }
         let delay = pipAttempts.record(failure)
+        #if DEBUG
+        DYLiveTrace.mark("pip-prep-failed", gen: generation,
+                         "failure=\(failure) failures=\(pipAttempts.failures) retry=\(delay != nil)")
+        #endif
         guard let delay else {
             // 列表可能在旧 item 准备期间已刷新；终态到达后再检查一次当前地址。
             prepareRefreshedFeaturedHLSIfNeeded()
@@ -1408,6 +1531,9 @@ final class DYLiveModel: ObservableObject {
             guard let self, let controller, self.ownsPiPSource(generation, roomID, controller),
                   self.pipRetryPending else { return }
             self.pipRetryPending = false
+            #if DEBUG
+            DYLiveTrace.mark("pip-prep-retry", gen: generation, "attempt=\(self.pipAttempts.attempt)")
+            #endif
             self.preparePiPHandoffIfNeeded()
             self.updateWarmNext()
         }
@@ -1418,6 +1544,10 @@ final class DYLiveModel: ObservableObject {
         guard DYLivePiPPolicy.acceptsCallback(current: streamGeneration, event: generation,
                                         ownerRoom: loadedRoom, eventRoom: roomID) else { return }
         guard liveCanProgress, UIApplication.shared.applicationState == .active, !DDPlayback.shared.coverHold else {
+            #if DEBUG
+            DYLiveTrace.mark("handoff-skip", gen: generation,
+                             "stage=warm app=\(UIApplication.shared.applicationState.rawValue) cover=\(DDPlayback.shared.coverHold)")
+            #endif
             cancelPiPHandoffPreparation()
             return
         }
@@ -1435,6 +1565,10 @@ final class DYLiveModel: ObservableObject {
         if !pipSession.prepared {
             guard pipSession.playerLayer.isReadyForDisplay, liveCanProgress,
                   UIApplication.shared.applicationState == .active else {
+                #if DEBUG
+                DYLiveTrace.mark("handoff-skip", gen: generation,
+                                 "stage=claim layerReady=\(pipSession.playerLayer.isReadyForDisplay) app=\(UIApplication.shared.applicationState.rawValue)")
+                #endif
                 cancelPiPHandoffPreparation()
                 return
             }
@@ -1484,6 +1618,9 @@ final class DYLiveModel: ObservableObject {
         suspendedAt = nil
         stoppedForBackground = false
         audioInterrupted = false
+        #if DEBUG
+        DYLiveTrace.mark("pip-return-vlc", gen: streamGeneration, "reconnect=\(returnAction == .reconnectVLC) paused=\(returnAction == .stayPaused)")
+        #endif
         if returnAction == .reconnectVLC {
             startCurrentSource()
         } else if returnAction == .stayPaused {
@@ -1492,6 +1629,9 @@ final class DYLiveModel: ObservableObject {
             guard currentID == loadedRoom, roomRef?.id == loadedRoom else { return }
             playbackError = nil
             pausedPiPReturn.hold(roomID: loadedRoom, generation: streamGeneration)
+            #if DEBUG
+            DYLiveTrace.mark("pip-return-paused", gen: streamGeneration, "ready=\(ready)")
+            #endif
         } else {
             applyForegroundAudio(reopenTrack: sessionReleased)
             updateWarmNext()
@@ -1507,6 +1647,9 @@ final class DYLiveModel: ObservableObject {
         pipSession.invalidate()
         // A cancelled manual request does not prove this rendition is unsupported.
         if !manualStartFailed { _ = pipAttempts.record(.media) }
+        #if DEBUG
+        DYLiveTrace.mark("pip-unavailable", gen: generation, "takenOver=\(hadTakenOver) manual=\(manualStartFailed)")
+        #endif
         if hadTakenOver {
             fallbackFromHLSToVLC(generation: generation)
         } else if UIApplication.shared.applicationState == .background {
@@ -1565,8 +1708,17 @@ final class DYLiveModel: ObservableObject {
         controller.onMediaAssigned = { [weak self, weak controller] in
             guard let self, let controller, controller === self.vlc,
                   self.streamGeneration == generation, self.loadedRoom == roomID else { return }
+            #if DEBUG
+            if self.currentID == roomID, self.roomRef?.id == roomID {
+                DYLiveTrace.mark("vlc-media-assigned", gen: generation)
+            }
+            #endif
             self.armSourceTimeout(generation: generation, flv: flv)
         }
+        #if DEBUG
+        traceGap = nil
+        DYLiveTrace.mark("vlc-source", gen: generation, "flv=\(flv) cache=\(source.cacheMS)")
+        #endif
         vlc.replace(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
         Self.log("DDLIVEPLAY protocol=\(source.isFLV ? "FLV" : "HLS") q=\(source.quality) cache=\(source.cacheMS) drawable=\(vlc.mediaPlayer.drawable != nil) session=\(sessionOK ? 1 : 0)")
     }
@@ -1654,6 +1806,9 @@ final class DYLiveModel: ObservableObject {
         if pausedPiPReturn.roomID != nil {
             guard isPausedAfterPiPReturn else { return }
             pausedPiPReturn.clear()
+            #if DEBUG
+            DYLiveTrace.mark("pip-return-resume", gen: streamGeneration, "reason=user")
+            #endif
         }
         if isFollowedCatalog, let room = rooms.first(where: { $0.id == currentID }), room.liveStreams.isEmpty {
             playbackError = nil
@@ -1665,9 +1820,15 @@ final class DYLiveModel: ObservableObject {
     }
     func enterRoom() {
         entered = true; clean = false
+        #if DEBUG
+        DYLiveTrace.mark("pip-room-enter", gen: streamGeneration, "via=feed room#=\(Self.roomTraceTag(currentID))")
+        #endif
         Self.log("DDLIVE_ENTER reused=true")
     }
     func leaveRoom() {
+        #if DEBUG
+        DYLiveTrace.mark("pip-room-leave", gen: streamGeneration, "room#=\(Self.roomTraceTag(currentID))")
+        #endif
         cancelFeaturedPrefetch()
         guard visit.followed, let saved = savedFeed else {
             entered = false; clean = false
@@ -1753,6 +1914,9 @@ final class DYLiveModel: ObservableObject {
             Self.log("DDLIVE_ENTER handoff room=\(room.id.suffix(6))")
         }
         play(room)
+        #if DEBUG
+        DYLiveTrace.mark("pip-room-enter", gen: streamGeneration, "via=follow room#=\(Self.roomTraceTag(currentID))")
+        #endif
     }
 
     /// 关注分类里只补当前这一间的播放地址，不换掉整条列表。
@@ -2351,6 +2515,13 @@ struct DYLiveFeed: View {
                 .position(x: pipBadgePane.midX, y: pipBadgePane.midY)
                 .allowsHitTesting(false)
                 .zIndex(1)
+                #if DEBUG
+                .onChange(of: model.manualPiPIndicator, initial: true) { _, status in
+                    guard active, model.entered else { return }
+                    DYLiveTrace.mark("ready-indicator", gen: model.streamGeneration,
+                                     "status=\(status?.rawValue ?? "hidden") layout=\(shown.layout) fits=\(pipBadgeTop != nil)")
+                }
+                #endif
                 if model.rooms.isEmpty { emptyState }
                 else {
                     pages(video: shown.video, interaction: shown.interaction,
@@ -3044,7 +3215,8 @@ struct DYLiveFeed: View {
                 if !userScrolling {
                     gestureStartID = model.currentID
                     #if DEBUG
-                    DYLiveModel.log("DDLIVE_SCROLL count=\(model.rooms.count)")
+                    DYLiveTrace.mark("vlc-scroll", gen: model.streamGeneration,
+                                     "room#=\(DYLiveModel.roomTraceTag(model.currentID)) count=\(model.rooms.count)")
                     #endif
                 }
                 scrollEndTask?.cancel(); userScrolling = true

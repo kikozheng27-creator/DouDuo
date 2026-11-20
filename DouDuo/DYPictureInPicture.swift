@@ -33,6 +33,19 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
     private let cancelledManualControllers = NSHashTable<AVPictureInPictureController>.weakObjects()
     var controllerPossible: Bool { controller?.isPictureInPicturePossible == true }
 
+    #if DEBUG
+    var traceKind = "short"
+    var traceGeneration: UUID?
+    var traceState: String {
+        "kind=\(traceKind) controller=\(controller != nil) enabled=\(enabled) possible=\(controllerPossible) auto=\(controller?.canStartPictureInPictureAutomaticallyFromInline ?? false) active=\(active) starting=\(starting)"
+    }
+
+    private func traceLiveController(_ event: String, _ state: @autoclosure () -> String = "") {
+        guard traceKind == "live" else { return }
+        DYLiveTrace.mark(event, gen: traceGeneration, "\(traceState) \(state())")
+    }
+    #endif
+
     /// Only call from a foreground user gesture while the same prepared layer is still eligible.
     func requestManualStart() -> Bool {
         guard enabled, !active, !starting, !manualStartIssued, !ending,
@@ -40,6 +53,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
               let controller, controller.isPictureInPicturePossible, !controller.isPictureInPictureActive,
               layer?.isReadyForDisplay == true, layer?.player?.timeControlStatus == .playing else { return false }
         manualStartIssued = true
+        #if DEBUG
+        traceLiveController("controller-manual-start")
+        #endif
         controller.startPictureInPicture()
         return true
     }
@@ -136,6 +152,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         let explicitController = manualStartIssued ? controller : nil
         manualStartIssued = false
         if let explicitController {
+            #if DEBUG
+            traceLiveController("controller-manual-cancel")
+            #endif
             // Drop ownership first so a callback from a cancelled request cannot claim this room.
             cancelledManualControllers.add(explicitController)
             releaseController(retainingDelegate: true)
@@ -189,6 +208,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         playingAtStop = nil
         awaitingClose = false
         closeCheck?.cancel()
+        #if DEBUG
+        traceLiveController("controller-will-start")
+        #endif
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -203,6 +225,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         starting = false
         active = true
         fallbackTask?.cancel()
+        #if DEBUG
+        traceLiveController("controller-did-start")
+        #endif
         if !enabled || (onStarted != nil && ending) {
             controller.stopPictureInPicture()
             return
@@ -224,6 +249,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         #if DEBUG
         let failure = error as NSError
         ddWrite("DDPIP failed \(failure.domain) \(failure.code)")
+        traceLiveController("controller-start-failed", "domain=\(failure.domain) code=\(failure.code)")
         #endif
         if onStarted != nil || UIApplication.shared.applicationState == .background { onUnavailable?() }
         if self.controller === controller { releaseControllerIfIdle() }
@@ -242,6 +268,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         stopping = false
         starting = false
         active = false
+        #if DEBUG
+        traceLiveController("controller-did-stop", "restoring=\(restoring)")
+        #endif
         guard onStarted != nil else {
             if !restoring, UIApplication.shared.applicationState == .background { onBackgroundClose?() }
             restoring = false

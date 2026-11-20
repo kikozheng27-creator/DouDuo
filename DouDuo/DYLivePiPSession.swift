@@ -4,6 +4,19 @@ import Combine
 import SwiftUI
 import UIKit
 
+#if DEBUG
+/// 直播画中画时间线只记录事件、代次和经过筛选的状态字段。
+enum DYLiveTrace {
+    nonisolated static func mark(_ event: String, gen: UUID?, _ state: String = "") {
+        #if DEBUG
+        let time = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+        let tag = gen.map { String($0.uuidString.prefix(4)) } ?? "----"
+        DYLiveModel.log("DDLPT t=\(time) gen=\(tag) \(event)\(state.isEmpty ? "" : " " + state)")
+        #endif
+    }
+}
+#endif
+
 @MainActor
 final class DYLivePiPSession: ObservableObject {
     private enum ManualRequest: Equatable { case awaitingPlayback, issued }
@@ -48,6 +61,11 @@ final class DYLivePiPSession: ObservableObject {
     private var settleTask: Task<Void, Never>?
     private var warmsOnItemReady = false
 
+    #if DEBUG
+    private var traceAppObservers: [NSObjectProtocol] = []
+    private var tracePrepareStartedAt: TimeInterval = 0
+    #endif
+
     /// VLC 仍在出画出声；HLS 在下面预备或静音试播。
     var preparing: Bool { phase == .preparing || phase == .warming }
     var prepared: Bool { phase == .prepared }
@@ -69,6 +87,14 @@ final class DYLivePiPSession: ObservableObject {
         rateObserver = NotificationCenter.default.addObserver(
             forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main) { [weak self] note in
             let hasReason = note.userInfo?[AVPlayer.rateDidChangeReasonKey] != nil
+            #if DEBUG
+            let reason = (note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason)?.rawValue ?? "-"
+            MainActor.assumeIsolated {
+                guard let self, self.player.currentItem != nil else { return }
+                DYLiveTrace.mark("av-rate", gen: self.generation,
+                                 "rate=\(self.player.rate) reason=\(reason) owner=\(self.audibleOwner) \(self.traceItem)")
+            }
+            #endif
             MainActor.assumeIsolated { self?.recoverUnexplainedPause(hasReason: hasReason) }
         }
         pictureInPictureChange = pictureInPicture.objectWillChange.sink { [weak self] _ in
@@ -81,12 +107,93 @@ final class DYLivePiPSession: ObservableObject {
         }
         activeObserver = NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in self?.cancelPendingStart() }
+        #if DEBUG
+        pictureInPicture.traceKind = "live"
+        #endif
     }
 
     deinit {
         if let rateObserver { NotificationCenter.default.removeObserver(rateObserver) }
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        #if DEBUG
+        for observer in traceAppObservers { NotificationCenter.default.removeObserver(observer) }
+        #endif
     }
+
+    #if DEBUG
+    private func observeTraceNotifications(item: AVPlayerItem, generation: UUID, roomID: String) {
+        removeTraceObservers()
+        let appEvents: [(Notification.Name, String)] = [
+            (UIApplication.willResignActiveNotification, "app-will-resign"),
+            (UIApplication.didEnterBackgroundNotification, "app-did-background"),
+            (UIApplication.willEnterForegroundNotification, "app-will-foreground"),
+            (UIApplication.didBecomeActiveNotification, "app-did-active"),
+        ]
+        traceAppObservers += appEvents.map { name, event in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak item] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let item, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
+                    self.traceSnapshot(event)
+                }
+            }
+        }
+        let audioEvents: [(Notification.Name, String, String)] = [
+            (AVAudioSession.routeChangeNotification, "audio-route", AVAudioSessionRouteChangeReasonKey),
+            (AVAudioSession.interruptionNotification, "audio-interruption", AVAudioSessionInterruptionTypeKey),
+        ]
+        traceAppObservers += audioEvents.map { name, event, key in
+            NotificationCenter.default.addObserver(forName: name, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self, weak item] note in
+                let reason = (note.userInfo?[key] as? UInt) ?? 99
+                MainActor.assumeIsolated {
+                    guard let self, let item, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
+                    DYLiveTrace.mark(event, gen: generation, "reason=\(reason) phase=\(self.phase) owner=\(self.audibleOwner)")
+                }
+            }
+        }
+        let itemEvents: [(Notification.Name, String)] = [
+            (AVPlayerItem.playbackStalledNotification, "av-item-stalled"),
+            (AVPlayerItem.didPlayToEndTimeNotification, "av-item-end"),
+            (AVPlayerItem.failedToPlayToEndTimeNotification, "av-item-failed-to-end"),
+        ]
+        traceAppObservers += itemEvents.map { name, event in
+            NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) { [weak self, weak item] note in
+                let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                MainActor.assumeIsolated {
+                    guard let self, let item, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
+                    DYLiveTrace.mark(event, gen: generation,
+                                     "domain=\(error?.domain ?? "-") code=\(error?.code ?? 0) owner=\(self.audibleOwner) \(self.traceItem)")
+                }
+            }
+        }
+    }
+
+    private func removeTraceObservers() {
+        for observer in traceAppObservers { NotificationCenter.default.removeObserver(observer) }
+        traceAppObservers.removeAll()
+    }
+
+    func traceSnapshot(_ event: String, _ state: String = "") {
+        guard phase != .idle else { return }
+        DYLiveTrace.mark(event, gen: generation,
+                         "owner=\(audibleOwner) phase=\(phase) rate=\(player.rate) tcs=\(player.timeControlStatus.rawValue) layerReady=\(playerLayer.isReadyForDisplay) inWindow=\(inlineView?.window != nil) \(pictureInPicture.traceState) \(state)")
+    }
+
+    private var traceSincePrepare: String {
+        "sincePrepare=" + String(format: "%.3f", ProcessInfo.processInfo.systemUptime - tracePrepareStartedAt)
+    }
+
+    var traceItem: String {
+        guard let item = player.currentItem else { return "item=none" }
+        let loaded = item.loadedTimeRanges.last?.timeRangeValue
+        let seekable = item.seekableTimeRanges.last?.timeRangeValue
+        func span(_ range: CMTimeRange?) -> String {
+            guard let range else { return "-" }
+            return String(format: "%.2f..%.2f", range.start.seconds, range.end.seconds)
+        }
+        return String(format: "cur=%.2f ", item.currentTime().seconds)
+            + "loaded=\(span(loaded)) seekable=\(span(seekable)) keepUp=\(item.isPlaybackLikelyToKeepUp) empty=\(item.isPlaybackBufferEmpty) itemStatus=\(item.status.rawValue)"
+    }
+    #endif
 
     private func prepare(asset: AVURLAsset, generation: UUID, roomID: String) {
         self.generation = generation
@@ -94,6 +201,12 @@ final class DYLivePiPSession: ObservableObject {
         audibleOwner = DYLivePiPPolicy.ownerAfterPrepare
         let item = AVPlayerItem(asset: asset)
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        #if DEBUG
+        tracePrepareStartedAt = ProcessInfo.processInfo.systemUptime
+        pictureInPicture.traceGeneration = generation
+        DYLiveTrace.mark("hls-prep-start", gen: generation, "warmsOnItemReady=\(warmsOnItemReady)")
+        observeTraceNotifications(item: item, generation: generation, roomID: roomID)
+        #endif
         observeItem(item, generation: generation, roomID: roomID)
         player.replaceCurrentItem(with: item)
         player.pause()
@@ -136,6 +249,9 @@ final class DYLivePiPSession: ObservableObject {
                                         ownerRoom: self.roomID, eventRoom: roomID) else { return }
         recoveredUnexplainedPause = false
         transition(to: .warming)
+        #if DEBUG
+        DYLiveTrace.mark("pip-warm-start", gen: generation, "\(traceSincePrepare) \(traceItem)")
+        #endif
         player.isMuted = true
         if let item = player.currentItem,
            let loaded = item.loadedTimeRanges.last?.timeRangeValue, loaded.duration.seconds > 0 {
@@ -154,16 +270,25 @@ final class DYLivePiPSession: ObservableObject {
             if DYLivePiPPolicy.playsWithoutVideoTrack(playing: true, layerReady: false,
                                                       audioTracks: types.filter { $0 == .audio }.count,
                                                       videoTracks: types.filter { $0 == .video }.count) {
+                #if DEBUG
+                DYLiveTrace.mark("pip-warm-no-video", gen: generation, "\(traceSincePrepare) \(traceItem)")
+                #endif
                 onPrepFailed?(.noPicture)
             }
             return
         }
+        #if DEBUG
+        DYLiveTrace.mark("pip-warm-playing", gen: generation, "\(traceSincePrepare) \(traceItem)")
+        #endif
         onPlaying?()
     }
 
     func finishPreparation() {
         guard phase == .warming, let item = player.currentItem else { return }
         guard isCompatibleVideo(item) else {
+            #if DEBUG
+            DYLiveTrace.mark("pip-codec-rejected", gen: generation)
+            #endif
             onPrepFailed?(.media)
             return
         }
@@ -171,6 +296,9 @@ final class DYLivePiPSession: ObservableObject {
         validatedItem = item
         player.pause()
         transition(to: .prepared)
+        #if DEBUG
+        DYLiveTrace.mark("pip-prepared", gen: generation, "codec=avc1 \(traceSincePrepare)")
+        #endif
         syncPictureInPictureAttachment()
         let generation = self.generation
         startupTask = Task { [weak self] in
@@ -200,6 +328,10 @@ final class DYLivePiPSession: ObservableObject {
         let validated = item != nil && item === validatedItem
         let compatible = item.map(isCompatibleVideo) ?? false
         let current = canUsePreparedItem?() == true
+        #if DEBUG
+        DYLiveTrace.mark("pip-claim-check", gen: generation,
+                         "validated=\(validated) itemReady=\(itemReady) compatible=\(compatible) current=\(current) active=\(pipActive) \(traceItem)")
+        #endif
         guard validated, itemReady, compatible, current else {
             onUnavailable?()
             return
@@ -237,6 +369,9 @@ final class DYLivePiPSession: ObservableObject {
     @discardableResult
     func requestManualPiP() -> Bool {
         guard manualPiPAvailable else { return false }
+        #if DEBUG
+        traceSnapshot("pip-manual-prime")
+        #endif
         manualRequest = .awaitingPlayback
         manualRequestInProgress = true
         player.isMuted = true
@@ -253,6 +388,9 @@ final class DYLivePiPSession: ObservableObject {
               canUsePreparedItem?() == true, canStartPreparedPlayback?() == true,
               player.timeControlStatus == .playing else { return }
         manualRequest = .issued
+        #if DEBUG
+        traceSnapshot("pip-manual-issued")
+        #endif
         if !pictureInPicture.requestManualStart() {
             onUnavailable?()
         }
@@ -294,12 +432,18 @@ final class DYLivePiPSession: ObservableObject {
         startupTask?.cancel()
         startupTask = nil
         startup.didStart()
+        #if DEBUG
+        traceSnapshot("pip-system-start")
+        #endif
         claimPiPIfPlaying()
         // Only actual playback still pending may use the remainder of the same deadline.
         if prepared, startup.stage == .active { armStartupDeadline() }
     }
 
     private func systemWillReturn(wasPlaying: Bool) {
+        #if DEBUG
+        traceSnapshot("pip-system-return", "playing=\(wasPlaying)")
+        #endif
         playAfterReturn = wasPlaying
         systemWillStop()
     }
@@ -323,6 +467,11 @@ final class DYLivePiPSession: ObservableObject {
 
     private func transition(to next: DYLivePiPPhase) {
         guard phase != next else { return }
+        #if DEBUG
+        if next != .preparing {
+            DYLiveTrace.mark("pip-phase", gen: generation, "from=\(phase) to=\(next)")
+        }
+        #endif
         phase = next
     }
 
@@ -340,6 +489,9 @@ final class DYLivePiPSession: ObservableObject {
         self.vlc = vlc
         self.userMuted = userMuted
         recoveredUnexplainedPause = false
+        #if DEBUG
+        DYLiveTrace.mark("handoff-start", gen: generation, "\(traceSincePrepare) \(traceItem)")
+        #endif
         vlc.outputMuted = true
         vlc.mediaPlayer.audio?.isMuted = true
         vlc.stop()
@@ -347,6 +499,9 @@ final class DYLivePiPSession: ObservableObject {
         if player.rate == 0 { player.play() }
         audibleOwner = DYLivePiPPolicy.owner(after: .claim, from: audibleOwner)
         transition(to: .takenOver)
+        #if DEBUG
+        traceSnapshot("handoff-done", "avMuted=\(player.isMuted) vlcMuted=\(vlc.mediaPlayer.audio?.isMuted ?? true)")
+        #endif
         settleTask?.cancel()
         settleTask = Task { [weak self] in
             do { try await Task.sleep(for: DYLivePiPPolicy.handoffSettleLimit) } catch { return }
@@ -359,6 +514,9 @@ final class DYLivePiPSession: ObservableObject {
         settleTask?.cancel()
         settleTask = nil
         pipWantsAttach = true
+        #if DEBUG
+        traceSnapshot("handoff-settled")
+        #endif
         syncPictureInPictureAttachment()
     }
 
@@ -367,6 +525,10 @@ final class DYLivePiPSession: ObservableObject {
                              foregroundOutputMuted: Bool) {
         guard DYLivePiPPolicy.acceptsCallback(current: self.generation, event: generation,
                                         ownerRoom: self.roomID, eventRoom: roomID) else { return }
+        #if DEBUG
+        DYLiveTrace.mark("owner-release", gen: generation, "from=\(audibleOwner)")
+        removeTraceObservers()
+        #endif
         settleTask?.cancel()
         settleTask = nil
         player.pause()
@@ -434,6 +596,9 @@ final class DYLivePiPSession: ObservableObject {
     /// 离开时在播、系统画中画起来时却停着（接管后 VLC 停止带来的无原因暂停落在离开途中）：接着播。
     private func resumeAfterPictureInPictureStart() {
         guard phase == .takenOver, player.rate == 0, let item = player.currentItem else { return }
+        #if DEBUG
+        DYLiveTrace.mark("av-resume-pip-start", gen: generation, traceItem)
+        #endif
         if let loaded = item.loadedTimeRanges.last?.timeRangeValue, loaded.duration.seconds > 0 {
             playInsideLiveWindow(item: item, loaded: loaded, generation: generation, phase: .takenOver)
         } else {
@@ -449,6 +614,12 @@ final class DYLivePiPSession: ObservableObject {
     }
 
     func invalidate() {
+        #if DEBUG
+        if phase != .idle {
+            DYLiveTrace.mark("session-invalidate", gen: generation, "phase=\(phase) \(traceSincePrepare)")
+        }
+        removeTraceObservers()
+        #endif
         statusObservation?.invalidate()
         statusObservation = nil
         readyObservation?.invalidate()
@@ -496,6 +667,16 @@ final class DYLivePiPSession: ObservableObject {
         timeControlObservation?.invalidate()
         possibleObserver?.cancel()
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] player, change in
+            #if DEBUG
+            if let item, player.currentItem === item, let status = change.newValue?.rawValue {
+                let reason = player.reasonForWaitingToPlay?.rawValue ?? "-"
+                Task { @MainActor [weak self] in
+                    guard let self, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
+                    DYLiveTrace.mark("av-tcs", gen: generation,
+                                     "status=\(status) wait=\(reason) owner=\(self.audibleOwner)")
+                }
+            }
+            #endif
             guard let item, player.currentItem === item, change.newValue == .playing else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
@@ -519,12 +700,19 @@ final class DYLivePiPSession: ObservableObject {
                 self.objectWillChange.send()
                 if item.status == .failed {
                     let error = item.error as NSError?
+                    #if DEBUG
+                    DYLiveTrace.mark("hls-item-failed", gen: generation,
+                                     "domain=\(error?.domain ?? "-") code=\(error?.code ?? 0) \(self.traceSincePrepare)")
+                    #endif
                     if self.preparing {
                         self.onPrepFailed?(DYLivePiPPolicy.itemFailure(errorDomain: error?.domain))
                     } else {
                         self.onUnavailable?()
                     }
                 } else if item.status == .readyToPlay {
+                    #if DEBUG
+                    DYLiveTrace.mark("hls-item-ready", gen: generation, "\(self.traceSincePrepare) \(self.traceItem)")
+                    #endif
                     if self.phase == .preparing, self.warmsOnItemReady, self.player.currentItem === item {
                         self.onReady?()
                     } else {
@@ -538,6 +726,9 @@ final class DYLivePiPSession: ObservableObject {
                 guard let self, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
                 self.objectWillChange.send()
                 guard layer.isReadyForDisplay else { return }
+                #if DEBUG
+                DYLiveTrace.mark("hls-layer-ready", gen: generation, "\(self.traceSincePrepare) \(self.traceItem)")
+                #endif
                 if self.phase == .preparing {
                     self.onReady?()
                 } else if self.phase == .warming {
@@ -560,8 +751,27 @@ final class DYLivePiPSession: ObservableObject {
     /// 暂停的 AVPlayer 不会自己解第一帧（短视频预热同样如此）；preroll 让首帧进到画面层，rate 仍为 0。
     private func prerollIfPreparing(_ item: AVPlayerItem) {
         guard phase == .preparing, player.currentItem === item, player.rate == 0,
-              player.status == .readyToPlay else { return }
+              player.status == .readyToPlay else {
+            #if DEBUG
+            DYLiveTrace.mark("hls-preroll-skip", gen: generation,
+                             "phase=\(phase) current=\(player.currentItem === item) rate=\(player.rate) playerStatus=\(player.status.rawValue)")
+            #endif
+            return
+        }
+        #if DEBUG
+        DYLiveTrace.mark("hls-preroll-start", gen: generation, traceSincePrepare)
+        let generation = self.generation
+        let roomID = self.roomID
+        player.preroll(atRate: 1) { [weak self, weak item] completed in
+            Task { @MainActor [weak self, weak item] in
+                guard let self, let item, let roomID,
+                      self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
+                DYLiveTrace.mark("hls-preroll-done", gen: generation, "completed=\(completed) \(self.traceSincePrepare)")
+            }
+        }
+        #else
         player.preroll(atRate: 1, completionHandler: nil)
+        #endif
     }
 
     /// AVPlayer 在试播或接管后被系统不带原因地停下（暂停预备的播放头停在 0，不在直播窗口里时会这样）。
@@ -577,6 +787,9 @@ final class DYLivePiPSession: ObservableObject {
         recoveredUnexplainedPause = true
         let generation = self.generation
         let recoveringPhase = phase
+        #if DEBUG
+        DYLiveTrace.mark("av-resume-armed", gen: generation, "phase=\(phase) \(traceItem)")
+        #endif
         liveWindowObservation = item.observe(\.loadedTimeRanges, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == generation, self.phase == recoveringPhase,
@@ -597,15 +810,24 @@ final class DYLivePiPSession: ObservableObject {
             livePoint: item.seekableTimeRanges.last?.timeRangeValue.end.seconds)
         guard case .seek(let seconds) = position else {
             player.play()
+            #if DEBUG
+            DYLiveTrace.mark("av-play", gen: generation, "phase=\(expected) inPlace=true \(traceItem)")
+            #endif
             if expected == .takenOver { settleHandoff(generation: generation) }
             return
         }
+        #if DEBUG
+        DYLiveTrace.mark("av-seek", gen: generation, "phase=\(expected) target=\(seconds) \(traceItem)")
+        #endif
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == generation, self.phase == expected,
                       self.player.currentItem === item else { return }
                 self.player.play()
+                #if DEBUG
+                DYLiveTrace.mark("av-play", gen: generation, "phase=\(expected) inPlace=false \(self.traceItem)")
+                #endif
                 if expected == .takenOver { self.settleHandoff(generation: generation) }
             }
         }
