@@ -1444,7 +1444,7 @@ final class DYLiveModel: ObservableObject {
         },
                                   onBackgroundClose: { [weak self, weak controller] in
             guard let self, let controller, self.ownsPiPSource(generation, roomID, controller) else { return }
-            self.stop()
+            self.stopAfterPiPClosedInBackground()
             DDPlayback.shared.releaseAudioSessionIfIdleInBackground()
         },
                                   onUnavailable: { [weak self, weak controller] in
@@ -1858,6 +1858,23 @@ final class DYLiveModel: ObservableObject {
             play(restored)
         }
     }
+    /// 小窗在后台被关掉：停流，但记下「这次后台停过媒体」，回前台走一次性重连。
+    /// 只调 `stop()` 会把 `suspended` 清掉，回前台的 `recovery` 判为 already-foreground，房间一直不重连。
+    private func stopAfterPiPClosedInBackground() {
+        stop()
+        guard roomRef != nil else { return }
+        suspended = true
+        suspendedAt = Date()
+        stoppedForBackground = true
+        sessionReleased = true
+        #if DEBUG
+        DYLiveTrace.mark("pip-closed-background", gen: streamGeneration,
+                         "app=\(UIApplication.shared.applicationState.rawValue)")
+        #endif
+        // 关窗后 400ms 内已回到前台：那次 didBecomeActive 因 awaitingClose 早退，这里补一次。
+        if UIApplication.shared.applicationState == .active { resumeFromBackground() }
+    }
+
     func stop() {
         manualPiPNotice = nil
         pausedPiPReturn.clear()

@@ -76,6 +76,25 @@ _ = obs
                 self.assertNotIn("change.newValue", block, f"{path.name}: read player.timeControlStatus instead")
                 start = i + 1
 
+    def test_background_pip_close_reconnects_on_return(self):
+        """2026-11-20 真机：后台关小窗后回 App 不重连，只能手动点重连。"""
+        source = (APP / "DouyinLiveRoom.swift").read_text()
+        prepare = source[source.index("onBackgroundClose: {"):source.index("onUnavailable: {")]
+        self.assertIn("self.stopAfterPiPClosedInBackground()", prepare)
+        self.assertNotIn("self.stop()", prepare)
+        helper = definition(source, "    private func stopAfterPiPClosedInBackground()")
+        # stop() clears `suspended`; the reconnect marks must come after it.
+        after = helper[helper.index("stop()"):]
+        for mark in ("suspended = true", "stoppedForBackground = true", "sessionReleased = true"):
+            self.assertIn(mark, after)
+        self.assertLess(after.index("stoppedForBackground = true"), after.index("resumeFromBackground()"))
+        self.assertIn("applicationState == .active { resumeFromBackground() }", helper)
+        resume = definition(source, "    private func resumeFromBackground()")
+        self.assertLess(resume.index("if pip.awaitingClose { return }"), resume.index("if stoppedForBackground {"))
+        self.assertIn("play(room)", resume[resume.index("if stoppedForBackground {"):])
+        gate = definition(source, "    static func recovery(")
+        self.assertIn('guard suspended || interrupted else { return (.ignore, "already-foreground") }', gate)
+
     def test_expiration_resets_before_reloading(self):
         live = (APP / "DouyinLiveRoom.swift").read_text()
         method = definition(live, "    func sessionDidExpire(")
