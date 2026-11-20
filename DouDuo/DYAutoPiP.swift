@@ -36,4 +36,10 @@ enum DYAutoPiP {
     static func resumesAfterPiPStart(playingWhenLeaving: Bool, playerPaused: Bool) -> Bool {
         playingWhenLeaving && playerPaused
     }
+
+    static func shortVideoReturnPlaying(active: Bool, starting: Bool, playingWhenLeaving: Bool,
+                                        playingAtStop: Bool?, playing: Bool) -> Bool {
+        if starting && !active { return playingWhenLeaving }
+        return playingAtStop ?? playing
+    }
 }

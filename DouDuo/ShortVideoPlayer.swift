@@ -825,6 +825,7 @@ struct PlayerPage: View {
         }
         // 切后台 / 来电 / 下拉控制中心立刻停声（否则退出 App 声音还在响）
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            pictureInPicture.sampleShortVideoPlaybackOnExit(keepingPlayback: keepsPlaybackOnBackgroundExit)
             pauseForBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: DDAudioSessionGate.lostNotification)) { _ in
@@ -1015,6 +1016,7 @@ struct PlayerPage: View {
                                  onPictureInPictureClose: {
                                      userPaused = true
                                      pauseInlineForBackground()
+                                     DDPlayback.shared.releaseAudioSessionIfIdleInBackground()
                                  },
                                  onPictureInPictureUnavailable: {
                                      if !DDPlayback.bgPlay { pauseInlineForBackground() }
@@ -1903,6 +1905,14 @@ struct PlayerPage: View {
         }
     }
 
+    private var behindOfflineLibrary: Bool {
+        DDPlayback.shared.offlineLibraryPresented && offlineContext?.inLibrary != true
+    }
+
+    private var keepsPlaybackOnBackgroundExit: Bool {
+        !behindOfflineLibrary && !DDPlayback.shared.coverHold && pictureInPicture.keepsPlaybackOnExit
+    }
+
     /// 失焦/切后台：短视频立即暂停。音频会话由 DDPlayback 统一释放，
     /// 避免把仍在出声的直播会话一起拆掉。「后台播放」打开时这里直接返回。
     /// 应该在播（当前条、没被用户暂停、能控制播放）却 rate=0：多半是别的播放器把音频会话关了，重新激活接着播
@@ -1954,9 +1964,8 @@ struct PlayerPage: View {
     }
 
     private func pauseForBackground() {
-        let behindOfflineLibrary = DDPlayback.shared.offlineLibraryPresented && offlineContext?.inLibrary != true
         if behindOfflineLibrary, DDRemoteOwner.instance == playbackID { clearRemote() }
-        if !behindOfflineLibrary && !DDPlayback.shared.coverHold && pictureInPicture.keepsPlaybackOnExit {
+        if keepsPlaybackOnBackgroundExit {
             pictureInPicture.notePlayingOnExit()
             // 要进系统画中画：前台变速时声音可能交给了独立引擎，小窗只认 AVPlayer 原生声音 → 先交回再离开。
             // 这里由 DDPlayback.pauseAll 在停引擎之前调用，交回后引擎停了也不影响原生声音。

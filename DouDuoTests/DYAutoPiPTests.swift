@@ -56,6 +56,20 @@ struct DYAutoPiPTests {
         #expect(DYAutoPiP.resumesAfterPiPStart(playingWhenLeaving: true, playerPaused: false) == false)
     }
 
+    @Test func returningDuringStartupUsesExitIntent() {
+        #expect(DYAutoPiP.shortVideoReturnPlaying(active: false, starting: true, playingWhenLeaving: true,
+                                                  playingAtStop: false, playing: false))
+        #expect(DYAutoPiP.shortVideoReturnPlaying(active: false, starting: true, playingWhenLeaving: false,
+                                                  playingAtStop: true, playing: true) == false)
+    }
+
+    @Test func returningFromActivePiPPrefersStopSnapshotThenCurrentPlayback() {
+        #expect(DYAutoPiP.shortVideoReturnPlaying(active: true, starting: false, playingWhenLeaving: true,
+                                                  playingAtStop: false, playing: true) == false)
+        #expect(DYAutoPiP.shortVideoReturnPlaying(active: true, starting: false, playingWhenLeaving: false,
+                                                  playingAtStop: nil, playing: true))
+    }
+
     @Test func preferencePersistsAcrossDefaultsInstances() {
         let suite = "DYAutoPiPTests.persistence"
         let first = UserDefaults(suiteName: suite)!

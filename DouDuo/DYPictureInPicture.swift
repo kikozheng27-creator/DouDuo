@@ -124,6 +124,11 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         playingWhenLeaving = true
     }
 
+    func sampleShortVideoPlaybackOnExit(keepingPlayback: Bool) {
+        guard onStarted == nil else { return }
+        playingWhenLeaving = keepingPlayback && (layer?.player?.rate ?? 0) > 0
+    }
+
     func didEnterBackground() {
         fallbackTask?.cancel()
         guard enabled else { return }
@@ -142,9 +147,12 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
     func returnToInline() {
         fallbackTask?.cancel()
         closeCheck?.cancel()
+        if onStarted == nil, active || starting {
+            applyReturnPlaybackSnapshot()
+        }
         playingWhenLeaving = false
         if active || starting {
-            applyReturnPlaybackSnapshot()
+            if onStarted != nil { applyReturnPlaybackSnapshot() }
             restoring = true
             controller?.stopPictureInPicture()
         }
@@ -155,12 +163,15 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         if onStarted == nil {
             // The app, system restore, and didStop can all report the same return.
             guard !didApplyShortVideoReturnSnapshot else { return }
-            playingAtStop = playingAtStop ?? ((layer?.player?.rate ?? 0) > 0)
+            let snapshot = DYAutoPiP.shortVideoReturnPlaying(
+                active: active, starting: starting, playingWhenLeaving: playingWhenLeaving,
+                playingAtStop: playingAtStop, playing: (layer?.player?.rate ?? 0) > 0)
+            playingAtStop = snapshot
             didApplyShortVideoReturnSnapshot = true
-        } else if restoring {
-            return
+            onWillReturn(snapshot)
+        } else if !restoring {
+            onWillReturn(playingAtStop ?? ((layer?.player?.rate ?? 0) > 0))
         }
-        onWillReturn(playingAtStop ?? ((layer?.player?.rate ?? 0) > 0))
     }
 
     func invalidate() {
@@ -220,6 +231,8 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
 
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         guard self.controller === controller else { return }
+        // Only upgrade: the resign-active sample already cleared stale values, and the
+        // system may pause the player before willStart.
         if onStarted == nil, !playingWhenLeaving { notePlayingOnExit() }
         starting = true
         restoring = false
@@ -303,6 +316,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
                 applyReturnPlaybackSnapshot()
             }
             playingAtStop = nil
+            // Keep the applied flag until the next start or invalidation: system restore can arrive after didStop.
             restoring = false
             if self.controller === controller { releaseControllerIfIdle() }
             return
