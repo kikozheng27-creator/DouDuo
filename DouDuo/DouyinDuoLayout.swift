@@ -386,6 +386,29 @@ enum DYReservedNudge {
     }
 }
 
+/// Observe the panel so header padding and caption scrolling cannot affect its measurement.
+struct DYCommentHeaderInsetMeasure: ViewModifier {
+    @Binding var inset: CGFloat
+
+    func body(content: Content) -> some View {
+        content.background {
+            GeometryReader { pane in
+                let occlusions: [CGRect] = {
+                    if #available(iOS 27.1, *) {
+                        return pane.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed)
+                            .filter(\.isActive).map(\.frame)
+                    }
+                    return []
+                }()
+                let top = DYCommentHeaderInset.resolve(windowSafeTop: DYDuoMetrics.windowSafeTop,
+                                                       paneTop: pane.frame(in: .global).minY,
+                                                       paneWidth: pane.size.width, activeOcclusions: occlusions)
+                Color.clear.onChange(of: top, initial: true) { _, value in inset = value }
+            }
+        }
+    }
+}
+
 // MARK: - Shared comments presentation
 
 enum DYBottomSheetKind {

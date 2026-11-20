@@ -76,6 +76,7 @@ targets:
       - path: DouDuo/DYVideoFit.swift
       - path: DouDuo/DYShareLinkParse.swift
       - path: DouDuo/DYKeyStateProbe.swift
+      - path: DouDuo/DYCommentHeaderInset.swift
       - path: DouDuoTests
     settings:
       base:

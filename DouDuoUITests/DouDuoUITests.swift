@@ -3798,6 +3798,66 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
+    func testCrossLayoutCommentsCloseInEveryMode() throws {
+        continueAfterFailure = false
+        for mode in ["classic", "rail", "minimal", "duoClassic"] {
+            let app = crossLayoutFixture(mode)
+            app.launch()
+            defer { app.terminate() }
+            XCTAssertTrue(wait(label: "hashtag-cat", on: app.staticTexts["douyin.currentID"].firstMatch, timeout: 20))
+            try crossLayoutOpenComments(app, label: mode)
+            let list = app.scrollViews["douyin.comments.list"].firstMatch
+            XCTAssertTrue(list.waitForExistence(timeout: 10), mode)
+            let close = app.buttons["douyin.comments.close"].firstMatch
+            XCTAssertTrue(close.waitForExistence(timeout: 5), mode)
+            XCTAssertTrue(close.isHittable, mode)
+            let window = app.windows.firstMatch.frame
+            let frame = close.frame
+            XCTAssertGreaterThanOrEqual(frame.width, 43.5, mode)
+            XCTAssertGreaterThanOrEqual(frame.height, 43.5, mode)
+            XCTAssertGreaterThanOrEqual(frame.minX, window.minX - 0.5, mode)
+            XCTAssertGreaterThanOrEqual(frame.minY, window.minY - 0.5, mode)
+            XCTAssertLessThanOrEqual(frame.maxX, window.maxX + 0.5, mode)
+            XCTAssertLessThanOrEqual(frame.maxY, window.maxY + 0.5, mode)
+            let status = app.statusBars.firstMatch
+            if status.exists, !status.frame.isEmpty, status.frame != window {
+                XCTAssertFalse(frame.intersects(status.frame), mode + " X overlaps the exposed status-bar frame")
+            }
+            print("CROSS_LAYOUT_COMMENTS mode=\(mode) window=\(window) close=\(frame) statusAX=\(status.exists)")
+            attach(app, "cross-layout-comments-" + mode)
+            close.tap()
+            XCTAssertTrue(list.waitForNonExistence(timeout: 5), mode + " X must actually dismiss comments")
+            XCTAssertEqual(app.staticTexts["douyin.currentID"].firstMatch.label, "hashtag-cat", mode)
+        }
+    }
+
+    private func crossLayoutFixture(_ mode: String) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["DOUDUO_CHROME_MODE": mode, "DOUDUO_HASHTAG_FIXTURE": "1"]
+        app.launchArguments = ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO",
+                               "-duoduomain_tab_v1", "首页", "-douduo_dismissed_update_v1", "9.9.9"]
+        return app
+    }
+
+    private func crossLayoutOpenComments(_ app: XCUIApplication, label: String) throws {
+        let comments = app.buttons.matching(identifier: "douyin.comments")
+        // The native Duo toolbar can move its action group into its system overflow.
+        let overflow = app.buttons.matching(NSPredicate(format:
+            "identifier != %@ AND (label == %@ OR label == %@)", "douyin.more", "More", "更多"))
+        XCTAssertTrue(waitUntil(timeout: 15) {
+            comments.allElementsBoundByIndex.contains { $0.isHittable }
+                || overflow.allElementsBoundByIndex.contains { $0.isHittable }
+        })
+        if !comments.allElementsBoundByIndex.contains(where: { $0.isHittable }) {
+            let menu = try XCTUnwrap(overflow.allElementsBoundByIndex.first { $0.isHittable })
+            menu.tap()
+            attach(app, "native-comments-overflow-" + label)
+        }
+        XCTAssertTrue(waitUntil(timeout: 15) { comments.allElementsBoundByIndex.contains { $0.isHittable } }, label)
+        let button = try XCTUnwrap(comments.allElementsBoundByIndex.first { $0.isHittable }, label)
+        button.tap()
+    }
+
     /// 在「更多」第一层切换界面模式，立即生效。
     func testStandaloneCommentsRespectLayout() throws {
         continueAfterFailure = false

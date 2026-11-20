@@ -5086,6 +5086,7 @@ struct DYCommentPanel: View {
     @State private var relatedQuery: DYRelatedQuery?
     @Environment(\.dyOpenSearch) private var openSearch
     @State private var listAtTop = true
+    @State private var commentHeaderInset: CGFloat = 0
     @State private var bottomSafeArea = DYDuoMetrics.windowBottomInset
     /// 评论区位置记忆：当前屏幕最上面那条一级评论（关掉再开时滚回这里）
     @State private var topVisibleID: String?
@@ -5139,7 +5140,7 @@ struct DYCommentPanel: View {
         if !showsCaption, let onClose {
             Button(action: onClose) {
                 Image(systemName: "xmark").font(.subheadline.weight(.semibold))
-                    .frame(width: 44, height: 44)
+                    .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -5175,23 +5176,23 @@ struct DYCommentPanel: View {
                     HStack(spacing: 4) {
                         if let onClose {
                             DYHorizontalCommentCloseButton(tint: UIColor(Color.themeTextPrimary), onClose: onClose)
-                                .frame(width: 44, height: 44)
+                                .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
                         }
                         HStack(spacing: 0) {
                             commentTitle
                             Spacer(minLength: 0)
                         }
-                        .frame(minHeight: 44)
+                        .frame(minHeight: DYCommentHeaderInset.closeTarget)
                         .contentShape(Rectangle())
                         .modifier(DYPanelDismissGesture(allowsSwipeRight: true, onClose: onClose))
                     }
-                    .frame(minHeight: max(44, DYDuoMetrics.windowSafeTop))
+                    .frame(minHeight: DYCommentHeaderInset.closeTarget)
                 } else {
                     ZStack(alignment: .trailing) {
                         commentTitle.frame(maxWidth: .infinity)
                         closeButton
                     }
-                    .frame(minHeight: showsCaption ? 30 : 44)
+                    .frame(minHeight: showsCaption ? 30 : DYCommentHeaderInset.closeTarget)
                 }
             }
             .padding(.horizontal, 16)
@@ -5216,6 +5217,7 @@ struct DYCommentPanel: View {
         Group {
             if usesClassicComments { classicBody } else { upstreamBody }
         }
+        .modifier(DYCommentHeaderInsetMeasure(inset: $commentHeaderInset))
         .accessibilityValue(usesClassicComments ? "经典评论" : "上游评论")
         .dyReloginSheet(isPresented: $showRelogin, bridge: bridge) { ok in
             sendErr = ok ? "已核验账号资料；评论权限未确认，草稿已保留，请勿连续重发" : "未完成账号核验；原登录和草稿未自动清理"
@@ -5228,17 +5230,17 @@ struct DYCommentPanel: View {
                 Text(total > 0 ? "\(DYFormat.count(total)) 条评论" : "评论").font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("douyin.comments.title")
                 Spacer()
-                if let onClose {
-                    Button(action: onClose) { Image(systemName: "xmark").font(.subheadline.weight(.semibold)) }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("douyin.comments.close")
-                }
+                closeButton
             }
             .foregroundStyle(.themeTextPrimary)
-            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(minHeight: DYCommentHeaderInset.closeTarget)
+            .padding(.horizontal, 16)
             // 横屏（侧栏）时关闭键离右缘太近，会和视频时间显示挤在一起，整体左移让位；
             // 外层已按系统竖栏缩窄过面板时不再重复让位
             .padding(.trailing, hSize == .regular && !trailingCleared ? 88 : 0)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("douyin.comments.header")
+            .padding(.top, commentHeaderInset)
             Divider()
             ScrollViewReader { proxy in
             ScrollView {
@@ -5334,13 +5336,13 @@ struct DYCommentPanel: View {
 
     private var panelContent: some View {
         VStack(spacing: 0) {
-            if !showsCaption { commentHeading }
+            if !showsCaption { commentHeading.padding(.top, commentHeaderInset) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if showsCaption {
                             VStack(spacing: 0) {
-                                captionHeader
+                                captionHeader.padding(.top, commentHeaderInset)
                                 commentHeading
                             }
                             .fixedSize(horizontal: false, vertical: true)
