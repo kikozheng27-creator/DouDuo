@@ -99,6 +99,9 @@ _ = obs
         play = definition(source, "    func play(_ room: DYLiveRoom?)")
         accepted = play[play.index("suspended = false"):play.index("guard !browsing")]
         self.assertIn("stoppedForBackground = false", accepted)
+        self.assertIn("closedPiPResumeObserver = nil", accepted)
+        self.assertIn("hasRoom: roomRef != nil && roomRef?.id == currentID",
+                      definition(source, "    private func resumeFromBackground()"))
         resume = definition(source, "    private func resumeFromBackground()")
         self.assertLess(resume.index("if pip.awaitingClose { return }"), resume.index("if stoppedForBackground {"))
         self.assertIn("play(room)", resume[resume.index("if stoppedForBackground {"):])

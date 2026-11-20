@@ -591,6 +591,7 @@ final class DYLiveModel: ObservableObject {
             suspendedAt = nil
             // 前台正常起播已经重开了流，之前留下的「回前台再重连一次」作废。
             stoppedForBackground = false
+            closedPiPResumeObserver = nil
             audioInterrupted = false
         }
         guard !browsing, DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), !suspended else {
@@ -1204,7 +1205,8 @@ final class DYLiveModel: ObservableObject {
         }
         if stoppedForBackground {
             let action = DYLivePlaybackGate.silenceResume(
-                visible: visible, hasRoom: roomRef != nil, coverHold: false, pending: true)
+                // 待重连期间已换到别的房间：不重开旧房，新房由页面自己 play。
+                visible: visible, hasRoom: roomRef != nil && roomRef?.id == currentID, coverHold: false, pending: true)
             stoppedForBackground = false
             suspended = false
             suspendedAt = nil
