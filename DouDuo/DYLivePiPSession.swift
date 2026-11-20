@@ -666,9 +666,12 @@ final class DYLivePiPSession: ObservableObject {
         readyObservation?.invalidate()
         timeControlObservation?.invalidate()
         possibleObserver?.cancel()
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] player, change in
+        // Read the player, not `change.newValue`: Swift KVO cannot bridge this Objective-C enum, so
+        // `newValue` is always nil and warm-up / manual start would never see `.playing`.
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] player, _ in
             #if DEBUG
-            if let item, player.currentItem === item, let status = change.newValue?.rawValue {
+            if let item, player.currentItem === item {
+                let status = player.timeControlStatus.rawValue
                 let reason = player.reasonForWaitingToPlay?.rawValue ?? "-"
                 Task { @MainActor [weak self] in
                     guard let self, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
@@ -677,7 +680,7 @@ final class DYLivePiPSession: ObservableObject {
                 }
             }
             #endif
-            guard let item, player.currentItem === item, change.newValue == .playing else { return }
+            guard let item, player.currentItem === item, player.timeControlStatus == .playing else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.acceptsItemEvent(item, generation: generation, roomID: roomID) else { return }
                 self.warmupReachedPlayback()

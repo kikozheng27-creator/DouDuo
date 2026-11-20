@@ -29,6 +29,8 @@ class LivePiPScopeTests(unittest.TestCase):
             queued = callback.split("Task { @MainActor", 1)[1]
             self.assertIn(guard, queued)
             self.assertLess(queued.index(guard), queued.index("self.issueManualRequestIfReady()"))
+        self.assertNotIn("newValue", playback)
+        self.assertIn("player.timeControlStatus == .playing", playback)
         validation = definition(source, "    private func acceptsItemEvent(")
         self.assertIn("player.currentItem === item", validation)
         self.assertIn("current: self.generation, event: generation", validation)
@@ -42,6 +44,37 @@ class LivePiPScopeTests(unittest.TestCase):
                 self.assertRegex(body, r"onReceive\(NotificationCenter\.default\.publisher\(for: \.dySessionLost\)\)\s*\{\s*_ in\s*live\.sessionDidExpire\(bridge, reload: tab == \.live\)")
                 reload = definition(body, "    private func reloadAfterLogin()")
                 self.assertLess(reload.index("live.invalidateFollowLive()"), reload.index("live.reset()"))
+
+    def test_time_control_kvo_new_value_is_unusable(self):
+        """2026-11-20 真机回归：用 change.newValue 判断 .playing，直播画中画永远预备失败。"""
+        probe = """
+import AVFoundation
+let player = AVPlayer()
+var newValues: [String] = []
+let obs = player.observe(\\.timeControlStatus, options: [.new]) { _, change in
+    newValues.append(String(describing: change.newValue))
+}
+player.play(); player.pause()
+RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+print(newValues.isEmpty ? "none" : newValues.joined(separator: ","))
+_ = obs
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "probe.swift"
+            src.write_text(probe)
+            exe = Path(tmp) / "probe"
+            subprocess.run(["swiftc", str(src), "-o", str(exe)], check=True, capture_output=True)
+            out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+        # KVO fires, but Swift cannot bridge the Objective-C enum: every newValue is nil.
+        self.assertNotEqual(out, "none")
+        self.assertEqual(set(out.split(",")), {"nil"})
+        for path in APP.glob("*.swift"):
+            source = path.read_text()
+            start = 0
+            while (i := source.find("observe(\\.timeControlStatus", start)) >= 0:
+                block = source[i:source.find("\n        }\n", i)]
+                self.assertNotIn("change.newValue", block, f"{path.name}: read player.timeControlStatus instead")
+                start = i + 1
 
     def test_expiration_resets_before_reloading(self):
         live = (APP / "DouyinLiveRoom.swift").read_text()
