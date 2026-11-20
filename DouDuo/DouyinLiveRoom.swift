@@ -282,6 +282,8 @@ final class DYLiveModel: ObservableObject {
     private(set) var videoView = VLCPlayerUIView()
     let pipSession = DYLivePiPSession()
     private var returnToVLCObserver: AnyCancellable?
+    /// 后台关窗后，App 处在 inactive 的窗口里：等 UIKit 真正 active 再消费一次重连。
+    private var closedPiPResumeObserver: AnyCancellable?
     private var pipSessionChange: AnyCancellable?
     /// 预备时限、试播时限和失败后的那一次重试共用这一个任务；取消预备时一起取消。
     private var pipPrepareTask: Task<Void, Never>?
@@ -587,6 +589,8 @@ final class DYLiveModel: ObservableObject {
         if DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), restart {
             suspended = false
             suspendedAt = nil
+            // 前台正常起播已经重开了流，之前留下的「回前台再重连一次」作废。
+            stoppedForBackground = false
             audioInterrupted = false
         }
         guard !browsing, DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), !suspended else {
@@ -1862,7 +1866,7 @@ final class DYLiveModel: ObservableObject {
     /// 只调 `stop()` 会把 `suspended` 清掉，回前台的 `recovery` 判为 already-foreground，房间一直不重连。
     private func stopAfterPiPClosedInBackground() {
         stop()
-        guard roomRef != nil else { return }
+        guard let room = roomRef, room.id == currentID else { return }
         suspended = true
         suspendedAt = Date()
         stoppedForBackground = true
@@ -1872,13 +1876,29 @@ final class DYLiveModel: ObservableObject {
                          "app=\(UIApplication.shared.applicationState.rawValue)")
         #endif
         // 关窗后 400ms 内已回到前台：那次 didBecomeActive 因 awaitingClose 早退，这里补一次。
-        if UIApplication.shared.applicationState == .active { resumeFromBackground() }
+        switch UIApplication.shared.applicationState {
+        case .active:
+            resumeFromBackground()
+        case .inactive:
+            // scenePhase 可能已先报 active 并被全局去重；等 UIKit 的 didBecomeActive 再消费。
+            let generation = streamGeneration
+            closedPiPResumeObserver = NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+                .first()
+                .sink { [weak self] _ in
+                    guard let self, self.streamGeneration == generation else { return }
+                    self.closedPiPResumeObserver = nil
+                    self.resumeFromBackground()
+                }
+        default:
+            break
+        }
     }
 
     func stop() {
         manualPiPNotice = nil
         pausedPiPReturn.clear()
         returnToVLCObserver = nil
+        closedPiPResumeObserver = nil
         suspended = false
         suspendedAt = nil
         stoppedForBackground = false

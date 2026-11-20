@@ -88,7 +88,17 @@ _ = obs
         for mark in ("suspended = true", "stoppedForBackground = true", "sessionReleased = true"):
             self.assertIn(mark, after)
         self.assertLess(after.index("stoppedForBackground = true"), after.index("resumeFromBackground()"))
-        self.assertIn("applicationState == .active { resumeFromBackground() }", helper)
+        self.assertIn("room.id == currentID", helper)
+        active = helper[helper.index("case .active:"):helper.index("case .inactive:")]
+        self.assertIn("resumeFromBackground()", active)
+        inactive = helper[helper.index("case .inactive:"):helper.index("default:")]
+        self.assertIn("UIApplication.didBecomeActiveNotification", inactive)
+        self.assertIn(".first()", inactive)
+        self.assertIn("self.streamGeneration == generation", inactive)
+        self.assertIn("closedPiPResumeObserver = nil", definition(source, "    func stop()"))
+        play = definition(source, "    func play(_ room: DYLiveRoom?)")
+        accepted = play[play.index("suspended = false"):play.index("guard !browsing")]
+        self.assertIn("stoppedForBackground = false", accepted)
         resume = definition(source, "    private func resumeFromBackground()")
         self.assertLess(resume.index("if pip.awaitingClose { return }"), resume.index("if stoppedForBackground {"))
         self.assertIn("play(room)", resume[resume.index("if stoppedForBackground {"):])
