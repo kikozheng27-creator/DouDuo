@@ -50,10 +50,6 @@ final class DYAccountStore: ObservableObject {
         }
         persist()
     }
-    /// 测试核对：当前 cookie 里的 sessionid
-    static func debugSessionValue() async -> String? {
-        await douyinCookies().first { $0.name == "sessionid" }?.value
-    }
     #endif
 
     // MARK: 登录后记账号
@@ -96,7 +92,7 @@ final class DYAccountStore: ObservableObject {
         Self.clearAccountCaches()
         DYLiveModel.log("DDACCOUNT switch uid=…\(account.id.suffix(4)) cookies=\(cookies.count) \(extras.logSummary) webRestored=\(restored.map(String.init) ?? "fail")")
         #if DEBUG
-        DYLiveModel.log("DDACCOUNT now sessionid=\(await Self.debugSessionValue() ?? "none")")
+        DYLiveModel.log("DDACCOUNT hasSession=\(await DYLoginState.hasSession())")
         #endif
         return true
     }
@@ -121,7 +117,7 @@ final class DYAccountStore: ObservableObject {
         Self.clearAccountCaches()
         DYLiveModel.log("DDACCOUNT sign-out forget=\(forget) n=\(accounts.count)")
         #if DEBUG
-        DYLiveModel.log("DDACCOUNT now sessionid=\(await Self.debugSessionValue() ?? "none")")
+        DYLiveModel.log("DDACCOUNT hasSession=\(await DYLoginState.hasSession())")
         #endif
     }
 
