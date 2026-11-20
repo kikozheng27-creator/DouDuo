@@ -27,4 +27,13 @@ enum DYAutoPiP {
     static func keepsPiPController(enabled: Bool, active: Bool, starting: Bool) -> Bool {
         enabled || active || starting
     }
+
+    /// 已开启自动画中画且正在播放时，先保持内联播放，让系统有机会接手。
+    static func keepsInlinePlaybackOnExit(active: Bool, starting: Bool, armed: Bool, playing: Bool) -> Bool {
+        active || starting || (armed && playing)
+    }
+
+    static func resumesAfterPiPStart(playingWhenLeaving: Bool, playerPaused: Bool) -> Bool {
+        playingWhenLeaving && playerPaused
+    }
 }

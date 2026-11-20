@@ -19,8 +19,14 @@ check("DYAutoPiP.requiresNativeAudio(preference: autoPiP, cleanScreen: cleanScre
       "绑定处不再用 requiresNativeAudio（那会让前台加速断声）")
 pb = player.split("private func pauseForBackground()")[1].split("private func pauseInlineForBackground")[0]
 i_keep = pb.find("pictureInPicture.keepsPlaybackOnExit")
+i_sample = pb.find("pictureInPicture.notePlayingOnExit()")
 i_back = pb.find('seamAudio.returnToNativeAudio(reason: "pip-exit")')
-check(i_keep >= 0 and i_back > i_keep, "保留播放进画中画的分支里先把声音交回原生")
+check(0 <= i_keep < i_sample < i_back, "保留播放进画中画时先采样，再把声音交回原生")
+unavailable = player.split("onPictureInPictureUnavailable: {", 1)[1].split("onPictureInPictureResume:", 1)[0]
+pause = "if !DDPlayback.bgPlay { pauseInlineForBackground() }"
+release = "DDPlayback.shared.releaseAudioSessionIfIdleInBackground()"
+check(pause in unavailable and release in unavailable and unavailable.index(pause) < unavailable.index(release),
+      "短视频画中画未能启动时保留后台播放选项，按原策略暂停后复查音频会话")
 check("func returnToNativeAudio(reason: String) -> Bool" in seam, "SeamlessController 有就地交回原生的接口")
 rb = seam.split("func returnToNativeAudio(reason: String) -> Bool")[1].split("private func beginEngineHandoff")[0]
 check("enableAudioTracks" in rb and "stopEngineOutput()" in rb and "cancelHandoff()" in rb, "交回时停引擎、作废进行中的交接、重新打开原生音轨")

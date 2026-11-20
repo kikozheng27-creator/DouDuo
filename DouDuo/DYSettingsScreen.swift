@@ -210,6 +210,7 @@ struct DYSettingsScreen: View {
             }
             .task { await loadCacheSize() }
         }
+        .dyDisableVerticalToolbar()
     }
 
     /// 只算缓存（视频 + 离线 + 图片 + 网页数据），不含 App 本体

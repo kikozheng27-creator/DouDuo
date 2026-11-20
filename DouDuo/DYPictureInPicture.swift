@@ -17,6 +17,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
     private var restoring = false
     private var stopping = false
     private var playingAtStop: Bool?
+    private var didApplyShortVideoReturnSnapshot = false
     var ending: Bool { restoring || stopping || awaitingClose }
     private var onWillStop: (() -> Void)?
     private var onWillReturn: ((Bool) -> Void)?
@@ -63,7 +64,10 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
 
     var keepsVideoLayer: Bool { enabled || active || starting }
     var keepsPlaybackOnExit: Bool {
-        active || starting || (enabled && controller?.isPictureInPicturePossible == true && (layer?.player?.rate ?? 0) > 0)
+        DYAutoPiP.keepsInlinePlaybackOnExit(
+            active: active, starting: starting,
+            armed: enabled && controller?.canStartPictureInPictureAutomaticallyFromInline == true,
+            playing: (layer?.player?.rate ?? 0) > 0)
     }
 
     func attach(to layer: AVPlayerLayer, enabled: Bool, automaticallyFromInline: Bool = true,
@@ -140,10 +144,23 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         closeCheck?.cancel()
         playingWhenLeaving = false
         if active || starting {
-            if !restoring { onWillReturn?(playingAtStop ?? ((layer?.player?.rate ?? 0) > 0)) }
+            applyReturnPlaybackSnapshot()
             restoring = true
             controller?.stopPictureInPicture()
         }
+    }
+
+    private func applyReturnPlaybackSnapshot() {
+        guard let onWillReturn else { return }
+        if onStarted == nil {
+            // The app, system restore, and didStop can all report the same return.
+            guard !didApplyShortVideoReturnSnapshot else { return }
+            playingAtStop = playingAtStop ?? ((layer?.player?.rate ?? 0) > 0)
+            didApplyShortVideoReturnSnapshot = true
+        } else if restoring {
+            return
+        }
+        onWillReturn(playingAtStop ?? ((layer?.player?.rate ?? 0) > 0))
     }
 
     func invalidate() {
@@ -179,6 +196,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         onWillStop = nil
         stopping = false
         playingAtStop = nil
+        didApplyShortVideoReturnSnapshot = false
         onReturned = nil
         canRestore = nil
     }
@@ -202,10 +220,12 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
 
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         guard self.controller === controller else { return }
+        if onStarted == nil, !playingWhenLeaving { notePlayingOnExit() }
         starting = true
         restoring = false
         stopping = false
         playingAtStop = nil
+        didApplyShortVideoReturnSnapshot = false
         awaitingClose = false
         closeCheck?.cancel()
         #if DEBUG
@@ -234,7 +254,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         }
         let paused = layer?.player?.timeControlStatus == .paused
         onStarted?()
-        if playingWhenLeaving && paused {
+        if DYAutoPiP.resumesAfterPiPStart(playingWhenLeaving: playingWhenLeaving, playerPaused: paused) {
             onResume?()
         }
         playingWhenLeaving = false
@@ -251,12 +271,17 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         ddWrite("DDPIP failed \(failure.domain) \(failure.code)")
         traceLiveController("controller-start-failed", "domain=\(failure.domain) code=\(failure.code)")
         #endif
+        if onStarted == nil { fallbackTask?.cancel() }
         if onStarted != nil || UIApplication.shared.applicationState == .background { onUnavailable?() }
         if self.controller === controller { releaseControllerIfIdle() }
     }
 
     func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        guard self.controller === controller, onStarted != nil else { return }
+        guard self.controller === controller else { return }
+        if onStarted == nil {
+            playingAtStop = playingAtStop ?? ((layer?.player?.rate ?? 0) > 0)
+            return
+        }
         fallbackTask?.cancel()
         stopping = true
         playingAtStop = (layer?.player?.rate ?? 0) > 0
@@ -272,7 +297,12 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         traceLiveController("controller-did-stop", "restoring=\(restoring)")
         #endif
         guard onStarted != nil else {
-            if !restoring, UIApplication.shared.applicationState == .background { onBackgroundClose?() }
+            if !restoring, UIApplication.shared.applicationState == .background {
+                onBackgroundClose?()
+            } else {
+                applyReturnPlaybackSnapshot()
+            }
+            playingAtStop = nil
             restoring = false
             if self.controller === controller { releaseControllerIfIdle() }
             return
@@ -304,7 +334,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
             return
         }
         fallbackTask?.cancel()
-        if !restoring { onWillReturn?(playingAtStop ?? ((layer?.player?.rate ?? 0) > 0)) }
+        applyReturnPlaybackSnapshot()
         restoring = true
         completionHandler(true)
     }

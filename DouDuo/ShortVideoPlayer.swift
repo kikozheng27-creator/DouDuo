@@ -1018,7 +1018,10 @@ struct PlayerPage: View {
                                  },
                                  onPictureInPictureUnavailable: {
                                      if !DDPlayback.bgPlay { pauseInlineForBackground() }
-                                 })
+                                     DDPlayback.shared.releaseAudioSessionIfIdleInBackground()
+                                 },
+                                 onPictureInPictureResume: { resumeAfterPictureInPictureStart() },
+                                 onPictureInPictureWillReturn: { synchronizePictureInPicturePlayback($0) })
                         .ignoresSafeArea(edges: playbackSafeAreaEdges)
                     // 头部缓存接在线流：新播放器先叠在上面亮相（已缓冲、时间点对齐），再撤掉旧的，
                     // 避免换 AVPlayerLayer 的 player 时断帧
@@ -1954,6 +1957,7 @@ struct PlayerPage: View {
         let behindOfflineLibrary = DDPlayback.shared.offlineLibraryPresented && offlineContext?.inLibrary != true
         if behindOfflineLibrary, DDRemoteOwner.instance == playbackID { clearRemote() }
         if !behindOfflineLibrary && !DDPlayback.shared.coverHold && pictureInPicture.keepsPlaybackOnExit {
+            pictureInPicture.notePlayingOnExit()
             // 要进系统画中画：前台变速时声音可能交给了独立引擎，小窗只认 AVPlayer 原生声音 → 先交回再离开。
             // 这里由 DDPlayback.pauseAll 在停引擎之前调用，交回后引擎停了也不影响原生声音。
             seamAudio.returnToNativeAudio(reason: "pip-exit")
@@ -2034,6 +2038,24 @@ struct PlayerPage: View {
         #endif
     }
 
+    /// 恢复离开前仍在播、但被系统启动画中画打断的短视频。
+    private func resumeAfterPictureInPictureStart() {
+        guard canControlPlayback, !DDPlayback.shared.coverHold,
+              pictureInPicture.active, player != nil, vlc == nil else { return }
+        DDAudioSessionGate.ensureActive()
+        synchronizePictureInPicturePlayback(true)
+        seamAudio.play(rate: playRate, muted: muted)
+    }
+
+    /// 返回时把小窗中的播放状态同步给内联控件和弹幕时钟。
+    private func synchronizePictureInPicturePlayback(_ playing: Bool) {
+        guard canControlPlayback, let player, vlc == nil else { return }
+        userPaused = !playing
+        isPlaying = playing
+        let seconds = player.currentTime().seconds
+        dmClock.sync(seconds.isFinite ? seconds : current, playing: playing, rate: Double(playRate))
+    }
+
     /// 回到前台：还是当前条就接着播
     private func resumeAfterBackground() {
         #if DEBUG
@@ -2042,10 +2064,7 @@ struct PlayerPage: View {
         // The registration closure can outlive the view value from onAppear.
         // Read the live state so a previously visible clip cannot resume.
         guard canControlPlayback else { return }
-        if pictureInPicture.active {
-            userPaused = (player?.rate ?? 0) == 0
-            isPlaying = !userPaused
-        }
+        // returnToInline synchronizes the PiP snapshot before the resume decision.
         pictureInPicture.returnToInline()
         if DDPlayback.bgPlay && isPlaying {
             if (try? AVAudioSession.sharedInstance().setActive(true)) != nil { DDAudioEngineHub.shared.clearInterruptionAfterForeground() }
@@ -2486,6 +2505,8 @@ struct VideoSurface: UIViewRepresentable {
     var pictureInPictureEnabled = false
     var onPictureInPictureClose: () -> Void = {}
     var onPictureInPictureUnavailable: () -> Void = {}
+    var onPictureInPictureResume: () -> Void = {}
+    var onPictureInPictureWillReturn: ((Bool) -> Void)? = nil
     func makeUIView(context: Context) -> PlayerUIView {
         let v = PlayerUIView(player: player)
         v.fillWidth = fillWidth
@@ -2507,7 +2528,9 @@ struct VideoSurface: UIViewRepresentable {
         view.pictureInPicture = pictureInPicture
         pictureInPicture?.attach(to: view.playerLayer, enabled: pictureInPictureEnabled,
                                  onBackgroundClose: onPictureInPictureClose,
-                                 onUnavailable: onPictureInPictureUnavailable)
+                                 onUnavailable: onPictureInPictureUnavailable,
+                                 onResume: onPictureInPictureResume,
+                                 onWillReturn: onPictureInPictureWillReturn)
     }
 }
 

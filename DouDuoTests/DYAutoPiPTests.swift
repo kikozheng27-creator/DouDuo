@@ -36,6 +36,26 @@ struct DYAutoPiPTests {
         #expect(DYAutoPiP.keepsPiPController(enabled: false, active: false, starting: true))
     }
 
+    @Test func armedPlayingVideoKeepsPlayingOnExit() {
+        #expect(DYAutoPiP.keepsInlinePlaybackOnExit(active: false, starting: false, armed: true, playing: true))
+    }
+
+    @Test func pausedOrUnarmedInlineVideoDoesNotKeepPlayingOnExit() {
+        #expect(DYAutoPiP.keepsInlinePlaybackOnExit(active: false, starting: false, armed: true, playing: false) == false)
+        #expect(DYAutoPiP.keepsInlinePlaybackOnExit(active: false, starting: false, armed: false, playing: true) == false)
+    }
+
+    @Test func startingAndActivePiPKeepPlaybackOnExit() {
+        #expect(DYAutoPiP.keepsInlinePlaybackOnExit(active: false, starting: true, armed: false, playing: false))
+        #expect(DYAutoPiP.keepsInlinePlaybackOnExit(active: true, starting: false, armed: false, playing: false))
+    }
+
+    @Test func piPResumesOnlyWhenItInterruptedPlaybackOnExit() {
+        #expect(DYAutoPiP.resumesAfterPiPStart(playingWhenLeaving: true, playerPaused: true))
+        #expect(DYAutoPiP.resumesAfterPiPStart(playingWhenLeaving: false, playerPaused: true) == false)
+        #expect(DYAutoPiP.resumesAfterPiPStart(playingWhenLeaving: true, playerPaused: false) == false)
+    }
+
     @Test func preferencePersistsAcrossDefaultsInstances() {
         let suite = "DYAutoPiPTests.persistence"
         let first = UserDefaults(suiteName: suite)!
