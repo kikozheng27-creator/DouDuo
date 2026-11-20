@@ -125,7 +125,8 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
     }
 
     func sampleShortVideoPlaybackOnExit(keepingPlayback: Bool) {
-        guard onStarted == nil else { return }
+        // A start already in flight owns this exit's sample.
+        guard onStarted == nil, !starting, !active else { return }
         playingWhenLeaving = keepingPlayback && (layer?.player?.rate ?? 0) > 0
     }
 
@@ -303,6 +304,10 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard self.controller === controller else { return }
+        let shortVideoBackgroundClose = onStarted == nil && !restoring
+            && UIApplication.shared.applicationState == .background
+        // Short video: decide the return snapshot while start state is still known.
+        if onStarted == nil, !shortVideoBackgroundClose { applyReturnPlaybackSnapshot() }
         stopping = false
         starting = false
         active = false
@@ -310,11 +315,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         traceLiveController("controller-did-stop", "restoring=\(restoring)")
         #endif
         guard onStarted != nil else {
-            if !restoring, UIApplication.shared.applicationState == .background {
-                onBackgroundClose?()
-            } else {
-                applyReturnPlaybackSnapshot()
-            }
+            if shortVideoBackgroundClose { onBackgroundClose?() }
             playingAtStop = nil
             // Keep the applied flag until the next start or invalidation: system restore can arrive after didStop.
             restoring = false

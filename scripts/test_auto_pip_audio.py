@@ -55,5 +55,11 @@ check(0 <= close.find("pauseInlineForBackground()") < close.find(release),
 check("func returnToNativeAudio(reason: String) -> Bool" in seam, "SeamlessController 有就地交回原生的接口")
 rb = seam.split("func returnToNativeAudio(reason: String) -> Bool")[1].split("private func beginEngineHandoff")[0]
 check("enableAudioTracks" in rb and "stopEngineOutput()" in rb and "cancelHandoff()" in rb, "交回时停引擎、作废进行中的交接、重新打开原生音轨")
+sampler_src = controller.split("func sampleShortVideoPlaybackOnExit", 1)[1].split("func didEnterBackground", 1)[0]
+check("guard onStarted == nil, !starting, !active" in sampler_src,
+      "启动已在进行时，失焦采样不覆盖本次已记下的播放意图")
+did_stop_src = controller.split("func pictureInPictureControllerDidStopPictureInPicture", 1)[1].split("func pictureInPictureController(", 1)[0]
+check(0 <= did_stop_src.find("applyReturnPlaybackSnapshot()") < did_stop_src.find("starting = false"),
+      "短视频 didStop 先定返回快照，再清启动状态")
 print(f"checks failed={fail}")
 sys.exit(1 if fail else 0)
