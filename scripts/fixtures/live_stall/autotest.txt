@@ -1,0 +1,24 @@
+LS1 run=1234abcd t=0 ev=run
+LS1 run=1234abcd t=0 attempt=1 q=HD1 proto=FLV net=cell state=playing mt=1000 vout=1 width=720 height=1280 readBytes=0 demuxReadBytes=0 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=30 displayedPictures=30 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=400 ev=autotest-room index=2 tiers=SD1,HD1,FULL_HD1
+LS1 run=1234abcd t=500 ev=autotest-begin
+LS1 run=1234abcd t=500 ev=autotest-step q=SD1
+LS1 run=1234abcd t=1000 attempt=2 q=SD1 proto=FLV net=cell state=playing mt=0 vout=0 width=720 height=1280 readBytes=100000 demuxReadBytes=80000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=0 displayedPictures=0 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=1700 ev=autotest-first-frame q=SD1
+LS1 run=1234abcd t=2000 attempt=2 q=SD1 proto=FLV net=cell state=playing mt=700 vout=1 width=720 height=1280 readBytes=200000 demuxReadBytes=160000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=25 displayedPictures=25 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=3000 attempt=2 q=SD1 proto=FLV net=cell state=playing mt=1700 vout=1 width=720 height=1280 readBytes=300000 demuxReadBytes=240000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=55 displayedPictures=55 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=3500 ev=autotest-step q=HD1
+LS1 run=1234abcd t=4000 attempt=3 q=HD1 proto=FLV net=cell state=playing mt=0 vout=0 width=720 height=1280 readBytes=- demuxReadBytes=- inputBitrate=- demuxBitrate=- decodedVideo=- displayedPictures=- lostPictures=- lostAudioBuffers=- stats=unknown active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=5000 attempt=4 q=ORIGION proto=FLV net=cell state=playing mt=1000 vout=1 width=720 height=1280 readBytes=500000 demuxReadBytes=400000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=30 displayedPictures=30 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=6000 attempt=4 q=ORIGION proto=FLV net=cell state=playing mt=2000 vout=1 width=720 height=1280 readBytes=600000 demuxReadBytes=480000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=60 displayedPictures=60 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=33500 ev=autotest-step-timeout q=HD1
+LS1 run=1234abcd t=33500 ev=autotest-step q=FULL_HD1
+LS1 run=1234abcd t=34000 attempt=5 q=FULL_HD1 proto=FLV net=cell state=playing mt=200 vout=1 width=720 height=1280 readBytes=3400000 demuxReadBytes=2720000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=10 displayedPictures=10 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=35000 attempt=5 q=FULL_HD1 proto=FLV net=cell state=playing mt=220 vout=1 width=720 height=1280 readBytes=3500000 demuxReadBytes=2800000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=10 displayedPictures=10 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=35500 ev=autotest-abort reason=background
+LS1 run=1234abcd t=40000 ev=autotest-begin
+LS1 run=1234abcd t=40000 ev=autotest-step q=SD1
+LS1 run=1234abcd t=41000 attempt=6 q=SD1 proto=FLV net=cell state=playing mt=500 vout=1 width=720 height=1280 readBytes=4100000 demuxReadBytes=3280000 inputBitrate=0.1 demuxBitrate=0.08 decodedVideo=10 displayedPictures=10 lostPictures=0 lostAudioBuffers=0 stats=ok active=1 visible=1 sameRoom=1 cover=0 pip=idle pipStarting=0 paused=0 interrupted=0 suspended=0 browsing=0 entered=1 switching=0 th=1 bat=0.8 cost=50
+LS1 run=1234abcd t=161000 ev=autotest-end
+LS1 run=7654fedc t=500 ev=run
+LS1 run=7654fedc t=60500 ev=autotest-abort reason=no-room

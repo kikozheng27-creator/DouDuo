@@ -249,8 +249,14 @@ final class DYLiveModel: ObservableObject {
             manualPiPNotice = "暂时无法开启画中画，请稍后重试。"
             updateWarmNext()
         }
+        #if DEBUG
+        if pipSession.manualRequestInProgress || pipSession.pipActive { stallProbe.startingPiP() }
+        #endif
     }
     func setQuality(_ q: String?) {
+        #if DEBUG
+        stallProbe.manualQuality()
+        #endif
         quality = q
         UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")
         retry()
@@ -299,6 +305,17 @@ final class DYLiveModel: ObservableObject {
                                     task: Task<DYFeaturedPiPMetadata?, Never>)?
     private var pipActiveObserver: NSObjectProtocol?
     #if DEBUG
+    private lazy var stallProbe = DYLiveStallProbe(model: self)
+    var stallSavedQuality: String? { UserDefaults.standard.string(forKey: "douyin_live_quality_v1") }
+    var stallEligibility: DYLiveStallEligibility {
+        DYLiveStallEligibility(
+            active: UIApplication.shared.applicationState == .active, visible: visible,
+            sameRoom: loadedRoom != nil && loadedRoom == currentID && roomRef?.id == currentID,
+            cover: DDPlayback.shared.coverHold, pip: pipSession.phase,
+            pipStarting: pipSession.manualRequestInProgress || pipSession.startupPending || pipSession.pipActive,
+            paused: isPausedAfterPiPReturn, interrupted: audioInterrupted,
+            suspended: suspended, browsing: browsing, entered: entered)
+    }
     private var traceFirstProgress: UUID?
     private var traceVLCPlaying: AnyCancellable?
     private var traceGap: (generation: UUID, start: TimeInterval, last: TimeInterval, longest: TimeInterval, ticks: Int)?
@@ -462,6 +479,9 @@ final class DYLiveModel: ObservableObject {
         pipSessionChange = pipSession.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        #if DEBUG
+        DYLiveStallProbe.startRun()
+        #endif
         bind(vlc)
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -506,6 +526,7 @@ final class DYLiveModel: ObservableObject {
             self.retryTask?.cancel()
             Self.log("DDLIVE_READY elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)) videoOut=true")
             #if DEBUG
+            self.stallProbe.firstFrame()
             self.traceFirstFrame(warm: false)
             #endif
             self.preparePiPHandoffWhenActive()
@@ -520,6 +541,12 @@ final class DYLiveModel: ObservableObject {
             self.tryNextSource(reason: "decoder/network error", generation: self.streamGeneration)
         }
         c.onEnd = { [weak self, weak c] in
+            #if DEBUG
+            if let self, let c, c === self.vlc, let roomID = self.loadedRoom,
+               roomID == self.currentID, roomID == self.roomRef?.id {
+                self.stallProbe.sourceEnded()
+            }
+            #endif
             guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
                   roomID == self.currentID, roomID == self.roomRef?.id, self.liveCanProgress else { return }
             self.cancelPiPHandoffPreparation()
@@ -855,6 +882,9 @@ final class DYLiveModel: ObservableObject {
         let hasFrame = vlc.mediaPlayer.hasVideoOut && vlc.current > 0
         ready = hasFrame
         #if DEBUG
+        if stallEligibility.sameRoom {
+            stallProbe.mediaAssigned(generation: streamGeneration, quality: w.source.quality, isFLV: w.source.isFLV)
+        }
         DYLiveTrace.mark("room-selected", gen: streamGeneration,
                          "room#=\(Self.roomTraceTag(room.id)) flvCount=\(sources.filter(\.isFLV).count) sourceCount=\(sources.count) warm=true")
         DYLiveTrace.mark("vlc-source", gen: streamGeneration, "flv=\(w.source.isFLV) cache=\(w.source.cacheMS) warm=true")
@@ -865,6 +895,7 @@ final class DYLiveModel: ObservableObject {
         if hasFrame {
             Self.log("DDLIVE_READY elapsed=0.000 videoOut=true warm=1")
             #if DEBUG
+            if stallEligibility.sameRoom { stallProbe.firstFrame() }
             traceProgress(vlc.current)
             traceFirstFrame(warm: true)
             #endif
@@ -935,6 +966,9 @@ final class DYLiveModel: ObservableObject {
         guard holdingH264 != room.id else { return }
         beginLiveStream()
         loadedRoom = nil
+        #if DEBUG
+        stallProbe.sourceStopped()
+        #endif
         vlc.stop()
         ready = false
         playbackError = nil
@@ -1095,6 +1129,7 @@ final class DYLiveModel: ObservableObject {
         let reason = DDPlayback.shared.pauseReason
         if reason == .inactive || !visible { return }
         #if DEBUG
+        if reason == .background { stallProbe.enteringBackground() }
         pipSession.traceSnapshot("live-suspend", "reason=\(reason) visible=\(visible) retainsAudio=\(wantsBackgroundAudioSession)")
         #endif
         cancelFeaturedPrefetch()
@@ -1160,6 +1195,9 @@ final class DYLiveModel: ObservableObject {
                                                userMuted: muted,
                                                foregroundOutputMuted: DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted))
             }
+            #if DEBUG
+            stallProbe.enteringBackground(mediaStopped: true)
+            #endif
             vlc.stop()
             return
         }
@@ -1182,6 +1220,7 @@ final class DYLiveModel: ObservableObject {
 
     private func resumeFromBackground() {
         #if DEBUG
+        defer { stallProbe.restoreIfPossible() }
         pipSession.traceSnapshot("live-resume", "cover=\(DDPlayback.shared.coverHold)")
         #endif
         if isPausedAfterPiPReturn {
@@ -1381,6 +1420,9 @@ final class DYLiveModel: ObservableObject {
         ready = false; playbackError = nil; playbackVideoSize = .zero
         guard let source = sources.first else {
             playbackError = "没有可用直播线路，请重试或换一个直播间"
+            #if DEBUG
+            stallProbe.sourceStopped()
+            #endif
             vlc.stop()
             return
         }
@@ -1628,6 +1670,9 @@ final class DYLiveModel: ObservableObject {
         DYLiveTrace.mark("pip-return-vlc", gen: streamGeneration, "reconnect=\(returnAction == .reconnectVLC) paused=\(returnAction == .stayPaused)")
         #endif
         if returnAction == .reconnectVLC {
+            #if DEBUG
+            if stallProbe.restoreIfPossible() { return }
+            #endif
             startCurrentSource()
         } else if returnAction == .stayPaused {
             // 先停止并递增代次，再记录暂停，避免旧回调或前台恢复重新接入视频。
@@ -1640,6 +1685,9 @@ final class DYLiveModel: ObservableObject {
             #endif
         } else {
             applyForegroundAudio(reopenTrack: sessionReleased)
+            #if DEBUG
+            if stallProbe.restoreIfPossible() { return }
+            #endif
             updateWarmNext()
         }
     }
@@ -1709,6 +1757,10 @@ final class DYLiveModel: ObservableObject {
         if sessionOK { sessionReleased = false }
         vlc.outputMuted = DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted)
         let flv = source.isFLV
+        #if DEBUG
+        let stallQuality = source.quality
+        stallProbe.startSampling()
+        #endif
         let controller = vlc
         let roomID = loadedRoom
         controller.onMediaAssigned = { [weak self, weak controller] in
@@ -1716,6 +1768,7 @@ final class DYLiveModel: ObservableObject {
                   self.streamGeneration == generation, self.loadedRoom == roomID else { return }
             #if DEBUG
             if self.currentID == roomID, self.roomRef?.id == roomID {
+                self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv)
                 DYLiveTrace.mark("vlc-media-assigned", gen: generation)
             }
             #endif
@@ -1737,9 +1790,15 @@ final class DYLiveModel: ObservableObject {
                                                 backgroundSound: backgroundSoundEnabled,
                                                 appInBackground: appInBackground) else { return }
         pipSession.invalidate()
+        #if DEBUG
+        if !appInBackground, stallProbe.restoreIfPossible() { return }
+        #endif
         guard let source = sources.first else {
             playbackError = "直播连接失败，请重试或上滑换台"
             ready = false
+            #if DEBUG
+            stallProbe.sourceStopped()
+            #endif
             vlc.stop()
             return
         }
@@ -1793,9 +1852,16 @@ final class DYLiveModel: ObservableObject {
         Self.log("DDLIVE_FALLBACK reason=\(reason) remaining=\(sources.count)")
         if !sources.isEmpty { sources.removeFirst() }
         guard !sources.isEmpty else {
+            #if DEBUG
+            stallProbe.event("exhausted")
+            stallProbe.sourceStopped(reason: "exhausted")
+            #endif
             cancelPiPHandoffPreparation()
             playbackError = "直播连接失败，请重试或上滑换台"; ready = false; vlc.stop(); return
         }
+        #if DEBUG
+        if reason == "decoder/network error" { stallProbe.event("fallback") }
+        #endif
         startCurrentSource()
     }
 
@@ -1827,12 +1893,14 @@ final class DYLiveModel: ObservableObject {
     func enterRoom() {
         entered = true; clean = false
         #if DEBUG
+        if loadedRoom != nil, loadedRoom == currentID, vlc.mediaPlayer.media != nil { stallProbe.startSampling() }
         DYLiveTrace.mark("pip-room-enter", gen: streamGeneration, "via=feed room#=\(Self.roomTraceTag(currentID))")
         #endif
         Self.log("DDLIVE_ENTER reused=true")
     }
     func leaveRoom() {
         #if DEBUG
+        stallProbe.leftRoom()
         DYLiveTrace.mark("pip-room-leave", gen: streamGeneration, "room#=\(Self.roomTraceTag(currentID))")
         #endif
         cancelFeaturedPrefetch()
@@ -1897,6 +1965,9 @@ final class DYLiveModel: ObservableObject {
     }
 
     func stop() {
+        #if DEBUG
+        stallProbe.playbackStopped()
+        #endif
         manualPiPNotice = nil
         pausedPiPReturn.clear()
         returnToVLCObserver = nil

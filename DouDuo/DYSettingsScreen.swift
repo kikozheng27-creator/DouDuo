@@ -3,6 +3,10 @@ import SwiftUI
 /// 完整设置页：「更多 → 设置」点进来。行样式与 GuoDuo 一致：左侧彩色圆角图标块 + 标题 / 小字说明 + 右侧控件。
 /// 当前视频相关的操作（转发 / 不感兴趣 / 下载 / 倍速 / 静音 / 听书 / 自动连播 / 发弹幕）和铺满宽度都在播放页菜单，这里不重复。
 struct DYSettingsScreen: View {
+    #if DEBUG
+    @AppStorage(DYLiveStallProbe.settingsKey) private var liveStallAutotest = false
+    @State private var launchStallAutotest = false
+    #endif
     /// 清缓存后让宿主把当前视频重新挂回播放器
     var onCacheCleared: () -> Void = {}
     var offlineCandidateSource: ((Int) async throws -> [DYAweme])?
@@ -198,6 +202,26 @@ struct DYSettingsScreen: View {
                     }
                     .accessibilityIdentifier("douyin.about.entry")
                 } header: { Text("关于") }
+                #if DEBUG
+                Section {
+                    DDSettingRow(icon: "waveform.path.ecg", tint: .orange, title: "直播卡顿自动测试") {
+                        Toggle("直播卡顿自动测试", isOn: Binding(
+                            get: { liveStallAutotest || launchStallAutotest },
+                            set: { enabled in
+                                liveStallAutotest = enabled
+                                if !enabled { DYLiveStallProbe.disableLaunchAutotest() }
+                            }
+                        ))
+                        .labelsHidden().tint(accent)
+                        .onAppear { launchStallAutotest = DYLiveStallProbe.launchSwitchOn }
+                        .onReceive(DYLiveStallProbe.launchSwitchEnded) { launchStallAutotest = false }
+                    }
+                } header: {
+                    Text("调试")
+                } footer: {
+                    Text("进直播间后自动依次播放高清、超清、蓝光各 2 分钟，结束后恢复原画质。")
+                }
+                #endif
             }
             .scrollContentBackground(.hidden)
             .background(Color.ddBackground)

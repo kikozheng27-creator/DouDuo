@@ -119,6 +119,9 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     private var replacementToken = 0
     private var replacement: VLCReplacement?
     private var stopInFlight = false
+    #if DEBUG
+    var stallSwitching: Bool { replacement != nil || stopInFlight }
+    #endif
     private var stopWait: Task<Void, Never>?
     /// 这次换流已经调用 play，但 libVLC 仍可能再报一次旧输入的 stopped。只允许同一 token 再开一次。
     private var replayIfStopped: VLCReplacement?

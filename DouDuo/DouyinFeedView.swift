@@ -2057,7 +2057,11 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
             #endif
             Task { myUser = try? await bridge.selfProfile() }
+            #if DEBUG
+            if tab == .live && !DYLiveStallProbe.launchAutotest { return }
+            #else
             if tab == .live { return }   // 起手就是直播页（调试）时别把推荐流的播放器都拉起来
+            #endif
             if DYOfflineDownloads.shared.isOffline {
                 await updateOfflineFeed(true)
                 if feed.offlinePlayback { return }
@@ -2122,6 +2126,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
             #endif
         }
+        #if DEBUG
+        .task {
+            guard DYLiveStallProbe.launchAutotest else { return }
+            await DYLiveStallProbe.navigateToTestRoom(model: live) {
+                selectTab(.live)
+            }
+        }
+        #endif
         .task(id: currentID) {
             // 旧会话没有新增字段：只补当前作品元数据，不换播放地址、不丢进度。
             guard !feed.offlinePlayback, let id = currentID, feed.items.contains(where: { $0.id == id && $0.publishedAt == nil }),
@@ -3393,7 +3405,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 }
             }
             #endif
+            #if DEBUG
+            if tab == .live && !DYLiveStallProbe.launchAutotest { return }
+            #else
             if tab == .live { return }   // 起手就是直播页（调试）时别把推荐流的播放器都拉起来
+            #endif
             if DYOfflineDownloads.shared.isOffline {
                 await updateOfflineFeed(true)
                 if feed.offlinePlayback { return }
@@ -3458,6 +3474,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             }
             #endif
         }
+        #if DEBUG
+        .task {
+            guard DYLiveStallProbe.launchAutotest else { return }
+            await DYLiveStallProbe.navigateToTestRoom(model: live) {
+                mainTab = .home
+                selectTab(.live)
+            }
+        }
+        #endif
         .task(id: currentID) {
             // 旧会话没有新增字段：只补当前作品元数据，不换播放地址、不丢进度。
             guard !feed.offlinePlayback, let id = currentID, feed.items.contains(where: { $0.id == id && $0.publishedAt == nil }),
