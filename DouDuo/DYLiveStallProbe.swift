@@ -214,6 +214,7 @@ final class DYLiveStallProbe {
     private static let launchDisabled = PassthroughSubject<Void, Never>()
     static let launchSwitchEnded = PassthroughSubject<Void, Never>()
     static var launchSwitchOn: Bool { launchAutotest && (!launchNavigationFinished || launchTarget != nil) }
+    private static let stepTimeout: TimeInterval = 40
     private static let qualities = ["SD1", "HD1", "FULL_HD1"]
     private static let knownQualities = Set(qualities + ["ORIGION", "SD2"])
     private static var attemptedRooms: Set<String> = []
@@ -264,7 +265,9 @@ final class DYLiveStallProbe {
         let room: String
         var remaining: ArraySlice<String>
         var target = ""
-        var deadline: TimeInterval = 0
+        var assignmentDeadline: TimeInterval = 0
+        var mediaDeadline: TimeInterval?
+        var deadline: TimeInterval { mediaDeadline ?? assignmentDeadline }
         var firstFrame: (attempt: Int, generation: UUID, at: TimeInterval)?
         var failed = false
     }
@@ -454,7 +457,13 @@ final class DYLiveStallProbe {
         updateAttempt()
         assignedGeneration = generation
         assignedAttempt = attempt
-        resetObsoleteFrame(generation: generation, now: DYLiveStallLog.uptime)
+        resetObsoleteFrame(generation: generation)
+        let now = DYLiveStallLog.uptime
+        if var test, !test.failed, test.target == quality, test.mediaDeadline == nil,
+           now < test.assignmentDeadline {
+            test.mediaDeadline = now + Self.stepTimeout
+            self.test = test
+        }
         startSampling()
     }
 
@@ -471,7 +480,8 @@ final class DYLiveStallProbe {
         }
         let now = DYLiveStallLog.uptime
         lastFrameAttempt = attempt
-        if var test, !test.failed, test.target == quality, test.firstFrame == nil, now <= test.deadline {
+        if var test, !test.failed, test.target == quality, test.firstFrame == nil,
+           let deadline = test.mediaDeadline, now <= deadline {
             test.firstFrame = (attempt, model.streamGeneration, now)
             self.test = test
             DYLiveStallLog.shared.append(t: now, "ev=autotest-first-frame q=\(quality)")
@@ -490,25 +500,26 @@ final class DYLiveStallProbe {
         event("ended")
         // The VLC notification identifies the player, so it can arrive from a retired media.
         // Keep the assignment and step frame intact for the current media's progress and tick.
-        if test == nil { stopSampling() }
+        if test == nil, !canStartAfterInitialFailure(model) { stopSampling() }
     }
 
     func sourceStopped(reason: String? = nil) {
-        if reason == "exhausted", let model, model.stallEligibility.sameRoom {
+        let awaitsAutotest = model.map(canStartAfterInitialFailure) == true
+        if reason == "exhausted", let model, model.stallEligibility.sameRoom, !awaitsAutotest {
             Self.abortLaunchWithoutFirstFrame(model)
         }
         assignedGeneration = nil
         assignedAttempt = nil
         lastFrameAttempt = nil
         guard test != nil else {
-            stopSampling()
+            if !awaitsAutotest { stopSampling() }
             return
         }
         if let reason { failStep(reason: reason) }
     }
 
     private func failStep(reason: String) {
-        guard var test, test.firstFrame != nil, !test.failed else { return }
+        guard var test, !test.failed else { return }
         test.failed = true
         self.test = test
         DYLiveStallLog.shared.append("ev=autotest-step-failed q=\(test.target) reason=\(reason)")
@@ -633,47 +644,60 @@ final class DYLiveStallProbe {
 
     private func advanceTest(model: DYLiveModel, eligibility: DYLiveStallEligibility,
                              switching: Bool, now: TimeInterval) {
-        resetObsoleteFrame(generation: model.streamGeneration, now: now)
+        resetObsoleteFrame(generation: model.streamGeneration)
         if let test {
             if let reason = abortReason(model: model, eligibility: eligibility, room: test.room) {
                 abort(reason, deferReload: reason != "room-changed")
                 restoreIfPossible()
             } else if test.failed {
-                if eligibility.permitsRetry { nextStep(now: now) }
+                if eligibility.permitsRetry { nextStep() }
             } else if let firstFrame = test.firstFrame {
                 if now - firstFrame.at >= 120 && eligibility.permitsRetry && !switching {
                     if let state = model.vlc.mediaPlayer?.state, [.ended, .error, .stopped].contains(state) {
                         failStep(reason: Self.stateName(state))
                     }
-                    nextStep(now: now)
+                    nextStep()
                 }
             } else if now >= test.deadline && eligibility.permitsRetry {
                 DYLiveStallLog.shared.append("ev=autotest-step-timeout q=\(test.target)")
-                nextStep(now: now)
+                nextStep()
             }
             return
         }
         guard deferredRestore == nil, eligibility.entered, eligibility.permitsRetry,
-              !switching, model.ready, lastFrameAttempt == attempt, let room = model.currentID,
+              !switching, (model.ready && lastFrameAttempt == attempt) || model.playbackError != nil,
+              let room = model.currentID,
               !Self.attemptedRooms.contains(room), autotestEnabled(model, room: room) else { return }
         let available = Set(model.qualityOptions)
         let steps = Self.qualities.filter(available.contains)
         guard !steps.isEmpty else { return }
         Self.attemptedRooms.insert(room)
-        if Self.launchAutotest { Self.launchStarted = true }
+        if Self.launchAutotest {
+            Self.launchStarted = true
+            Self.clearLaunchFirstFrameDeadline()
+        }
         test = Test(room: room, remaining: steps[...])
         holdIdleTimer()
         observeAbortSignals(model)
         DYLiveStallLog.shared.append("ev=autotest-begin")
-        nextStep(now: now)
+        nextStep()
     }
 
-    private func resetObsoleteFrame(generation: UUID, now: TimeInterval) {
+    private func resetObsoleteFrame(generation: UUID) {
         guard var test, let frame = test.firstFrame,
               frame.generation != generation || frame.attempt != attempt else { return }
         test.firstFrame = nil
-        test.deadline = now + 30
+        // A tier that already started can establish a fresh frame after switching media.
+        test.assignmentDeadline = DYLiveStallLog.uptime + Self.stepTimeout
+        test.mediaDeadline = nil
         self.test = test
+    }
+
+    private func canStartAfterInitialFailure(_ model: DYLiveModel) -> Bool {
+        let eligibility = model.stallEligibility
+        guard eligibility.sameRoom, eligibility.entered, let room = model.currentID,
+              !Self.attemptedRooms.contains(room), autotestEnabled(model, room: room) else { return false }
+        return model.qualityOptions.contains(where: Self.qualities.contains)
     }
 
     private func autotestEnabled(_ model: DYLiveModel, room: String) -> Bool {
@@ -721,7 +745,7 @@ final class DYLiveStallProbe {
         return nil
     }
 
-    private func nextStep(now: TimeInterval) {
+    private func nextStep() {
         guard var test, let model else { return }
         guard let quality = test.remaining.popFirst() else {
             clearTest()
@@ -731,7 +755,8 @@ final class DYLiveStallProbe {
             return
         }
         test.target = quality
-        test.deadline = now + 30
+        test.assignmentDeadline = DYLiveStallLog.uptime + Self.stepTimeout
+        test.mediaDeadline = nil
         test.firstFrame = nil
         test.failed = false
         self.test = test

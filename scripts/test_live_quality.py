@@ -44,5 +44,61 @@ class UpstreamLiveQualityTests(unittest.TestCase):
         self.assertIn("douyin_live_background_sound_v1", SOURCE)
 
 
+class LiveQualityIntegrationTests(unittest.TestCase):
+    def test_room_builds_candidates_once_and_pip_reuses_them(self):
+        play = SOURCE.split("func play(_ room:", 1)[1].split("func noteVisibleRoom", 1)[0]
+        self.assertIn("let preferredSources = quality.map { quality in", play)
+        self.assertIn("return room.liveStreams(for: quality)", play)
+        self.assertIn("DYLiveQualityPolicy(sources: room.liveStreams, preferredSources: preferredSources)", play)
+        self.assertIn("sources = policy.candidates", play)
+        returned = SOURCE.split("if returnAction == .reconnectVLC {", 1)[1].split("else if", 1)[0]
+        self.assertIn("startCurrentSource()", returned)
+        failed = SOURCE.split("private func fallbackFromHLSToVLC(", 1)[1].split("private func activatePlaybackSession", 1)[0]
+        self.assertIn("let source = sources.first", failed)
+        closed = SOURCE.split("if stoppedForBackground {", 1)[1].split("let away", 1)[0]
+        self.assertLess(closed.index("stoppedForBackground = false"), closed.index("play(room)"))
+
+    def test_hls_deadlines_use_the_first_valid_assignment_and_survive_replay(self):
+        start = SOURCE.split("private func startVLCSources(", 1)[1].split("private func fallbackFromHLSToVLC(", 1)[0]
+        reset, assigned = start.split("controller.onMediaAssigned =", 1)
+        self.assertIn("startupAnchor = nil", reset)
+        self.assertIn("let assignedAt = ProcessInfo.processInfo.systemUptime", assigned)
+        self.assertIn("assignedAt: assignedAt", assigned)
+        timer = SOURCE.split("private func armSourceTimeout(", 1)[1].split("private func armResumeWatch(", 1)[0]
+        anchor_guard = 'guard startupAnchor == nil else { return }'
+        # 入口不看 ready（旧流进度回调可能先置真）；到点时由 canHandleStartupTimeout 检查。
+        self.assertNotIn("guard !ready", timer.split(anchor_guard, 1)[0])
+        self.assertIn("!ready", SOURCE.split("private func canHandleStartupTimeout(", 1)[1].split("}", 1)[0])
+        self.assertLess(timer.index(anchor_guard), timer.index("startupAnchor = assignedAt"))
+        self.assertLess(timer.index(anchor_guard), timer.index("retryTask?.cancel()"))
+        self.assertIn("let deadline = assignedAt + (flv ? 6 : 10)", timer)
+        self.assertIn("let finalDeadline = assignedAt + 20", timer)
+        self.assertIn("player.hasVideoOut", timer)
+        self.assertIn("![.ended, .error].contains(player.state)", timer)
+        self.assertEqual(timer.count("self.canHandleStartupTimeout("), 2)
+        for condition in ("!Task.isCancelled", "currentID == loadedRoom", "self.startedAt == startedAt",
+                          "!ready", "acceptEvent(", "liveCanProgress"):
+            self.assertIn(condition, timer.split("private func canHandleStartupTimeout(", 1)[1])
+        ended = SOURCE.split("c.onEnd =", 1)[1].split("func load(", 1)[0]
+        self.assertNotIn("retryTask", ended)
+
+    def test_autotest_starts_on_initial_failure_and_budgets_from_assignment(self):
+        probe = (ROOT / "DouDuo/DYLiveStallProbe.swift").read_text()
+        assignment = probe.split("func mediaAssigned(", 1)[1].split("func firstFrame()", 1)[0]
+        self.assertIn("test.mediaDeadline == nil", assignment)
+        self.assertIn("now < test.assignmentDeadline", assignment)
+        self.assertIn("test.mediaDeadline = now + Self.stepTimeout", assignment)
+        self.assertIn("private static let stepTimeout: TimeInterval = 40", probe)
+        step = probe.split("private func nextStep()", 1)[1].split("private func clearTest()", 1)[0]
+        self.assertIn("test.assignmentDeadline = DYLiveStallLog.uptime + Self.stepTimeout", step)
+        self.assertIn("else if now >= test.deadline", probe)
+        self.assertIn("ev=autotest-step-timeout", probe)
+        self.assertIn("model.playbackError != nil", probe.split("private func advanceTest(", 1)[1])
+        stopped = probe.split("func sourceStopped(", 1)[1].split("func playbackStopped()", 1)[0]
+        self.assertIn("if !awaitsAutotest { stopSampling() }", stopped)
+        self.assertIn("if let reason { failStep(reason: reason) }", stopped)
+        self.assertNotIn("test.firstFrame != nil", stopped)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,6 +78,7 @@ targets:
       - path: DouDuo/DYKeyStateProbe.swift
       - path: DouDuo/DYCommentHeaderInset.swift
       - path: DouDuo/DYLivePiPPolicy.swift
+      - path: DouDuo/DYLiveQualityPolicy.swift
       - path: DouDuoTests
     settings:
       base:

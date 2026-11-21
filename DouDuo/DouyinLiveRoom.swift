@@ -22,6 +22,16 @@ extension DYLiveRoom {
     var liveStreams: [DYLiveStream] {
         let flv = flv ?? [:]
         let keys = ["HD1", def ?? "", "FULL_HD1", "SD1", "SD2"] + Array(Set(hls.keys).union(flv.keys)).sorted()
+        return liveStreams(for: keys)
+    }
+
+    /// 手动档单独解析，不能让另一档先占用同一个 URL。
+    func liveStreams(for quality: String) -> [DYLiveStream] {
+        liveStreams(for: [quality])
+    }
+
+    private func liveStreams(for keys: [String]) -> [DYLiveStream] {
+        let flv = flv ?? [:]
         var seen = Set<URL>()
         var result: [DYLiveStream] = []
         #if DEBUG
@@ -193,7 +203,11 @@ enum DDLogWriter {
 @MainActor
 final class DYLiveModel: ObservableObject {
     @Published var rooms: [DYLiveRoom] = []
-    @Published var currentID: String?
+    @Published var currentID: String? {
+        didSet {
+            if currentID != oldValue { clearQualityNoticeForVisit() }
+        }
+    }
     @Published var error: String?
     @Published var playbackError: String?
     @Published var loading = false
@@ -229,12 +243,62 @@ final class DYLiveModel: ObservableObject {
     @Published var quality: String? = UserDefaults.standard.string(forKey: "douyin_live_quality_v1")
     /// 这个直播间有的清晰度，高到低
     var qualityOptions: [String] {
-        let have = Set((roomRef?.liveStreams ?? []).map(\.quality))
-        return ["ORIGION", "FULL_HD1", "HD1", "SD1", "SD2"].filter(have.contains)
+        orderedQualityOptions(from: availableQualities)
+    }
+    var qualityDialogOptions: [String] {
+        let available = availableQualities
+        let known = orderedQualityOptions(from: available)
+        return known + available.subtracting(known).sorted()
+    }
+    private var availableQualities: Set<String> {
+        guard let room = roomRef else { return [] }
+        let listedHLS = listedHLSBeforeH264Upgrade(for: room)
+        return Set(room.hls.keys).union((room.flv ?? [:]).keys).union(listedHLS.keys).filter { quality in
+            !roomWithListedHLS(room, quality: quality, listedHLS: listedHLS).liveStreams(for: quality).isEmpty
+        }
+    }
+    private func orderedQualityOptions(from available: Set<String>) -> [String] {
+        ["ORIGION", "FULL_HD1", "HD1", "SD1", "SD2"].filter(available.contains)
     }
     static func qualityName(_ q: String) -> String {
         ["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD1": "高清", "SD2": "标清"][q] ?? q
     }
+    var playingQuality: String? {
+        guard let loadedRoom, loadedRoom == currentID, loadedRoom == roomRef?.id,
+              ready || pipSession.hasTakenOver else { return nil }
+        return sources.first?.quality
+    }
+    var canChangeFailedQuality: Bool {
+        loadedRoom == currentID && roomRef?.id == currentID
+            && requiredQuality != nil && sources.isEmpty && playbackError != nil
+    }
+    @Published private(set) var qualityNotice: String?
+    private var didShowQualityNotice = false
+    private var qualityNoticeTask: Task<Void, Never>?
+
+    private func showQualityNoticeIfNeeded() {
+        guard entered, !didShowQualityNotice, let unavailableQuality, let playingQuality,
+              ready, loadedRoom == currentID, visible, !browsing, !suspended, !audioInterrupted,
+              !pipSession.hasTakenOver, UIApplication.shared.applicationState == .active,
+              !DDPlayback.shared.coverHold, vlc.mediaPlayer.hasVideoOut else { return }
+        didShowQualityNotice = true
+        qualityNotice = "这个直播间没有\(Self.qualityName(unavailableQuality))，正在播放\(Self.qualityName(playingQuality))"
+        qualityNoticeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.qualityNotice = nil
+        }
+    }
+
+    private func dismissQualityNotice() {
+        qualityNoticeTask?.cancel()
+        if qualityNotice != nil { qualityNotice = nil }
+    }
+
+    private func clearQualityNoticeForVisit() {
+        dismissQualityNotice()
+        didShowQualityNotice = false
+    }
+
     @Published var manualPiPNotice: String?
 
     func requestLivePiP() {
@@ -326,6 +390,11 @@ final class DYLiveModel: ObservableObject {
 
     private var pipHLSQualities: Set<String> {
         Set((roomRef?.hls ?? [:]).compactMap { $0.value.isEmpty ? nil : $0.key })
+            .union(sources.filter { !$0.isFLV }.map(\.quality))
+    }
+
+    private func playbackHLSURL(for quality: String) -> URL? {
+        roomRef?.hlsURL(for: quality) ?? sources.first { !$0.isFLV && $0.quality == quality }?.url
     }
 
     private func pipHandoffDecision(vlcShowsPicture: Bool, handoffInProgress: Bool,
@@ -363,8 +432,12 @@ final class DYLiveModel: ObservableObject {
     private var loadedRoom: String?
     private var roomRef: DYLiveRoom?
     private var sources: [DYLiveStream] = []
+    private var requiredQuality: String?
+    private var unavailableQuality: String?
     private var retryTask: Task<Void, Never>?
     private var startedAt = ProcessInfo.processInfo.systemUptime
+    private var startupAnchor: TimeInterval?
+    private var didExtendStartup = false
     private(set) var streamGeneration = UUID()
     private let lifecycleID = UUID()
     private var visible = false
@@ -418,6 +491,8 @@ final class DYLiveModel: ObservableObject {
     }
     func deactivate() {
         visible = false
+        // 房内打开网页等也会失活：只收起提示，本次进房的去重保留，回来不再重复提示。
+        dismissQualityNotice()
         verifiedFeaturedPiPDetail = nil
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
@@ -518,13 +593,22 @@ final class DYLiveModel: ObservableObject {
             } else if self.vlc.mediaPlayer.audio?.isMuted != DYLivePlaybackGate.foregroundOutputMuted(userMuted: self.muted) {
                 self.vlc.mediaPlayer.audio?.isMuted = DYLivePlaybackGate.foregroundOutputMuted(userMuted: self.muted)
             }
-            guard !self.ready, let roomID = self.loadedRoom, roomID == self.currentID,
-                  roomID == self.roomRef?.id, time > 0,
-                  self.liveCanProgress,
+            guard let roomID = self.loadedRoom, roomID == self.currentID,
+                  roomID == self.roomRef?.id, time > 0 else { return }
+            if self.ready {
+                self.showQualityNoticeIfNeeded()
+                return
+            }
+            guard self.liveCanProgress,
                   self.vlc.mediaPlayer.hasVideoOut else { return }
             self.ready = true
             self.retryTask?.cancel()
-            Self.log("DDLIVE_READY elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)) videoOut=true")
+            let elapsed = String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)
+            Self.log("DDLIVE_READY elapsed=\(elapsed) videoOut=true")
+            if self.didExtendStartup, let startupAnchor = self.startupAnchor {
+                Self.logStartupExtension("DDLIVE_STARTUP_EXTEND_OK", anchor: startupAnchor)
+            }
+            self.showQualityNoticeIfNeeded()
             #if DEBUG
             self.stallProbe.firstFrame()
             self.traceFirstFrame(warm: false)
@@ -538,7 +622,7 @@ final class DYLiveModel: ObservableObject {
         c.onError = { [weak self, weak c] in
             guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
                   roomID == self.currentID, roomID == self.roomRef?.id, self.liveCanProgress else { return }
-            self.tryNextSource(reason: "decoder/network error", generation: self.streamGeneration)
+            self.tryNextSource(reason: .playback, generation: self.streamGeneration)
         }
         c.onEnd = { [weak self, weak c] in
             #if DEBUG
@@ -602,12 +686,15 @@ final class DYLiveModel: ObservableObject {
     func play(_ room: DYLiveRoom?) {
         guard var room else { return }
         // 列表里同一间可能还是 H.265 的旧数据（重新拉列表、从推荐卡片进来）：用换好的 H.264 版本
-        if !room.hasFLV, let upgraded = h264.upgraded(room.id, now: Date()) { room = upgraded }
+        let upgraded = h264.upgraded(room.id, now: Date())
+        if !room.hasFLV, let upgraded { room = upgraded.room }
         if isPausedAfterPiPReturn {
             // 同房元数据刷新可保留；自动播放或迟到的旧房回调不能解除用户暂停。
             if room.id == currentID { roomRef = room }
             return
         }
+        if activeH264Room?.matches(room) == false { activeH264Room = nil }
+        if let upgraded, upgraded.matches(room) { activeH264Room = upgraded }
         roomRef = room
         // AVPlayer 接管后 VLC 是停着的，那不是要重开同一间的信号。
         let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && DYLivePlaybackGate.shouldRestartSameRoom(
@@ -633,8 +720,9 @@ final class DYLiveModel: ObservableObject {
             prepareRefreshedFeaturedHLSIfNeeded()
             return
         }
+        let policy = qualityPolicy(for: room)
         // 下一间已经预加载好：直接接过那一路（画面已经在出），跟刷视频一样一划就有
-        if warm?.roomID == room.id, adoptWarm(room) { return }
+        if warm?.roomID == room.id, adoptWarm(room, policy: policy) { return }
         // 只有 H.265 线路：先问进房接口要 H.264 FLV（约 0.3 秒），比直接起 H.265 HLS（4–7 秒）快得多
         switch h264.next(room.id, wanted: needsH264(room), now: Date()) {
         case .play: break
@@ -648,7 +736,7 @@ final class DYLiveModel: ObservableObject {
         }
         holdingH264 = nil
         loadedRoom = room.id
-        sources = orderedSources(room)
+        applyQualityPolicy(policy)
         startCurrentSource()
         #if DEBUG
         DYLiveTrace.mark("room-selected", gen: streamGeneration,
@@ -656,11 +744,18 @@ final class DYLiveModel: ObservableObject {
         #endif
     }
 
-    /// 选了清晰度就把它排最前，起不来才退回其他档。全局清晰度跨直播间保留。
-    private func orderedSources(_ room: DYLiveRoom) -> [DYLiveStream] {
-        let all = room.liveStreams
-        guard let q = quality, all.contains(where: { $0.quality == q }) else { return all }
-        return all.filter { $0.quality == q } + all.filter { $0.quality != q }
+    private func qualityPolicy(for room: DYLiveRoom) -> DYLiveQualityPolicy<DYLiveStream> {
+        let preferredSources = quality.map { quality in
+            let room = roomWithListedHLS(room, quality: quality, listedHLS: listedHLSBeforeH264Upgrade(for: room))
+            return room.liveStreams(for: quality)
+        }
+        return DYLiveQualityPolicy(sources: room.liveStreams, preferredSources: preferredSources)
+    }
+
+    private func applyQualityPolicy(_ policy: DYLiveQualityPolicy<DYLiveStream>) {
+        sources = policy.candidates
+        requiredQuality = policy.allowsCrossQualityFallback ? nil : quality
+        unavailableQuality = policy.isMissingPreference ? quality : nil
     }
 
     // MARK: 预加载下一间（同推荐流里的 DYFeedLiveWarm）
@@ -674,6 +769,7 @@ final class DYLiveModel: ObservableObject {
         let controller: VLCPlayerController
         let view: VLCPlayerUIView
         let startedAt: CFTimeInterval
+        let assignedAt: TimeInterval
         /// preview 模式：只播到第一帧截图就停，不留着给划过去接手
         let preview: Bool
     }
@@ -720,9 +816,9 @@ final class DYLiveModel: ObservableObject {
               let id = currentID, loadedRoom == id,
               let i = rooms.firstIndex(where: { $0.id == id }), rooms.indices.contains(i + 1) else { return nil }
         var next = rooms[i + 1]
-        if !next.hasFLV, let up = h264.upgraded(next.id, now: Date()) { next = up }
+        if !next.hasFLV, let up = h264.upgraded(next.id, now: Date()) { next = up.room }
         if needsH264(next) { return nil }
-        guard let source = orderedSources(next).first else { return nil }
+        guard let source = qualityPolicy(for: next).candidates.first else { return nil }
         return (next, source)
     }
 
@@ -734,7 +830,7 @@ final class DYLiveModel: ObservableObject {
             return
         }
         let mode = preloadMode
-        if let w = warm, w.roomID == room.id, w.preview == (mode == .preview) { return }
+        if let w = warm, w.roomID == room.id, w.source == source, w.preview == (mode == .preview) { return }
         if mode == .preview, previewFresh(room.id) {
             if warm != nil { releaseWarm(reason: "preview-fresh") }
             return
@@ -754,9 +850,10 @@ final class DYLiveModel: ObservableObject {
         c.boundSurface = v
         c.mediaPlayer.drawable = v
         c.play(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
+        let assignedAt = ProcessInfo.processInfo.systemUptime
         c.mediaPlayer.audio?.volume = 0
         warm = WarmSlot(roomID: room.id, source: source, controller: c, view: v, startedAt: CACurrentMediaTime(),
-                        preview: mode == .preview)
+                        assignedAt: assignedAt, preview: mode == .preview)
         Self.log("DDLIVEWARM2 start room=\(room.id.suffix(6)) q=\(source.quality) flv=\(source.isFLV) mode=\(mode.rawValue)")
         // 音量 0 而不是静音：静音会停掉音频输出，接过来时要重开、声音晚一截（同 DYFeedLiveWarm）。
         // 音频输出建好前设音量无效，前 3 秒每 30ms 盯一次
@@ -845,8 +942,13 @@ final class DYLiveModel: ObservableObject {
     }
 
     /// 划到预加载好的那间：接过那一路当当前播放器。那一路坏了（出错 / 已结束）返回 false，照常现连。
-    private func adoptWarm(_ room: DYLiveRoom) -> Bool {
+    private func adoptWarm(_ room: DYLiveRoom, policy: DYLiveQualityPolicy<DYLiveStream>) -> Bool {
         guard let w = warm, w.roomID == room.id else { return false }
+        // 推荐流交来的一路及改画质前的预热，都要重新校验当前手动档的候选。
+        guard quality == nil || policy.candidates.contains(w.source) else {
+            releaseWarm(reason: "quality-changed")
+            return false
+        }
         warm = nil
         warmKeeper?.cancel(); warmKeeper = nil
         warmCap?.cancel(); warmCap = nil
@@ -870,7 +972,8 @@ final class DYLiveModel: ObservableObject {
         videoView = w.view
         bind(vlc)
         loadedRoom = room.id
-        sources = [w.source] + orderedSources(room).filter { $0.url != w.source.url }
+        applyQualityPolicy(policy)
+        sources = [w.source] + sources.filter { $0.url != w.source.url }
         startedAt = ProcessInfo.processInfo.systemUptime
         playbackError = nil
         playbackVideoSize = vlc.videoSize
@@ -890,10 +993,14 @@ final class DYLiveModel: ObservableObject {
         DYLiveTrace.mark("vlc-source", gen: streamGeneration, "flv=\(w.source.isFLV) cache=\(w.source.cacheMS) warm=true")
         DYLiveTrace.mark("vlc-playing", gen: streamGeneration, "playing=\(vlc.isPlaying) warm=true")
         #endif
-        if !hasFrame { armSourceTimeout(generation: streamGeneration, flv: w.source.isFLV) }
+        if !hasFrame {
+            armSourceTimeout(generation: streamGeneration, room: room.id, startedAt: startedAt,
+                             assignedAt: w.assignedAt, flv: w.source.isFLV, controller: w.controller)
+        }
         Self.log("DDLIVEPLAY protocol=\(w.source.isFLV ? "FLV" : "HLS") q=\(w.source.quality) warm=1 warmed=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms frame=\(hasFrame)")
         if hasFrame {
             Self.log("DDLIVE_READY elapsed=0.000 videoOut=true warm=1")
+            showQualityNoticeIfNeeded()
             #if DEBUG
             if stallEligibility.sameRoom { stallProbe.firstFrame() }
             traceProgress(vlc.current)
@@ -911,16 +1018,40 @@ final class DYLiveModel: ObservableObject {
 
     // MARK: H.265 → H.264（见 DYLiveH264Upgrade）
 
-    private var h264 = DYLiveH264Upgrade<DYLiveRoom>()
+    private struct H264Room {
+        let room: DYLiveRoom
+        let listedHLS: [String: String]
+
+        func matches(_ candidate: DYLiveRoom) -> Bool {
+            room.id == candidate.id && room.webRid == candidate.webRid && room.flv == candidate.flv
+        }
+    }
+
+    private var h264 = DYLiveH264Upgrade<H264Room>()
+    // 当前房间可能播过补源缓存的有效期；重试仍须看见同次进房的手动档。
+    private var activeH264Room: H264Room?
     /// 正在等进房接口的那一间：期间不起任何线路
     private var holdingH264: String?
+
+    private func listedHLSBeforeH264Upgrade(for room: DYLiveRoom) -> [String: String] {
+        if let upgraded = h264.upgraded(room.id, now: Date()), upgraded.matches(room) { return upgraded.listedHLS }
+        if let activeH264Room, activeH264Room.matches(room) { return activeH264Room.listedHLS }
+        return [:]
+    }
+
+    private func roomWithListedHLS(_ room: DYLiveRoom, quality: String, listedHLS: [String: String]) -> DYLiveRoom {
+        guard room.hlsURL(for: quality) == nil, let fallback = listedHLS[quality] else { return room }
+        var room = room
+        room.hls[quality] = fallback
+        return room
+    }
 
     private func needsH264(_ room: DYLiveRoom) -> Bool {
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
         if env["DOUDUO_LIVEMOCK"] == "1" || env["DOUDUO_LIVE_HLS"] == "1" { return false }
         #endif
-        return DYLiveH264Upgrade<DYLiveRoom>.wanted(hasFLV: room.hasFLV, hasHLS: !room.hls.isEmpty, webRid: room.webRid)
+        return DYLiveH264Upgrade<H264Room>.wanted(hasFLV: room.hasFLV, hasHLS: !room.hls.isEmpty, webRid: room.webRid)
     }
 
     private func requestH264(_ room: DYLiveRoom) {
@@ -939,22 +1070,27 @@ final class DYLiveModel: ObservableObject {
                 r.def = s.def ?? room.def
                 return r
             }
-            self.h264.finish(id, room: merged, now: Date())
+            // 匿名补源不一定给全档位。原列表 HLS 只补手动档，自动档沿用上游补源顺序。
+            self.h264.finish(id, room: merged.map { H264Room(room: $0, listedHLS: room.hls) }, now: Date())
             Self.log("DDLIVE_H264 room=\(id) ok=\(merged != nil ? 1 : 0) elapsed=\(String(format: "%.3f", ProcessInfo.processInfo.systemUptime - start))")
             let wasHolding = self.holdingH264 == id
             if wasHolding { self.holdingH264 = nil }
             guard let merged else {
                 // 换不到：照原来的 H.265 线路播
-                if wasHolding, self.roomRef?.id == id { self.play(self.roomRef) }
+                if wasHolding, self.currentID == id, self.roomRef?.id == id { self.play(self.roomRef) }
                 return
             }
             if let i = self.rooms.firstIndex(where: { $0.id == id }), !self.rooms[i].hasFLV { self.rooms[i] = merged }
-            if self.roomRef?.id == id {
+            if self.currentID == id, self.roomRef?.id == id {
                 // 还在等，或等超时先起了 HLS 但还没出画：换成 FLV。已经出画就不打断。
-                if wasHolding || !self.ready {
-                    self.loadedRoom = nil
-                    self.play(merged)
+                guard wasHolding || (!self.ready && !self.pipSession.hasTakenOver && !self.isPausedAfterPiPReturn) else { return }
+                if !wasHolding, self.quality != nil {
+                    let policy = self.qualityPolicy(for: merged)
+                    guard self.requiredQuality == nil || !policy.allowsCrossQualityFallback,
+                          let candidate = policy.candidates.first, candidate != self.sources.first else { return }
                 }
+                self.loadedRoom = nil
+                self.play(merged)
             } else {
                 self.warmNeighbors()
             }
@@ -975,11 +1111,11 @@ final class DYLiveModel: ObservableObject {
         holdingH264 = room.id
         let id = room.id
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(DYLiveH264Upgrade<DYLiveRoom>.waitLimit))
+            try? await Task.sleep(for: .seconds(DYLiveH264Upgrade<H264Room>.waitLimit))
             guard let self, self.holdingH264 == id, self.h264.giveUp(id) else { return }
             self.holdingH264 = nil
             Self.log("DDLIVE_H264 room=\(id) wait-timeout")
-            if self.roomRef?.id == id { self.play(self.roomRef) }
+            if self.currentID == id, self.roomRef?.id == id { self.play(self.roomRef) }
         }
     }
 
@@ -1037,7 +1173,7 @@ final class DYLiveModel: ObservableObject {
         guard zone == nil, !isFollowedVisit, !followedOnly,
               let room = roomRef, room.id == currentID, room.id == loadedRoom,
               !room.webRid.isEmpty, let quality = sources.first?.quality,
-              let url = room.hlsURL(for: quality) else { return nil }
+              let url = playbackHLSURL(for: quality) else { return nil }
         return DYFeaturedPiPInput(generation: streamGeneration, roomID: room.id,
                                   webRid: room.webRid, quality: quality, listedHLS: url)
     }
@@ -1127,6 +1263,7 @@ final class DYLiveModel: ObservableObject {
     private func suspendForBackground() {
         releaseWarm(reason: "background")
         let reason = DDPlayback.shared.pauseReason
+        dismissQualityNotice()
         if reason == .inactive || !visible { return }
         #if DEBUG
         if reason == .background { stallProbe.enteringBackground() }
@@ -1398,6 +1535,9 @@ final class DYLiveModel: ObservableObject {
 
 
     private func beginLiveStream() {
+        dismissQualityNotice()
+        startupAnchor = nil
+        didExtendStartup = false
         manualPiPNotice = nil
         pausedPiPReturn.clear()
         returnToVLCObserver = nil
@@ -1450,7 +1590,7 @@ final class DYLiveModel: ObservableObject {
         guard !pipRetryPending,
               case .prepare(let quality, let warmsOnItemReady) = decision,
               liveCanProgress,
-              let listedHLS = roomRef?.hlsURL(for: quality) else {
+              let listedHLS = playbackHLSURL(for: quality) else {
             #if DEBUG
             DYLiveTrace.mark("hls-prep-skip", gen: streamGeneration,
                              "phase=\(pipSession.phase) failures=\(pipAttempts.failures) retryPending=\(pipRetryPending) app=\(UIApplication.shared.applicationState.rawValue) cover=\(DDPlayback.shared.coverHold)")
@@ -1753,6 +1893,10 @@ final class DYLiveModel: ObservableObject {
 
     private func startVLCSources(generation: UUID, source: DYLiveStream) {
         startedAt = ProcessInfo.processInfo.systemUptime
+        startupAnchor = nil
+        didExtendStartup = false
+        let attemptStartedAt = startedAt
+        let roomID = loadedRoom
         let sessionOK = activatePlaybackSession()
         if sessionOK { sessionReleased = false }
         vlc.outputMuted = DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted)
@@ -1762,17 +1906,17 @@ final class DYLiveModel: ObservableObject {
         stallProbe.startSampling()
         #endif
         let controller = vlc
-        let roomID = loadedRoom
         controller.onMediaAssigned = { [weak self, weak controller] in
             guard let self, let controller, controller === self.vlc,
-                  self.streamGeneration == generation, self.loadedRoom == roomID else { return }
+                  self.streamGeneration == generation, self.startedAt == attemptStartedAt,
+                  self.loadedRoom == roomID, self.currentID == roomID, self.roomRef?.id == roomID else { return }
+            let assignedAt = ProcessInfo.processInfo.systemUptime
             #if DEBUG
-            if self.currentID == roomID, self.roomRef?.id == roomID {
-                self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv)
-                DYLiveTrace.mark("vlc-media-assigned", gen: generation)
-            }
+            self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv)
+            DYLiveTrace.mark("vlc-media-assigned", gen: generation)
             #endif
-            self.armSourceTimeout(generation: generation, flv: flv)
+            self.armSourceTimeout(generation: generation, room: roomID, startedAt: attemptStartedAt,
+                                  assignedAt: assignedAt, flv: flv, controller: controller)
         }
         #if DEBUG
         traceGap = nil
@@ -1817,16 +1961,54 @@ final class DYLiveModel: ObservableObject {
         }
     }
 
-    private func armSourceTimeout(generation: UUID, flv: Bool) {
-        retryTask?.cancel()
-        retryTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(flv ? 6 : 10)) } catch { return }
-            guard let self else { return }
-            guard DYLivePlaybackGate.acceptEvent(currentGeneration: self.streamGeneration, eventGeneration: generation, ownerRoomID: self.loadedRoom, eventRoomID: self.loadedRoom),
-                  !self.ready else { return }
-            guard self.liveCanProgress else { return }
-            self.tryNextSource(reason: "startup timeout", generation: generation)
+    private func armSourceTimeout(generation: UUID, room: String?, startedAt: TimeInterval,
+                                  assignedAt: TimeInterval, flv: Bool, controller: VLCPlayerController) {
+        // 不在入口看 ready：换流时旧流的进度回调可能先把 ready 置真，入口拦掉就没有计时推进候选了。
+        // 与原实现一致，到点时才检查 ready（见 canHandleStartupTimeout）。
+        guard controller === vlc, let room, room == currentID, room == loadedRoom, room == roomRef?.id,
+              generation == streamGeneration, startedAt == self.startedAt else { return }
+        if !flv {
+            // VLC can replay the same candidate. Keep its original timer and anchor.
+            guard startupAnchor == nil else { return }
+            startupAnchor = assignedAt
         }
+        retryTask?.cancel()
+        let deadline = assignedAt + (flv ? 6 : 10)
+        let finalDeadline = assignedAt + 20
+        retryTask = Task { [weak self, weak controller] in
+            do { try await Task.sleep(for: .seconds(max(0, deadline - ProcessInfo.processInfo.systemUptime))) }
+            catch { return }
+            guard let self, let controller,
+                  self.canHandleStartupTimeout(generation: generation, room: room, startedAt: startedAt, controller: controller) else { return }
+
+            if !flv, let player = controller.mediaPlayer, player.hasVideoOut,
+               ![.ended, .error].contains(player.state),
+               ProcessInfo.processInfo.systemUptime < finalDeadline {
+                self.didExtendStartup = true
+                Self.logStartupExtension("DDLIVE_STARTUP_EXTEND", anchor: assignedAt)
+                do { try await Task.sleep(for: .seconds(max(0, finalDeadline - ProcessInfo.processInfo.systemUptime))) }
+                catch { return }
+                guard self.canHandleStartupTimeout(generation: generation, room: room, startedAt: startedAt, controller: controller) else { return }
+            }
+            if self.didExtendStartup {
+                Self.logStartupExtension("DDLIVE_STARTUP_EXTEND_FAILED", anchor: assignedAt)
+            }
+            self.tryNextSource(reason: .timeout, generation: generation)
+        }
+    }
+
+    private static func logStartupExtension(_ event: String, anchor: TimeInterval) {
+        let elapsed = String(format: "%.3f", ProcessInfo.processInfo.systemUptime - anchor)
+        log("\(event) elapsed=\(elapsed)")
+    }
+
+    private func canHandleStartupTimeout(generation: UUID, room: String, startedAt: TimeInterval,
+                                         controller: VLCPlayerController) -> Bool {
+        !Task.isCancelled && controller === vlc && currentID == loadedRoom && roomRef?.id == room
+            && self.startedAt == startedAt && !ready
+            && DYLivePlaybackGate.acceptEvent(currentGeneration: streamGeneration, eventGeneration: generation,
+                                              ownerRoomID: loadedRoom, eventRoomID: room)
+            && liveCanProgress
     }
 
     /// 沿用当前会话之后，时钟停住才整段重连。这只发现卡死，不证明还在直播前沿。
@@ -1845,11 +2027,11 @@ final class DYLiveModel: ObservableObject {
         }
     }
 
-    private func tryNextSource(reason: String, generation: UUID) {
+    private func tryNextSource(reason: DYLiveSourceFailure, generation: UUID) {
         guard DYLivePlaybackGate.acceptEvent(currentGeneration: streamGeneration, eventGeneration: generation, ownerRoomID: loadedRoom, eventRoomID: loadedRoom),
               liveCanProgress else { return }
         retryTask?.cancel()
-        Self.log("DDLIVE_FALLBACK reason=\(reason) remaining=\(sources.count)")
+        Self.log("DDLIVE_FALLBACK reason=\(reason.rawValue) remaining=\(sources.count)")
         if !sources.isEmpty { sources.removeFirst() }
         guard !sources.isEmpty else {
             #if DEBUG
@@ -1857,10 +2039,14 @@ final class DYLiveModel: ObservableObject {
             stallProbe.sourceStopped(reason: "exhausted")
             #endif
             cancelPiPHandoffPreparation()
-            playbackError = "直播连接失败，请重试或上滑换台"; ready = false; vlc.stop(); return
+            dismissQualityNotice()
+            playbackError = reason.message(requiredQualityName: requiredQuality.map(Self.qualityName))
+            ready = false
+            vlc.stop()
+            return
         }
         #if DEBUG
-        if reason == "decoder/network error" { stallProbe.event("fallback") }
+        if reason == .playback { stallProbe.event("fallback") }
         #endif
         startCurrentSource()
     }
@@ -1891,14 +2077,18 @@ final class DYLiveModel: ObservableObject {
         loadedRoom = nil; play(room)
     }
     func enterRoom() {
+        clearQualityNoticeForVisit()
         entered = true; clean = false
         #if DEBUG
-        if loadedRoom != nil, loadedRoom == currentID, vlc.mediaPlayer.media != nil { stallProbe.startSampling() }
+        if loadedRoom != nil, loadedRoom == currentID, vlc.mediaPlayer.media != nil || playbackError != nil {
+            stallProbe.startSampling()
+        }
         DYLiveTrace.mark("pip-room-enter", gen: streamGeneration, "via=feed room#=\(Self.roomTraceTag(currentID))")
         #endif
         Self.log("DDLIVE_ENTER reused=true")
     }
     func leaveRoom() {
+        dismissQualityNotice()
         #if DEBUG
         stallProbe.leftRoom()
         DYLiveTrace.mark("pip-room-leave", gen: streamGeneration, "room#=\(Self.roomTraceTag(currentID))")
@@ -1965,6 +2155,7 @@ final class DYLiveModel: ObservableObject {
     }
 
     func stop() {
+        dismissQualityNotice()
         #if DEBUG
         stallProbe.playbackStopped()
         #endif
@@ -1993,6 +2184,7 @@ final class DYLiveModel: ObservableObject {
         requestGeneration = UUID(); loading = false
         stop(); rooms = []; currentID = nil; error = nil; playbackError = nil
         roomRef = nil
+        activeH264Room = nil
         sources = []
         entered = false; clean = false
         visit.clear(); savedFeed = nil
@@ -2015,12 +2207,13 @@ final class DYLiveModel: ObservableObject {
         error = nil
         rooms = [room]
         currentID = room.id
+        clearQualityNoticeForVisit()
         entered = true
         clean = false
         fetchedAt = Date()
         if let h = DYFeedLiveWarm.shared.takeEntering(room.id) {
             warm = WarmSlot(roomID: room.id, source: h.source, controller: h.controller, view: h.view,
-                            startedAt: CACurrentMediaTime(), preview: false)
+                            startedAt: CACurrentMediaTime(), assignedAt: ProcessInfo.processInfo.systemUptime, preview: false)
             Self.log("DDLIVE_ENTER handoff room=\(room.id.suffix(6))")
         }
         play(room)
@@ -2062,7 +2255,8 @@ final class DYLiveModel: ObservableObject {
             requestH264(rooms[idx])
         }
         for idx in ids {
-            guard let source = rooms[idx].liveStreams.first, warmed.insert(source.url).inserted else { continue }
+            guard let source = qualityPolicy(for: rooms[idx]).candidates.first,
+                  warmed.insert(source.url).inserted else { continue }
             if warmed.count > 40 { warmed.removeAll() }
             var req = URLRequest(url: source.url, timeoutInterval: 6)
             for (k, v) in DYMedia.liveHeaders { req.setValue(v, forHTTPHeaderField: k) }
@@ -2514,6 +2708,8 @@ struct DYLiveFeed: View {
     /// 表情面板（跟官网直播间输入框的「小表情」一样：点一下把 [名称] 插进输入框）
     @State private var emojiOpen = false
     @State private var sendError: String?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var qualityDialog: QualityDialog?
     @State private var showCategories = false
     @State private var showFollowLive = false
     /// 直播间里点了主播：打开原生主播主页
@@ -2546,6 +2742,11 @@ struct DYLiveFeed: View {
     /// 内屏完全展开时，用户在「更多」里手动分屏（不需要半折叠）。
     @State private var manualSplit = false
     @State private var immersiveAnchor: DYLiveAdaptiveLayout = .existing
+    private struct QualityDialog {
+        let roomID: String
+        let options: [String]
+    }
+
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
     private var currentRoom: DYLiveRoom? { model.rooms.first { $0.id == model.currentID } }
     private var chatRoom: String? {
@@ -2679,6 +2880,19 @@ struct DYLiveFeed: View {
                     .animation(.easeInOut(duration: 0.2), value: showDiscover)
                     .animation(.easeInOut(duration: 0.2), value: followStripExpanded)
                 }
+                if active, model.entered, scenePhase == .active, model.ready, !model.usesAVPlayerSurface,
+                   !DDPlayback.shared.coverHold, let notice = model.qualityNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.8), in: .capsule)
+                        .frame(maxWidth: max(0, videoFrame.width - 24))
+                        .position(x: videoFrame.midX, y: videoFrame.midY)
+                        .allowsHitTesting(false)
+                }
                 if placement.role != .hidden {
                     layoutToggle(placement, eligible: layout.stable.decision.layout)
                 }
@@ -2708,6 +2922,13 @@ struct DYLiveFeed: View {
         // 直播页嵌在分页容器里，statusBarHidden 挂这里传不到窗口，改由根视图按 DDStatusBarPolicy 藏
         .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
         .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
+        .confirmationDialog("换清晰度", item: $qualityDialog, titleVisibility: .visible) { request in
+            ForEach(request.options, id: \.self) { quality in
+                Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID) }
+            }
+            Button("自动") { applyQuality(nil, in: request.roomID) }
+            Button("取消", role: .cancel) {}
+        }
         .onPreferenceChange(DYLivePiPHeaderBoundsKey.self) { frame in
             if pipHeaderBounds != frame { pipHeaderBounds = frame }
         }
@@ -2748,6 +2969,7 @@ struct DYLiveFeed: View {
             Task { await DYEmojiStore.shared.load(bridge: bridge) }
         }
         .onChange(of: model.currentID) { _, id in
+            qualityDialog = nil
             if let id, scrollID != id { scrollID = id }
             draft = ""; sendError = nil; inputFocused = false
             presentCurrentRoom()
@@ -3299,7 +3521,11 @@ struct DYLiveFeed: View {
                                    splitRole: splitRole, splitAction: splitAction,
                                    isolationID: "\(bridge.followSession):\(room.id)",
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
-                                   showsPreviewFill: classicPreviewChrome)
+                                   showsPreviewFill: classicPreviewChrome,
+                                   changeQuality: {
+                                       guard model.currentID == room.id, model.canChangeFailedQuality else { return }
+                                       qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions)
+                                   })
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
                         .accessibilityHidden(model.currentID != room.id)
@@ -3369,6 +3595,12 @@ struct DYLiveFeed: View {
                 model.noteVisibleRoom(id)
             } else { scrollID = model.currentID }
         }
+    }
+
+    private func applyQuality(_ quality: String?, in roomID: String) {
+        guard active, model.currentID == roomID, model.canChangeFailedQuality else { return }
+        if let quality, !model.qualityDialogOptions.contains(quality) { return }
+        model.setQuality(quality)
     }
 
     private func syncViewport(minY: CGFloat, maxY: CGFloat) {
@@ -3504,6 +3736,7 @@ private struct DYLiveRoomPage: View {
     var showsPreviewFill = true
     @State private var followBusy = false
     @State private var followMsg: String?
+    let changeQuality: () -> Void
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
     private var ownerFollowed: Bool {
         guard let author = room.ownerAuthor else { return false }
@@ -3519,6 +3752,15 @@ private struct DYLiveRoomPage: View {
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
                                                              statusHidden: model.entered)
             ZStack(alignment: .topLeading) {
+                if isCurrent, model.clean {
+                    // 清屏时整页可点；放在播放失败按钮下面，使重试和换档仍可操作。
+                    Button { withAnimation(.easeInOut(duration: 0.2)) { model.clean = false } } label: {
+                        Color.clear.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("恢复直播间界面")
+                    .accessibilityIdentifier("live.room.restore")
+                }
                 ZStack {
                 if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
                     ZStack {
@@ -3564,7 +3806,13 @@ private struct DYLiveRoomPage: View {
                                 .accessibilityIdentifier("live.pause.resume")
                         } else if let error = model.playbackError {
                             Text(error).font(.footnote).multilineTextAlignment(.center)
-                            Button("重试", action: model.retry).buttonStyle(.bordered)
+                            HStack {
+                                Button("重试", action: model.retry)
+                                if model.canChangeFailedQuality {
+                                    Button("换清晰度", action: changeQuality)
+                                }
+                            }
+                            .buttonStyle(.bordered)
                         } else {
                             ProgressView().tint(foreground)
                             // 已经垫着这一间的真实画面时不再写「连接直播…」，看起来就是马上要动的画面
@@ -3584,16 +3832,8 @@ private struct DYLiveRoomPage: View {
                         .padding(.top, surface.minY)
                 }
                 Group {
-                if !isCurrent {
+                if !isCurrent || model.clean {
                     Color.clear.allowsHitTesting(false)
-                } else if model.clean {
-                    // 清屏：界面上什么都不留（官方同款），点任意处或左滑恢复，再右滑退出
-                    Button { withAnimation(.easeInOut(duration: 0.2)) { model.clean = false } } label: {
-                        Color.clear.contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("恢复直播间界面")
-                    .accessibilityIdentifier("live.room.restore")
                 } else if model.entered {
                     let closeOnBottom = DYLiveChromePlacement.closeOnBottomTrailing(
                         regularWidth: hSize == .regular,
@@ -3640,12 +3880,16 @@ private struct DYLiveRoomPage: View {
                                     Toggle("后台播放", systemImage: "speaker.wave.2", isOn: $backgroundSound)
                                         .accessibilityIdentifier("live.room.backgroundSound")
                                     Menu("清晰度", systemImage: "sparkles.tv") {
+                                        if let playingQuality = model.playingQuality {
+                                            Text("正在播放：\(DYLiveModel.qualityName(playingQuality))")
+                                        }
                                         Picker("清晰度", selection: Binding(get: { model.quality ?? "" },
                                                                          set: { model.setQuality($0.isEmpty ? nil : $0) })) {
                                             Text("自动").tag("")
                                             ForEach(model.qualityOptions, id: \.self) { Text(DYLiveModel.qualityName($0)).tag($0) }
                                         }
                                     }
+                                    .menuOrder(.fixed)
                                     .accessibilityIdentifier("live.room.quality")
                                     Button(splitRole == .restoreSplit ? "分屏" : "整屏",
                                            systemImage: splitRole == .restoreSplit ? "rectangle.split.1x2" : "rectangle.expand.vertical",

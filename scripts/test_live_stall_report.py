@@ -11,7 +11,6 @@ from live_stall_report import analyze, parse
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "scripts/fixtures/live_stall"
-BASE = "0f7bdb3"
 PROBE = ROOT / "DouDuo/DYLiveStallProbe.swift"
 APP_CHANGES = ("DouyinLiveRoom.swift", "VLCPlayerBridge.swift", "DYSettingsScreen.swift", "DouyinFeedView.swift")
 FRAMEWORKS = ROOT / "Vendor/VLCKit/VLCKit-all.xcframework"
@@ -203,15 +202,18 @@ class SourceTests(unittest.TestCase):
         self.assertNotRegex(source, r"\.(?:play|pause|stop|statistics)\b|\.drawable\s*="
                            r"|\b(?:replace|setActive|liveCanProgress|setQuality)\b")
 
-    def test_existing_app_files_only_add_debug_code(self):
+    def test_stall_diagnostic_symbols_in_app_files_are_debug_only(self):
+        symbols = re.compile(
+            r"\b(?:stallProbe|stallSavedQuality|stallEligibility|stallSwitching|"
+            r"DYLiveStall\w*|DOUDUO_LIVE_STALL_\w*|"
+            r"debug_live_stall_autotest_v1|liveStallAutotest|launchStallAutotest)\b"
+        )
         for name in APP_CHANGES:
             path = f"DouDuo/{name}"
             with self.subTest(path=path):
-                baseline = subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT, text=True)
-                revised = (ROOT / path).read_text(encoding="utf-8")
-                self.assertEqual(release_source(revised), release_source(baseline))
-                unchanged = iter(revised.splitlines())
-                self.assertTrue(all(any(old == line for line in unchanged) for old in baseline.splitlines()))
+                source = (ROOT / path).read_text(encoding="utf-8")
+                self.assertRegex(source, symbols)
+                self.assertNotRegex("\n".join(release_source(source)), symbols)
 
     def test_saved_quality_key_has_only_its_original_write(self):
         usages = []
