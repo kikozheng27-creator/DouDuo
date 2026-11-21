@@ -2837,6 +2837,7 @@ struct DYLiveFeed: View {
                 else {
                     pages(video: shown.video, interaction: shown.interaction,
                           ambientAxis: DYLiveAmbientTreatment.axis(for: shown.layout),
+                          showsCleanRestore: shown.layout != .existing,
                           paneWidth: geo.size.width,
                           splitRole: menuSplitRole(placement.role),
                           splitAction: {
@@ -2896,6 +2897,9 @@ struct DYLiveFeed: View {
                 if placement.role != .hidden {
                     layoutToggle(placement, eligible: layout.stable.decision.layout)
                 }
+                if shown.layout != .existing, let request = qualityDialog {
+                    qualityPanel(request, pane: shown.interaction)
+                }
                 #if DEBUG
                 VStack {
                     Text(model.currentID ?? "-").accessibilityIdentifier("live.currentID")
@@ -2909,6 +2913,21 @@ struct DYLiveFeed: View {
             .preference(key: DYLiveModuleAnchorKey.self, value: liveModuleAnchor(in: geo, shown: shown))
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
+            // 整屏才用系统弹窗；分屏时同一份选项放进功能区（qualityPanel），不盖住画面。
+            // 弹窗开着时切到分屏，系统收起弹窗回写的 nil 不清掉请求，选项改由面板接着显示。
+            .confirmationDialog("换清晰度", item: Binding(
+                get: { shown.layout == .existing ? qualityDialog : nil },
+                set: { if $0 != nil || shown.layout == .existing { qualityDialog = $0 } }),
+                titleVisibility: .visible) { request in
+                ForEach(request.options, id: \.self) { quality in
+                    Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID) }
+                }
+                Button("自动") { applyQuality(nil, in: request.roomID) }
+                Button("取消", role: .cancel) {}
+            }
+            .onChange(of: model.canChangeFailedQuality) { _, can in
+                if !can { qualityDialog = nil }
+            }
             .onAppear { syncViewport(minY: viewport.minY, maxY: viewport.maxY) }
             .onChange(of: viewport) { _, frame in syncViewport(minY: frame.minY, maxY: frame.maxY) }
             .onChange(of: layout.stable) { _, memory in layoutMemory = memory }
@@ -2922,13 +2941,6 @@ struct DYLiveFeed: View {
         // 直播页嵌在分页容器里，statusBarHidden 挂这里传不到窗口，改由根视图按 DDStatusBarPolicy 藏
         .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
         .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
-        .confirmationDialog("换清晰度", item: $qualityDialog, titleVisibility: .visible) { request in
-            ForEach(request.options, id: \.self) { quality in
-                Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID) }
-            }
-            Button("自动") { applyQuality(nil, in: request.roomID) }
-            Button("取消", role: .cancel) {}
-        }
         .onPreferenceChange(DYLivePiPHeaderBoundsKey.self) { frame in
             if pipHeaderBounds != frame { pipHeaderBounds = frame }
         }
@@ -3506,7 +3518,8 @@ struct DYLiveFeed: View {
     }
 
     private func pages(video: CGRect, interaction: CGRect, ambientAxis: DYLiveAmbientAxis?,
-                       paneWidth: CGFloat, splitRole: DYLiveLayoutToggleRole, splitAction: @escaping () -> Void) -> some View {
+                       showsCleanRestore: Bool, paneWidth: CGFloat, splitRole: DYLiveLayoutToggleRole,
+                       splitAction: @escaping () -> Void) -> some View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
                 ForEach(model.rooms) { room in
@@ -3522,6 +3535,7 @@ struct DYLiveFeed: View {
                                    isolationID: "\(bridge.followSession):\(room.id)",
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
                                    showsPreviewFill: classicPreviewChrome,
+                                   showsCleanRestore: showsCleanRestore,
                                    changeQuality: {
                                        guard model.currentID == room.id, model.canChangeFailedQuality else { return }
                                        qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions)
@@ -3595,6 +3609,66 @@ struct DYLiveFeed: View {
                 model.noteVisibleRoom(id)
             } else { scrollID = model.currentID }
         }
+    }
+
+    /// 分屏（桌面 / 书本半折、内屏手动分屏）时「换清晰度」的选项面板，只占功能区，点空白处或「取消」收起。
+    private func qualityPanel(_ request: QualityDialog, pane: CGRect) -> some View {
+        let rows = VStack(spacing: 8) {
+            ForEach(request.options, id: \.self) { quality in
+                qualityRow(DYLiveModel.qualityName(quality), id: "live.quality.option.\(quality)") {
+                    qualityDialog = nil
+                    applyQuality(quality, in: request.roomID)
+                }
+            }
+            qualityRow("自动", id: "live.quality.option.auto") {
+                qualityDialog = nil
+                applyQuality(nil, in: request.roomID)
+            }
+        }
+        return ZStack {
+            Color.black.opacity(0.35)
+                .contentShape(Rectangle())
+                .onTapGesture { qualityDialog = nil }
+                .accessibilityHidden(true)
+            VStack(spacing: 10) {
+                Text("换清晰度").font(.subheadline.weight(.semibold)).opacity(0.8)
+                ViewThatFits(in: .vertical) {
+                    rows
+                    ScrollView { rows }.scrollIndicators(.hidden)
+                }
+                Button("取消") { qualityDialog = nil }
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("live.quality.cancel")
+            }
+            .foregroundStyle(foreground)
+            .padding(14)
+            .frame(maxWidth: 300)
+            .glassEffect(.regular, in: .rect(cornerRadius: 24))
+            .environment(\.colorScheme, .dark)
+            .padding(16)
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { qualityDialog = nil }
+            .accessibilityIdentifier("live.quality.panel")
+        }
+        .frame(width: pane.width, height: pane.height)
+        .position(x: pane.midX, y: pane.midY)
+        .zIndex(3)
+    }
+
+    private func qualityRow(_ title: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.body.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(Capsule().fill(.white.opacity(0.12)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     private func applyQuality(_ quality: String?, in roomID: String) {
@@ -3734,6 +3808,7 @@ private struct DYLiveRoomPage: View {
     /// 点主播头像/昵称：打开原生主播主页
     var onAuthor: (DYAweme.Author) -> Void = { _ in }
     var showsPreviewFill = true
+    let showsCleanRestore: Bool
     @State private var followBusy = false
     @State private var followMsg: String?
     let changeQuality: () -> Void
@@ -3754,12 +3829,13 @@ private struct DYLiveRoomPage: View {
             ZStack(alignment: .topLeading) {
                 if isCurrent, model.clean {
                     // 清屏时整页可点；放在播放失败按钮下面，使重试和换档仍可操作。
-                    Button { withAnimation(.easeInOut(duration: 0.2)) { model.clean = false } } label: {
+                    Button(action: restoreRoomChrome) {
                         Color.clear.contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("恢复直播间界面")
                     .accessibilityIdentifier("live.room.restore")
+                    .accessibilityHidden(showsCleanRestore)
                 }
                 ZStack {
                 if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
@@ -3832,20 +3908,28 @@ private struct DYLiveRoomPage: View {
                         .padding(.top, surface.minY)
                 }
                 Group {
-                if !isCurrent || model.clean {
+                if !isCurrent || (model.clean && !showsCleanRestore) {
                     Color.clear.allowsHitTesting(false)
+                } else if model.clean {
+                    VStack {
+                        HStack {
+                            cleanRestoreButton
+                                .background { pipBadgeObstacle }
+                                .modifier(DYRailReservedNudge(railEdge: .leading))
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.leading, 18)
+                    .padding(.trailing, hSize == .compact ? 82 : 18)
+                    .padding(.top, topInset)
                 } else if model.entered {
                     let closeOnBottom = DYLiveChromePlacement.closeOnBottomTrailing(
                         regularWidth: hSize == .regular,
                         foldActive: DYDuoMetrics.foldIsActive(geo))
                     VStack {
                         header(showsClose: !closeOnBottom)
-                            .background {
-                                GeometryReader { headerGeometry in
-                                    Color.clear.preference(key: DYLivePiPHeaderBoundsKey.self,
-                                        value: isCurrent ? headerGeometry.frame(in: .global) : .null)
-                                }
-                            }
+                            .background { pipBadgeObstacle }
                         Spacer(minLength: 12)
                         HStack(alignment: .bottom, spacing: 12) {
                             VStack(alignment: .leading, spacing: 12) {
@@ -3988,6 +4072,31 @@ private struct DYLiveRoomPage: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live.page.\(room.id)")
         #endif
+    }
+
+    private func restoreRoomChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) { model.clean = false }
+    }
+
+    private var cleanRestoreButton: some View {
+        Button(action: restoreRoomChrome) {
+            Label("返回", systemImage: "chevron.backward")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .ddMediaGlassCapsule()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("恢复直播间界面")
+        .accessibilityIdentifier("live.room.restore")
+    }
+
+    /// READY 胶囊避让进房后的头部，或分屏清屏时的「返回」。
+    private var pipBadgeObstacle: some View {
+        GeometryReader { obstacle in
+            Color.clear.preference(key: DYLivePiPHeaderBoundsKey.self,
+                value: isCurrent ? obstacle.frame(in: .global) : .null)
+        }
     }
 
     private var avatar: some View {

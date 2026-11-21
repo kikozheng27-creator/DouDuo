@@ -318,4 +318,15 @@ struct DYReadyBadgePlacementTests {
         #expect(DYLivePiPBadgePlacement.topInset(video: CGRect(x: 0, y: 0, width: 119, height: 400),
             header: .null) == nil)
     }
+    /// 桌面半折清屏：交互窗格在下半，「返回」胶囊在窗格左上 12pt。READY 必须让到它下面（2026-11-21 真机重叠）。
+    @Test func tabletopCleanScreenBadgeAvoidsRestoreCapsule() {
+        let pane = CGRect(x: 0, y: 360, width: 466, height: 318)
+        let restore = CGRect(x: 18, y: pane.minY + 12, width: 92, height: 40)
+        let top = DYLivePiPBadgePlacement.topInset(video: pane, header: restore, preferredTop: 12)
+        #expect(top == 58)
+        let badge = CGRect(x: pane.minX + 8, y: pane.minY + (top ?? 0), width: 112, height: 24)
+        #expect(!badge.intersects(restore))
+        // 没上报胶囊时就是原来的重叠位置。
+        #expect(DYLivePiPBadgePlacement.topInset(video: pane, header: .null, preferredTop: 12) == 12)
+    }
 }
