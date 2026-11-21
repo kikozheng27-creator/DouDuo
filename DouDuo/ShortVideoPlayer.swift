@@ -162,6 +162,7 @@ final class DDPlayback {
         lock.unlock()
         guard !retainers.contains(where: { $0() }) else { return }
         DDAudioKeepAlive.release()
+        // 即使在后台，主动释放也沿用 DDAudioSessionGuard 的约定。
         DDAudioSessionGuard.allowDeactivate {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
