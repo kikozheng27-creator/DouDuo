@@ -194,6 +194,8 @@ struct DYLiveRoom: Identifiable, Decodable, Equatable {
         return DYAweme.Author(name: owner, avatar: avatar, secUid: sec,
                               uid: ownerUID?.isEmpty == false ? ownerUID : nil, follow: ownerFollow)
     }
+    /// 诊断摘要（编码/码率/格式，不含地址）；只用于 DEBUG 日志。
+    var meta: String? = nil
 
     /// 有没有 VLC 能快速起播的 H.264 FLV（compatibleLiveFLV 只留明确标成 H.264 的）
     var hasFLV: Bool { !(flv ?? [:]).isEmpty }
@@ -992,6 +994,9 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         guard liveCursorGeneration == generation else { return [] }
         let p = try JSONDecoder().decode(DYLiveResp.self, from: d)
         guard p.status == 200 else { throw DYError.blocked("HTTP \(p.status)") }
+        #if DEBUG
+        DYLiveStreamMetaLog.record(p.items)
+        #endif
         liveMaxTime = String(Int(Date().timeIntervalSince1970))
         return p.items
     }
@@ -1011,7 +1016,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       return { id: String(room.id_str || room.id), webRid: String(it.web_rid || o.web_rid || ''), title: room.title || '',
         owner: o.nickname || '', avatar: first(o.avatar_thumb), cover: first(room.cover), ownerSec: o.sec_uid || null, ownerUID: o.id_str || (o.id ? String(o.id) : null), ownerFollow: (o.follow_info && o.follow_info.follow_status) || 0,
         viewers: (room.stats && room.stats.user_count_str) || room.user_count_str || (room.user_count ? String(room.user_count) : ''),
-        hls: su.hls_pull_url_map || {}, flv: compatibleLiveFLV(su), portrait: su.stream_orientation !== 2, def: su.default_resolution || null };
+        hls: su.hls_pull_url_map || {}, flv: compatibleLiveFLV(su), portrait: su.stream_orientation !== 2, def: su.default_resolution || null,
+        meta: liveStreamMeta(su) };
     }).filter(x => Object.keys(x.hls).length > 0 || Object.keys(x.flv).length > 0);
     return JSON.stringify({ status: r.s, items });
     """#
@@ -1032,7 +1038,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       return { id: String(room.id_str || room.id), webRid: String(it.web_rid || o.web_rid || ''), title: room.title || '',
         owner: o.nickname || '', avatar: first(o.avatar_thumb), cover: first(room.cover), ownerSec: o.sec_uid || null, ownerUID: o.id_str || (o.id ? String(o.id) : null), ownerFollow: (o.follow_info && o.follow_info.follow_status) || 0,
         viewers: (room.stats && room.stats.user_count_str) || room.user_count_str || '',
-        hls: su.hls_pull_url_map || {}, flv: compatibleLiveFLV(su), portrait: su.stream_orientation !== 2, def: su.default_resolution || null };
+        hls: su.hls_pull_url_map || {}, flv: compatibleLiveFLV(su), portrait: su.stream_orientation !== 2, def: su.default_resolution || null,
+        meta: liveStreamMeta(su) };
     }).filter(x => Object.keys(x.hls).length > 0 || Object.keys(x.flv).length > 0);
     return JSON.stringify({ status: r.s, items });
     """#
@@ -1103,6 +1110,31 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       }
       const urls = new Set(streams);
       return Object.fromEntries(Object.entries(su.flv_pull_url || {}).filter(([_, u]) => urls.has(u)));
+    };
+    // 诊断用：各档编码/码率/分辨率与可用格式的摘要，不含地址。
+    const liveStreamMeta = su => {
+      try {
+        const pd = su.live_core_sdk_data && su.live_core_sdk_data.pull_data;
+        const raw = pd && pd.stream_data;
+        const sdk = typeof raw === 'string' ? parse(raw) : raw;
+        const out = [];
+        for (const [name, group] of Object.entries((sdk && sdk.data) || {})) {
+          for (const [role, stream] of Object.entries(group || {})) {
+            if (!stream) continue;
+            const p = (typeof stream.sdk_params === 'string' ? parse(stream.sdk_params) : stream.sdk_params) || {};
+            const fmts = Object.keys(stream).filter(k => typeof stream[k] === 'string' && /^https?:/.test(stream[k])).join('+');
+            // 哪个 hls_pull_url_map / flv_pull_url 键指向这一路（只比较去掉查询串的路径，输出键名）
+            const path = u => typeof u === 'string' ? u.split('?')[0] : '';
+            const keyOf = (map, u) => Object.keys(map || {}).filter(k => path(map[k]) && path(map[k]) === path(u)).join('+') || '-';
+            out.push([name, role, p.VCodec || '-', p.vbitrate || '-', p.resolution || '-', p.fps || p.FPS || '-', p.gop || '-', fmts || '-',
+              'hls=' + keyOf(su.hls_pull_url_map, stream.hls), 'flv=' + keyOf(su.flv_pull_url, stream.flv),
+              stream.enableEncryption ? 'enc' : ''].join('/'));
+          }
+        }
+        const qs = ((pd && pd.options && pd.options.qualities) || []).map(q => [q.sdk_key, q.name, q.v_codec, q.resolution, q.level].join('/')).join(',');
+        const keys = Object.keys(su.flv_pull_url || {}).join('+') + '|' + Object.keys(su.hls_pull_url_map || {}).join('+');
+        return (out.join(';') + ' q=' + qs + ' keys=' + keys).replace(/\s+/g, '_').replace(/_q=/, ' q=').replace(/_keys=/, ' keys=');
+      } catch (e) { return 'err'; }
     };
     const req = (method, path, body, headers = {}) => new Promise(ok => {
       const x = new XMLHttpRequest();

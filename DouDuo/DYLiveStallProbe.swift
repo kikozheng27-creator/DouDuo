@@ -100,11 +100,23 @@ private final class DYLiveStallLog: @unchecked Sendable {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
         queue.async {
             let stamp = ISO8601DateFormatter().string(from: wall)
-            self.write(t: uptime, fields: "ev=run wall=\(stamp) app=\(version) build=\(build)")
+            self.write(t: uptime, fields: "ev=run wall=\(stamp) app=\(version) build=\(build) exp=\(Self.experimentTag)")
         }
     }
 
     static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Active DEBUG playback experiment switches, so each run file records what it measured.
+    private static var experimentTag: String {
+        let env = ProcessInfo.processInfo.environment
+        let keys = ["DOUDUO_LIVE_HLS_CACHE": "cache", "DOUDUO_LIVE_HLS_LIVEDELAY": "livedelay",
+                    "DOUDUO_LIVE_HLS_MAXBUFFER": "maxbuffer", "DOUDUO_LIVE_REPLACE_LEGACY": "legacy",
+                    "DOUDUO_LIVE_NO_PIP_PREP": "nopip", "DOUDUO_LIVE_CLOCK_JITTER": "jitter"]
+        let parts = keys.sorted { $0.value < $1.value }.compactMap { key, name in env[key].map { "\(name):\($0)" } }
+        return parts.isEmpty ? "none" : parts.joined(separator: ",")
+    }
+
+    static func event(_ fields: String) { shared.append(fields) }
 
     func append(t: TimeInterval = uptime, _ fields: String) {
         queue.async { self.write(t: t, fields: fields) }
@@ -228,6 +240,23 @@ final class DYLiveStallProbe {
     private static var idleTimerOwners: Set<UUID> = []
     private static var previousIdleTimerDisabled = false
     private static var network = "unknown"
+    /// Cumulative bytes received on cellular (pdp_ip*) interfaces, device-wide; compare per-second deltas with
+    /// demuxReadBytes to tell "radio delivers less than the stream needs" from "VLC is not requesting data".
+    private static var cellularRxBytes: String {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return "-" }
+        defer { freeifaddrs(head) }
+        var total: UInt64 = 0
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_LINK),
+                  String(cString: entry.pointee.ifa_name).hasPrefix("pdp_ip"),
+                  let data = entry.pointee.ifa_data?.assumingMemoryBound(to: if_data.self) else { continue }
+            total += UInt64(data.pointee.ifi_ibytes)
+        }
+        return String(total)
+    }
     private static let monitor: NWPathMonitor = {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { path in
@@ -251,6 +280,7 @@ final class DYLiveStallProbe {
     private weak var lastMedia: VLCMedia?
     private var playerID: ObjectIdentifier?
     private var mediaID: ObjectIdentifier?
+    private var lastLoadID = 0
     private var quality = "unknown"
     private var sourceProtocol = "unknown"
     private let idleTimerOwner = UUID()
@@ -260,6 +290,7 @@ final class DYLiveStallProbe {
     private var logObserver: AnyCancellable?
     private var deferredRestore: (room: String, generation: UUID)?
     private var observers: Set<AnyCancellable> = []
+    private let playlistProbe = DYLiveHLSPlaylistProbe()
 
     private struct Test {
         let room: String
@@ -488,9 +519,10 @@ final class DYLiveStallProbe {
         }
     }
 
-    func event(_ name: String) {
+    func event(_ name: String, detail: String? = nil) {
         updateAttempt()
-        DYLiveStallLog.shared.append("attempt=\(attempt) ev=\(name)")
+        let suffix = detail.map { " \($0)" } ?? ""
+        DYLiveStallLog.shared.append("attempt=\(attempt) load=\(lastLoadID) ev=\(name)\(suffix)")
     }
 
     func sourceEnded() {
@@ -567,11 +599,14 @@ final class DYLiveStallProbe {
         let media = player?.media
         let nextPlayer = player.map(ObjectIdentifier.init)
         let nextMedia = media.map(ObjectIdentifier.init)
-        if playerID != nextPlayer || mediaID != nextMedia || lastPlayer !== player || lastMedia !== media {
+        let nextLoad = model?.vlc.loadID ?? 0
+        if lastLoadID != nextLoad || playerID != nextPlayer || mediaID != nextMedia
+            || lastPlayer !== player || lastMedia !== media {
             Self.nextAttempt += 1
             attempt = Self.nextAttempt
             playerID = nextPlayer
             mediaID = nextMedia
+            lastLoadID = nextLoad
             lastPlayer = player
             lastMedia = media
         }
@@ -592,9 +627,12 @@ final class DYLiveStallProbe {
         let size = model.playbackVideoSize
         let battery = UIDevice.current.batteryLevel
         let bat = battery >= 0 ? String(battery) : "-"
-        let fields = "attempt=\(attempt) q=\(quality) proto=\(sourceProtocol) state=\(state) mt=\(mt) "
+        let fields = "attempt=\(attempt) load=\(lastLoadID) q=\(quality) proto=\(sourceProtocol) state=\(state) mt=\(mt) "
             + "vout=\(vout.bit) width=\(size.width) height=\(size.height) switching=\(switching.bit) "
-            + "\(eligibility.fields) th=\(ProcessInfo.processInfo.thermalState.rawValue) bat=\(bat) net=\(Self.network)"
+            + "\(eligibility.fields) th=\(ProcessInfo.processInfo.thermalState.rawValue) bat=\(bat) net=\(Self.network) "
+            + "retiring=\(model.vlc.retiringPlayers) layers=\(model.vlc.boundSurface?.subviews.count ?? -1) "
+            + "cellRx=\(Self.cellularRxBytes) \(DYVLCLogCounter.fields) \(playlistProbe.fields)"
+        if sourceProtocol == "HLS", !switching { playlistProbe.poll(url: media?.url, now: now) }
         sampleStats(media: switching ? nil : media, generation: model.streamGeneration, at: now, fields: fields)
         if !restoreIfPossible() {
             advanceTest(model: model, eligibility: eligibility, switching: switching, now: now)
@@ -793,6 +831,196 @@ final class DYLiveStallProbe {
         model.retry()
         deferredRestore = nil
         return true
+    }
+}
+
+/// Polls the live HLS media playlist (URL and segment names stay in memory, never logged) so stall samples show
+/// whether the CDN playlist itself stopped advancing or VLC stopped reading while the playlist kept moving.
+@MainActor
+final class DYLiveHLSPlaylistProbe {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 8
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config)
+    }()
+    private var url: URL?
+    /// Media playlist actually polled: the source itself, or the first variant when the source is a master playlist.
+    private var fetchURL: URL?
+    private var master = ""
+    private var inFlight = false
+    private var lastFetch: TimeInterval = 0
+    private var lastAdvance: TimeInterval?
+    private var lastKey = ""
+    private var generation = 0
+    /// Uptime of the first media-playlist parse for this URL, and how many one-off segment timings were taken.
+    private var mediaSince: TimeInterval?
+    private var segmentTests = 0
+    private(set) var fields = "pl=-"
+
+    func poll(url: URL?, now: TimeInterval) {
+        guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        if url != self.url {
+            self.url = url
+            fetchURL = url
+            master = ""
+            mediaSince = nil
+            segmentTests = 0
+            generation += 1
+            inFlight = false
+            lastFetch = 0
+            lastAdvance = nil
+            lastKey = ""
+            fields = "pl=-"
+        }
+        guard !inFlight, now - lastFetch >= 2, let target = fetchURL else { return }
+        inFlight = true
+        lastFetch = now
+        let gen = generation
+        var request = URLRequest(url: target)
+        for (key, value) in DYMedia.liveHeaders { request.setValue(value, forHTTPHeaderField: key) }
+        Self.session.dataTask(with: request) { data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let base = response?.url ?? target
+            let text = data.flatMap { String(data: $0, encoding: .utf8) }
+            let done = DYLiveStallLog.uptime
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.inFlight = false
+                self.update(code: code, text: text, base: base, ms: Int((done - now) * 1000), at: done)
+            }
+        }.resume()
+    }
+
+    /// One timed download of the newest listed segment: separates "one connection is paced near the bitrate"
+    /// from "the network can deliver a whole segment much faster than real time". Logs sizes and times only.
+    private func timeSegment(_ segment: URL, listedDuration: Double) {
+        var request = URLRequest(url: segment)
+        for (key, value) in DYMedia.liveHeaders { request.setValue(value, forHTTPHeaderField: key) }
+        let start = DYLiveStallLog.uptime
+        let index = segmentTests
+        Self.session.dataTask(with: request) { data, response, error in
+            let ms = Int((DYLiveStallLog.uptime - start) * 1000)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let bytes = data?.count ?? 0
+            let kbps = ms > 0 ? bytes * 8 / ms : 0
+            let failed = error == nil ? "" : " error=\((error as NSError?)?.code ?? 0)"
+            DYLiveStallLog.event("ev=segtest n=\(index) code=\(code) bytes=\(bytes) ms=\(ms) kbps=\(kbps) "
+                + "segDur=\(String(format: "%.2f", listedDuration))\(failed)")
+        }.resume()
+    }
+
+    private func update(code: Int, text: String?, base: URL, ms: Int, at time: TimeInterval) {
+        guard let text, code == 200 else {
+            fields = "pl=\(code)/\(ms) plAdv=\(lastAdvance.map { String(format: "%.1f", time - $0) } ?? "-")\(master)"
+            return
+        }
+        if text.contains("#EXT-X-STREAM-INF") {
+            // Master playlist: record the variant ladder VLC can choose from, then follow the first variant.
+            var variants: [(bw: Int, res: String, uri: String)] = []
+            var pending: (bw: Int, res: String)?
+            for raw in text.split(whereSeparator: \.isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                    let attrs = line.dropFirst(18).split(separator: ",")
+                    let bw = attrs.first { $0.hasPrefix("BANDWIDTH=") }.flatMap { Int($0.dropFirst(10)) } ?? 0
+                    let res = attrs.first { $0.hasPrefix("RESOLUTION=") }.map { String($0.dropFirst(11)) } ?? "-"
+                    pending = (bw, res)
+                } else if let info = pending, !line.isEmpty, !line.hasPrefix("#") {
+                    variants.append((info.bw, info.res, line))
+                    pending = nil
+                }
+            }
+            let ladder = variants.map { "\($0.bw / 1000)k@\($0.res)" }.joined(separator: "/")
+            master = " master=\(variants.count):\(ladder.isEmpty ? "-" : ladder)"
+            if let first = variants.first, let next = URL(string: first.uri, relativeTo: base)?.absoluteURL, next != fetchURL {
+                fetchURL = next
+                lastFetch = 0
+            }
+            fields = "pl=master/\(ms)\(master)"
+            return
+        }
+        var target = "-", sequence = "-", count = 0, total = 0.0, lastDuration = 0.0, lastSegment = ""
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXT-X-TARGETDURATION:") { target = String(line.dropFirst(22)) }
+            else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") { sequence = String(line.dropFirst(22)) }
+            else if line.hasPrefix("#EXTINF:") {
+                let value = line.dropFirst(8).split(separator: ",").first.flatMap { Double($0) } ?? 0
+                count += 1; total += value; lastDuration = value
+            } else if !line.isEmpty, !line.hasPrefix("#") { lastSegment = line }
+        }
+        if mediaSince == nil { mediaSince = time }
+        if let since = mediaSince, segmentTests < 2, time - since >= (segmentTests == 0 ? 25 : 85),
+           !lastSegment.isEmpty, let segment = URL(string: lastSegment, relativeTo: base)?.absoluteURL {
+            segmentTests += 1
+            timeSegment(segment, listedDuration: lastDuration)
+        }
+        let key = "\(sequence)|\(count)|\(lastSegment)"
+        if key != lastKey { lastKey = key; lastAdvance = time }
+        let advanced = lastAdvance.map { String(format: "%.1f", time - $0) } ?? "-"
+        fields = "pl=200/\(ms) td=\(target) seq=\(sequence) n=\(count) win=\(String(format: "%.1f", total)) "
+            + "seg=\(String(format: "%.2f", lastDuration)) plAdv=\(advanced)\(master)"
+    }
+}
+
+/// Counts libVLC warnings/errors that tell whether late data is dropped or absorbed. Message text is never stored
+/// verbatim: only fixed categories, plus each new template once with URLs removed and digits masked.
+final class DYVLCLogCounter: NSObject, VLCLogging {
+    var level: VLCLogLevel = .warning
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+    private static var lastPtsDelay = -1
+    private static var templates: Set<String> = []
+    private static let enabled = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST"] == "1"
+
+    static func attach(to player: VLCMediaPlayer) {
+        guard enabled else { return }
+        player.libraryInstance.loggers = [DYVLCLogCounter()]
+    }
+
+    static var fields: String {
+        lock.lock(); defer { lock.unlock() }
+        let c = counts
+        return "vPcrIgn=\(c["pcrIgnored", default: 0]) vPtsUp=\(c["ptsIncreased", default: 0]) vPts=\(lastPtsDelay) "
+            + "vLate=\(c["pictureLate", default: 0]) vWarn=\(c["other", default: 0])"
+    }
+
+    func handleMessage(_ message: String, logLevel: VLCLogLevel, context: VLCLogContext?) {
+        let category: String
+        var ptsDelay: Int?
+        if message.contains("is called too late (jitter") { category = "pcrIgnored" }
+        else if message.contains("pts_delay increased to") {
+            category = "ptsIncreased"
+            ptsDelay = message.split(separator: " ").compactMap { Int($0) }.last
+        } else if message.contains("too late to be displayed") { category = "pictureLate" }
+        else { category = "other" }
+        var newTemplate: String?
+        Self.lock.lock()
+        Self.counts[category, default: 0] += 1
+        if let ptsDelay { Self.lastPtsDelay = ptsDelay }
+        if category == "other" {
+            let module = context?.module ?? "-"
+            let masked = message.replacingOccurrences(of: #"[a-z]+://\S+"#, with: "<url>", options: .regularExpression)
+                .replacingOccurrences(of: #"[0-9]+"#, with: "#", options: .regularExpression)
+                .replacingOccurrences(of: " ", with: "_")
+            let template = "\(module):\(masked.prefix(90))"
+            if Self.templates.count < 200, Self.templates.insert(template).inserted { newTemplate = template }
+        }
+        Self.lock.unlock()
+        if let newTemplate { DYLiveStallLog.event("ev=vlcmsg lvl=\(logLevel.rawValue) tpl=\(newTemplate)") }
+    }
+}
+
+/// Writes each listed live room's stream ladder (codecs, bitrates, formats; no URLs) into the stall log.
+enum DYLiveStreamMetaLog {
+    static func record(_ rooms: [DYLiveRoom]) {
+        guard ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST"] == "1" else { return }
+        for (index, room) in rooms.enumerated() {
+            let meta = (room.meta ?? "-").replacingOccurrences(of: #"[a-z]+://\S+"#, with: "<url>", options: .regularExpression)
+            DYLiveStallLog.event("ev=streammeta idx=\(index) room#=\(DYLiveModel.roomTraceTag(room.id)) def=\(room.def ?? "-") \(meta)")
+        }
     }
 }
 #endif

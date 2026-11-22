@@ -1,0 +1,14 @@
+LS1 run=1234abcd t=0 ev=run
+LS1 run=1234abcd t=100 attempt=1 load=1 ev=replace mode=fresh
+LS1 run=1234abcd t=110 attempt=1 load=1 q=SD1 proto=FLV net=cell state=playing
+LS1 run=1234abcd t=200 attempt=2 load=2 ev=replace mode=legacy
+LS1 run=1234abcd t=200 attempt=1 load=1 q=SD1 proto=FLV net=cell state=playing
+LS1 run=1234abcd t=210 attempt=2 load=2 q=HD1 proto=FLV net=cell state=playing
+LS1 run=1234abcd t=300 attempt=3 load=3 ev=replace mode=legacy-cap
+LS1 run=1234abcd t=400 attempt=4 load=4 ev=replace mode=example_credential
+LS1 run=1234abcd t=500 attempt=5 load=5 ev=replace mode=legacy-background
+LS1 run=1234abcd t=510 attempt=5 load=5 q=HD1 proto=FLV net=cell state=playing
+LS1 run=5678efab t=0 ev=run
+LS1 run=5678efab t=100 attempt=1 load=2 ev=replace mode=fresh
+LS1 run=5678efab t=110 attempt=2 load=2 q=SD1 proto=FLV net=cell state=playing
+LS1 run=5678efab t=120 attempt=3 load=2 q=SD1 proto=FLV net=cell state=playing

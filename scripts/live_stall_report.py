@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 import json
 import math
@@ -15,10 +15,11 @@ PROTOCOLS = {"FLV", "HLS", "unknown"}
 NETWORKS = {"wifi", "cell", "wired", "other", "none", "unknown"}
 PIP_PHASES = {"idle", "preparing", "warming", "prepared", "takenOver"}
 EVENTS = {
-    "run", "cap", "ended", "exhausted", "fallback",
+    "run", "cap", "ended", "exhausted", "fallback", "replace",
     "autotest-begin", "autotest-step", "autotest-first-frame", "autotest-step-timeout", "autotest-step-failed",
     "autotest-end", "autotest-abort", "autotest-room",
 }
+REPLACE_MODES = ("fresh", "legacy", "legacy-cap", "legacy-background")
 ABORT_REASONS = {"room-changed", "left-room", "background", "pip", "manual-quality", "disabled",
                  "no-room", "no-first-frame", "index-out-of-range", "log-closed"}
 STEP_FAILURE_REASONS = {"ended", "exhausted", "error", "stopped"}
@@ -64,6 +65,7 @@ class Sample:
     order: int
     t: int
     attempt: int
+    load: int | None
     group: tuple
     eligible: bool
     switching: bool
@@ -81,11 +83,13 @@ class Event:
     t: int
     kind: str
     attempt: int | None
+    load: int | None
     quality: str
     reason: str
     index: int | None
     tiers: tuple
     available: int | None
+    mode: str
 
 
 def parse(lines, selected_run=None):
@@ -101,6 +105,7 @@ def parse(lines, selected_run=None):
         if selected_run is not None and run != selected_run:
             continue
         attempt = integer(fields.get("attempt"))
+        load = integer(fields.get("load"), low=1)
         quality = enum_value(fields.get("q"), QUALITIES)
         event = fields.get("ev")
         if event in EVENTS:
@@ -108,8 +113,9 @@ def parse(lines, selected_run=None):
             reason = enum_value(fields.get("reason"), allowed_reasons)
             logged_tiers = fields.get("tiers", "").split(",")
             tiers = tuple(tier for tier in AUTOTEST_TIERS if tier in logged_tiers)
-            runs[run].append(Event(order, t, event, attempt, quality, reason,
-                                   integer(fields.get("index")), tiers, integer(fields.get("available"))))
+            runs[run].append(Event(order, t, event, attempt, load, quality, reason,
+                                   integer(fields.get("index")), tiers, integer(fields.get("available")),
+                                   enum_value(fields.get("mode"), REPLACE_MODES)))
         elif event is None and attempt is not None:
             pip = enum_value(fields.get("pip"), PIP_PHASES)
             eligible = pip not in {"takenOver", "unknown"} and all(
@@ -118,7 +124,7 @@ def parse(lines, selected_run=None):
             group = (quality, enum_value(fields.get("proto"), PROTOCOLS),
                      enum_value(fields.get("net"), NETWORKS))
             counters = {key: integer(fields.get(key), -(1 << 31), (1 << 31) - 1) for key in COUNTERS}
-            runs[run].append(Sample(order, t, attempt, group, eligible, fields.get("switching") == "1",
+            runs[run].append(Sample(order, t, attempt, load, group, eligible, fields.get("switching") == "1",
                                     pip, fields.get("stats") == "ok",
                                     counters, integer(fields.get("mt")), integer(fields.get("th"), 0, 3),
                                     battery(fields.get("bat"))))
@@ -330,17 +336,26 @@ def step_windows(rows):
 
 def analyze(runs):
     groups = defaultdict(Metrics)
+    replace_modes = Counter()
     segments, steps, events = [], [], []
     for run, rows in runs.items():
         # Stats arrive asynchronously and can be written after a newer busy sample.
         timeline = sorted(rows, key=lambda row: (row.t, row.order))
         rows = [replace(row, order=index) for index, row in enumerate(timeline)]
         by_attempt = defaultdict(list)
+        load_replace_modes = {}
         stopped = {}
         capped = False
         for row in rows:
             if isinstance(row, Sample):
                 by_attempt[row.attempt].append(row)
+            elif row.kind == "replace":
+                replace_modes[row.mode] += 1
+                # A new VLCMedia wrapper can change the attempt ID within the same load.
+                if row.load is not None:
+                    load_replace_modes[row.load] = row.mode
+                events.append({"run": run, "t": row.t, "event": row.kind, "attempt": row.attempt,
+                               "load": row.load, "mode": row.mode})
             elif row.kind in ATTEMPT_END_REASONS or row.kind == "cap":
                 events.append({"run": run, "t": row.t, "event": row.kind, "attempt": row.attempt})
                 if row.kind == "cap":
@@ -366,8 +381,10 @@ def analyze(runs):
             stop_order, reason = stopped.get(attempt, (None, final_reason))
             attempt_ends[attempt] = (stop_order, reason)
             summarize_segment(samples, sinks, reason, stop_order)
+            load = samples[0].load
             segments.append({
-                "run": run, "attempt": attempt,
+                "run": run, "attempt": attempt, "load": load,
+                "replace_mode": load_replace_modes.get(load),
                 "groups": [dict(zip(("q", "proto", "net"), key), **metric.result())
                            for key, metric in local.items()],
             })
@@ -393,6 +410,7 @@ def analyze(runs):
                    for key, metric in groups.items()],
         "autotest_steps": steps,
         "events": events,
+        "replace_modes": dict(replace_modes),
     }
 
 
@@ -425,8 +443,9 @@ def print_text(report):
     print(report["method"])
     print("\n媒体段")
     for segment in report["segments"]:
+        mode = f' mode={segment["replace_mode"]}' if segment["replace_mode"] is not None else ""
         for row in segment["groups"]:
-            print(f'{segment["run"]} / {segment["attempt"]} / {row["q"]} {row["proto"]} {row["net"]}')
+            print(f'{segment["run"]} / {segment["attempt"]} / {row["q"]} {row["proto"]} {row["net"]}{mode}')
             print("  " + "  ".join(f"{label}={format_value(row[key])}" for key, label in METRIC_LABELS.items()))
     print("\n按档位、协议、网络汇总")
     for row in report["groups"]:
@@ -439,6 +458,8 @@ def print_text(report):
     for row in report["autotest_steps"]:
         print("\t".join(format_value(row[key]) for key in columns))
     print("\n播放事件")
+    if report["replace_modes"]:
+        print("换流模式次数 " + format_value(report["replace_modes"]))
     for event in report["events"]:
         line = " ".join(format_value(event[key]) for key in ("run", "t", "attempt", "event"))
         if "index" in event:
@@ -447,6 +468,8 @@ def print_text(report):
             line += f' reason={event["reason"]}'
         if "available" in event:
             line += f' available={format_value(event["available"])}'
+        if "mode" in event:
+            line += f' load={format_value(event["load"])} mode={event["mode"]}'
         print(line)
 
 

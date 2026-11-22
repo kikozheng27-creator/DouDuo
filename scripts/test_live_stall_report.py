@@ -192,6 +192,26 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("5678efab", text)
         self.assertNotIn("example_credential", result + text)
 
+    def test_replace_modes_are_counted_and_filtered(self):
+        report = fixture("replace.txt")
+        self.assertEqual(report["replace_modes"],
+                         {"fresh": 2, "legacy": 1, "legacy-cap": 1, "legacy-background": 1, "unknown": 1})
+        self.assertEqual([event["mode"] for event in report["events"]],
+                         ["fresh", "legacy", "legacy-cap", "unknown", "legacy-background", "fresh"])
+        self.assertEqual([(row["run"], row["attempt"], row["load"], row["replace_mode"])
+                          for row in report["segments"]],
+                         [("1234abcd", 1, 1, "fresh"), ("1234abcd", 2, 2, "legacy"),
+                          ("1234abcd", 5, 5, "legacy-background"), ("5678efab", 2, 2, "fresh"),
+                          ("5678efab", 3, 2, "fresh")])
+        self.assertEqual(fixture("replace.txt", "5678efab")["replace_modes"], {"fresh": 1})
+        self.assertEqual(fixture("playback.txt")["replace_modes"], {})
+        command = [sys.executable, str(ROOT / "scripts/live_stall_report.py"), str(FIXTURES / "replace.txt")]
+        text = subprocess.check_output(command, text=True)
+        self.assertIn("fresh=2", text)
+        self.assertIn("mode=legacy-cap", text)
+        self.assertIn("1234abcd / 2 / HD1 FLV cell mode=legacy", text)
+        self.assertNotIn("example_credential", text + json.dumps(report))
+
 
 class SourceTests(unittest.TestCase):
     def test_probe_contained_in_debug_and_has_no_direct_playback_calls(self):
@@ -205,7 +225,8 @@ class SourceTests(unittest.TestCase):
     def test_stall_diagnostic_symbols_in_app_files_are_debug_only(self):
         symbols = re.compile(
             r"\b(?:stallProbe|stallSavedQuality|stallEligibility|stallSwitching|"
-            r"DYLiveStall\w*|DOUDUO_LIVE_STALL_\w*|"
+            r"DYLiveStall\w*|DOUDUO_LIVE_STALL_\w*|onReplaceMode|logReplaceMode|"
+            r"pendingLegacyReplaceMode|loadID|nextLoadID|DOUDUO_LIVE_REPLACE_LEGACY|"
             r"debug_live_stall_autotest_v1|liveStallAutotest|launchStallAutotest)\b"
         )
         for name in APP_CHANGES:
@@ -214,6 +235,16 @@ class SourceTests(unittest.TestCase):
                 source = (ROOT / path).read_text(encoding="utf-8")
                 self.assertRegex(source, symbols)
                 self.assertNotRegex("\n".join(release_source(source)), symbols)
+
+    def test_load_id_is_assigned_once_per_media_and_logged_on_events_and_samples(self):
+        bridge = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text(encoding="utf-8")
+        self.assertIn("private(set) var loadID = 0", bridge)
+        self.assertEqual(bridge.count("Self.nextLoadID += 1"), 1)
+        self.assertRegex(bridge, r"#if DEBUG\s+Self.nextLoadID \+= 1\s+loadID = Self.nextLoadID"
+                                 r"\s+#endif\s+mediaPlayer.media = media")
+        probe = PROBE.read_text(encoding="utf-8")
+        self.assertIn('load=\\(lastLoadID) ev=\\(name)', probe)
+        self.assertIn('load=\\(lastLoadID) q=\\(quality)', probe)
 
     def test_saved_quality_key_has_only_its_original_write(self):
         usages = []
