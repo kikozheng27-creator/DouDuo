@@ -227,8 +227,8 @@ final class DYLiveStallProbe {
     static let launchSwitchEnded = PassthroughSubject<Void, Never>()
     static var launchSwitchOn: Bool { launchAutotest && (!launchNavigationFinished || launchTarget != nil) }
     private static let stepTimeout: TimeInterval = 40
-    private static let qualities = ["SD1", "HD1", "FULL_HD1"]
-    private static let knownQualities = Set(qualities + ["ORIGION", "SD2"])
+    private static let qualities = ["SD2", "HD1", "FULL_HD1"]
+    private static let knownQualities = Set(qualities + ["ORIGION", "SD1"])
     private static var attemptedRooms: Set<String> = []
     private static var nextAttempt = 0
     private static var batteryUsers = 0

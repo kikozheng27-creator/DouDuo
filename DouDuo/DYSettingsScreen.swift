@@ -219,7 +219,7 @@ struct DYSettingsScreen: View {
                 } header: {
                     Text("调试")
                 } footer: {
-                    Text("进直播间后自动依次播放高清、超清、蓝光各 2 分钟，结束后恢复原画质。")
+                    Text("进直播间后自动依次播放高清（720p）、超清、蓝光各 2 分钟，结束后恢复原画质。")
                 }
                 #endif
             }

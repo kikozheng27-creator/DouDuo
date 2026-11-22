@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-from live_stall_report import analyze, parse
+from live_stall_report import AUTOTEST_TIERS, analyze, parse
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "scripts/fixtures/live_stall"
@@ -135,6 +135,12 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(started["delta_displayed"], 55)
         self.assertEqual(timed_out["stats_unavailable_fraction"], 1)
 
+    def test_current_autotest_room_tiers(self):
+        self.assertEqual(AUTOTEST_TIERS, ("SD2", "HD1", "FULL_HD1"))
+        report = analyze(parse(["LS1 run=1234abcd t=0 ev=autotest-room index=2 tiers=SD2,HD1,FULL_HD1"]))
+        room, = report["events"]
+        self.assertEqual(room["tiers"], ["SD2", "HD1", "FULL_HD1"])
+
     def test_busy_and_clock_rewind_reduce_coverage_without_diluting_stall_rate(self):
         report = fixture("review.txt", "aaaa0001")
         row, = report["segments"][0]["groups"]
@@ -246,17 +252,20 @@ class SourceTests(unittest.TestCase):
         self.assertIn('load=\\(lastLoadID) ev=\\(name)', probe)
         self.assertIn('load=\\(lastLoadID) q=\\(quality)', probe)
 
-    def test_saved_quality_key_has_only_its_original_write(self):
+    def test_saved_quality_key_is_only_used_by_model_and_migration(self):
         usages = []
         for path in swift_paths():
             source = (ROOT / path).read_text(encoding="utf-8")
             reads_removed = re.sub(r'UserDefaults\.standard\.string\(forKey: "douyin_live_quality_v1"\)', "", source)
             usages.extend((path, line.strip()) for line in reads_removed.splitlines()
                           if "douyin_live_quality_v1" in line)
-        self.assertEqual(usages, [("DouDuo/DouyinLiveRoom.swift",
-                                   'UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")')])
-        room = (ROOT / usages[0][0]).read_text(encoding="utf-8")
-        self.assertIn(usages[0][1], room.split("func setQuality(", 1)[1].split("\n    }", 1)[0])
+        path = "DouDuo/DouyinLiveRoom.swift"
+        migration_key = 'let qualityKey = "douyin_live_quality_v1"'
+        original_write = 'UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")'
+        self.assertCountEqual(usages, [(path, migration_key), (path, original_write)])
+        room = (ROOT / path).read_text(encoding="utf-8")
+        self.assertIn(original_write, room.split("func setQuality(", 1)[1].split("\n    }", 1)[0])
+        self.assertIn(migration_key, room.split("private static func loadSavedQuality(", 1)[1].split("\n    }", 1)[0])
 
     def test_native_stats_layout_matches_both_ios_headers(self):
         source = PROBE.read_text(encoding="utf-8")

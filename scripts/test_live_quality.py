@@ -17,12 +17,14 @@ class UpstreamLiveQualityTests(unittest.TestCase):
     def test_upstream_quality_selection_stays(self):
         self.assertNotIn("enum DYLiveSourcePlan", SOURCE)
         self.assertNotIn("func selectQuality", SOURCE)
-        self.assertIn('UserDefaults.standard.string(forKey: "douyin_live_quality_v1")', SOURCE)
+        # Release 初始化必须经由迁移读取偏好（DEBUG 的 stallSavedQuality 也读这个键，不能拿它充数）。
+        self.assertIn("@Published var quality: String? = DYLiveModel.loadSavedQuality()", SOURCE)
         self.assertIn('UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")', SOURCE)
         self.assertIn("func setQuality(_ q: String?)", SOURCE)
-        self.assertIn('["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD1": "高清", "SD2": "标清"]', SOURCE)
+        self.assertIn('["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD2": "高清", "SD1": "标清"]', SOURCE)
+        self.assertIn('["ORIGION", "FULL_HD1", "HD1", "SD2", "SD1"].filter(available.contains)', SOURCE)
         self.assertIn("for isFLV in [true, false]", SOURCE)
-        self.assertIn('let keys = ["HD1", def ?? "", "FULL_HD1", "SD1", "SD2"]', SOURCE)
+        self.assertIn('let keys = ["HD1", def ?? "", "FULL_HD1", "SD2", "SD1"]', SOURCE)
         menu = SOURCE.split('Menu("清晰度"', 1)[1].split(".accessibilityIdentifier(\"live.room.quality\")", 1)[0]
         self.assertIn("model.setQuality", menu)
         self.assertIn("model.qualityOptions", menu)
@@ -30,6 +32,27 @@ class UpstreamLiveQualityTests(unittest.TestCase):
         playback = SOURCE.split("func suspendForBackground()", 1)[1].split("func backToFeatured", 1)[0]
         self.assertNotIn("setQuality", playback)
         self.assertNotIn("qualityOptions", playback)
+
+    def test_saved_quality_migrates_before_model_initialization(self):
+        self.assertIn("@Published var quality: String? = DYLiveModel.loadSavedQuality()", SOURCE)
+        loader = SOURCE.split("private static func loadSavedQuality(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('let qualityKey = "douyin_live_quality_v1"', loader)
+        self.assertIn('let migrationKey = "douyin_live_quality_sd_names_v2"', loader)
+        steps = (
+            "let saved = defaults.string(forKey: qualityKey)",
+            "guard !defaults.bool(forKey: migrationKey) else { return saved }",
+            "let migrated = qualityPreservingLegacyLabel(saved)",
+            "if migrated != saved { defaults.set(migrated, forKey: qualityKey) }",
+            "defaults.set(true, forKey: migrationKey)",
+            "return migrated",
+        )
+        positions = [loader.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
+        mapping = SOURCE.split("private static func qualityPreservingLegacyLabel(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('case "SD1": return "SD2"', mapping)
+        self.assertIn('case "SD2": return "SD1"', mapping)
+        self.assertIn("default: return saved", mapping)
 
     def test_short_video_background_setting_is_separate(self):
         # 短视频「听书模式（后台播放）」在播放页「更多」表层（设置页不重复），跟直播的后台声音是两个独立开关
@@ -84,6 +107,8 @@ class LiveQualityIntegrationTests(unittest.TestCase):
 
     def test_autotest_starts_on_initial_failure_and_budgets_from_assignment(self):
         probe = (ROOT / "DouDuo/DYLiveStallProbe.swift").read_text()
+        self.assertIn('private static let qualities = ["SD2", "HD1", "FULL_HD1"]', probe)
+        self.assertIn('private static let knownQualities = Set(qualities + ["ORIGION", "SD1"])', probe)
         assignment = probe.split("func mediaAssigned(", 1)[1].split("func firstFrame()", 1)[0]
         self.assertIn("test.mediaDeadline == nil", assignment)
         self.assertIn("now < test.assignmentDeadline", assignment)

@@ -29,7 +29,7 @@ extension DYLiveRoom {
     /// 优先连续 HTTP-FLV，避免 HLS 播放列表/分片等待；同画质 HLS 保留为兜底。
     var liveStreams: [DYLiveStream] {
         let flv = flv ?? [:]
-        let keys = ["HD1", def ?? "", "FULL_HD1", "SD1", "SD2"] + Array(Set(hls.keys).union(flv.keys)).sorted()
+        let keys = ["HD1", def ?? "", "FULL_HD1", "SD2", "SD1"] + Array(Set(hls.keys).union(flv.keys)).sorted()
         return liveStreams(for: keys)
     }
 
@@ -248,7 +248,28 @@ final class DYLiveModel: ObservableObject {
     /// 「发现更多」面板展开（在挑直播间）：不播任何直播，免得后台挂着一个还在出声
     var browsing = false
     /// 手动选的清晰度（nil = 自动，用抖音给的默认）；全局记住，换直播间也沿用
-    @Published var quality: String? = UserDefaults.standard.string(forKey: "douyin_live_quality_v1")
+    @Published var quality: String? = DYLiveModel.loadSavedQuality()
+
+    private static func loadSavedQuality(from defaults: UserDefaults = .standard) -> String? {
+        let qualityKey = "douyin_live_quality_v1"
+        let migrationKey = "douyin_live_quality_sd_names_v2"
+        let saved = defaults.string(forKey: qualityKey)
+        guard !defaults.bool(forKey: migrationKey) else { return saved }
+
+        let migrated = qualityPreservingLegacyLabel(saved)
+        if migrated != saved { defaults.set(migrated, forKey: qualityKey) }
+        defaults.set(true, forKey: migrationKey)
+        return migrated
+    }
+
+    private static func qualityPreservingLegacyLabel(_ saved: String?) -> String? {
+        switch saved {
+        case "SD1": return "SD2"
+        case "SD2": return "SD1"
+        default: return saved
+        }
+    }
+
     /// 这个直播间有的清晰度，高到低
     var qualityOptions: [String] {
         orderedQualityOptions(from: availableQualities)
@@ -266,10 +287,10 @@ final class DYLiveModel: ObservableObject {
         }
     }
     private func orderedQualityOptions(from available: Set<String>) -> [String] {
-        ["ORIGION", "FULL_HD1", "HD1", "SD1", "SD2"].filter(available.contains)
+        ["ORIGION", "FULL_HD1", "HD1", "SD2", "SD1"].filter(available.contains)
     }
     static func qualityName(_ q: String) -> String {
-        ["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD1": "高清", "SD2": "标清"][q] ?? q
+        ["ORIGION": "原画", "FULL_HD1": "蓝光", "HD1": "超清", "SD2": "高清", "SD1": "标清"][q] ?? q
     }
     var playingQuality: String? {
         guard let loadedRoom, loadedRoom == currentID, loadedRoom == roomRef?.id,

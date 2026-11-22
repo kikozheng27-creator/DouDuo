@@ -10,7 +10,7 @@ import math
 import re
 
 QUALITIES = {"SD1", "SD2", "HD1", "FULL_HD1", "ORIGION", "unknown"}
-AUTOTEST_TIERS = ("SD1", "HD1", "FULL_HD1")
+AUTOTEST_TIERS = ("SD2", "HD1", "FULL_HD1")
 PROTOCOLS = {"FLV", "HLS", "unknown"}
 NETWORKS = {"wifi", "cell", "wired", "other", "none", "unknown"}
 PIP_PHASES = {"idle", "preparing", "warming", "prepared", "takenOver"}
@@ -112,7 +112,7 @@ def parse(lines, selected_run=None):
             allowed_reasons = STEP_FAILURE_REASONS if event == "autotest-step-failed" else ABORT_REASONS
             reason = enum_value(fields.get("reason"), allowed_reasons)
             logged_tiers = fields.get("tiers", "").split(",")
-            tiers = tuple(tier for tier in AUTOTEST_TIERS if tier in logged_tiers)
+            tiers = tuple(tier for tier in ("SD1", *AUTOTEST_TIERS) if tier in logged_tiers)
             runs[run].append(Event(order, t, event, attempt, load, quality, reason,
                                    integer(fields.get("index")), tiers, integer(fields.get("available")),
                                    enum_value(fields.get("mode"), REPLACE_MODES)))
