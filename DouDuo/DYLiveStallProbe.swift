@@ -7,81 +7,6 @@ import Network
 import UIKit
 import VLCKitSPM
 
-// Keep the full libvlc_media_stats_t layout, including the counters we do not log.
-private struct DYLibVLCMediaStats {
-    var i_read_bytes: Int32 = 0
-    var f_input_bitrate: Float = 0
-    var i_demux_read_bytes: Int32 = 0
-    var f_demux_bitrate: Float = 0
-    var i_demux_corrupted: Int32 = 0
-    var i_demux_discontinuity: Int32 = 0
-    var i_decoded_video: Int32 = 0
-    var i_decoded_audio: Int32 = 0
-    var i_displayed_pictures: Int32 = 0
-    var i_lost_pictures: Int32 = 0
-    var i_played_abuffers: Int32 = 0
-    var i_lost_abuffers: Int32 = 0
-    var i_sent_packets: Int32 = 0
-    var i_sent_bytes: Int32 = 0
-    var f_send_bitrate: Float = 0
-
-    static var matchesCLayout: Bool {
-        let fields: [PartialKeyPath<Self>] = [
-            \.i_read_bytes, \.f_input_bitrate, \.i_demux_read_bytes, \.f_demux_bitrate,
-            \.i_demux_corrupted, \.i_demux_discontinuity, \.i_decoded_video, \.i_decoded_audio,
-            \.i_displayed_pictures, \.i_lost_pictures, \.i_played_abuffers, \.i_lost_abuffers,
-            \.i_sent_packets, \.i_sent_bytes, \.f_send_bitrate,
-        ]
-        return MemoryLayout<Self>.size == 60 && MemoryLayout<Self>.stride == 60
-            && MemoryLayout<Self>.alignment == 4
-            && fields.enumerated().allSatisfy { index, field in
-                MemoryLayout<Self>.offset(of: field) == index * 4
-            }
-    }
-}
-
-private enum DYLiveStallStats {
-    private typealias Descriptor = @convention(c) (AnyObject, Selector) -> UnsafeMutableRawPointer?
-    // Swift requires a raw pointer in the C function type for a Swift-defined struct.
-    private typealias GetStats = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Int32
-    private static let descriptorSelector = NSSelectorFromString("libVLCMediaDescriptor")
-    private static let getStats: GetStats? = {
-        guard DYLibVLCMediaStats.matchesCLayout,
-              let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "libvlc_media_get_stats") else { return nil }
-        return unsafeBitCast(symbol, to: GetStats.self)
-    }()
-    private static let unavailable = "readBytes=- demuxReadBytes=- inputBitrate=- demuxBitrate=- "
-        + "decodedVideo=- displayedPictures=- lostPictures=- lostAudioBuffers=-"
-
-    static func missing(_ status: String = "unknown", cost: UInt64 = 0) -> String {
-        "stats=\(status) \(unavailable) cost=\(cost)"
-    }
-
-    static func fields(for media: VLCMedia?) -> String {
-        guard let media, let getStats, media.responds(to: descriptorSelector) else { return missing() }
-        let implementation: IMP? = media.method(for: descriptorSelector)
-        guard let implementation else { return missing() }
-        let descriptor = unsafeBitCast(implementation, to: Descriptor.self)
-        return withExtendedLifetime(media) {
-            guard let handle = descriptor(media, descriptorSelector) else { return missing() }
-            var counters = DYLibVLCMediaStats()
-            let start = DispatchTime.now().uptimeNanoseconds
-            let result = withUnsafeMutablePointer(to: &counters) { getStats(handle, UnsafeMutableRawPointer($0)) }
-            let cost = (DispatchTime.now().uptimeNanoseconds - start) / 1000
-            guard result != 0 else { return missing(cost: cost) }
-            return "stats=ok readBytes=\(counters.i_read_bytes) demuxReadBytes=\(counters.i_demux_read_bytes) "
-                + "inputBitrate=\(counters.f_input_bitrate) demuxBitrate=\(counters.f_demux_bitrate) "
-                + "decodedVideo=\(counters.i_decoded_video) displayedPictures=\(counters.i_displayed_pictures) "
-                + "lostPictures=\(counters.i_lost_pictures) lostAudioBuffers=\(counters.i_lost_abuffers) cost=\(cost)"
-        }
-    }
-}
-
-// The worker owns the media wrapper for the entire native call. It never touches the player.
-private struct DYLiveStallMediaHold: @unchecked Sendable {
-    let media: VLCMedia
-}
-
 private final class DYLiveStallLog: @unchecked Sendable {
     static let shared = DYLiveStallLog()
     private let runID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -215,6 +140,8 @@ private extension Bool {
 final class DYLiveStallProbe {
     nonisolated static let settingsKey = "debug_live_stall_autotest_v1"
     static let launchAutotest = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST"] == "1"
+    private static let launchAutoMode = launchAutotest
+        && ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST_MODE"] == "auto"
     private static let launchRoomIndexSetting = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_ROOM_INDEX"]
     private static let launchRoomIndex = launchRoomIndexSetting.map { Int($0) ?? -1 } ?? 0
     private static let launchNavigationDeadline = DYLiveStallLog.uptime + 60
@@ -233,8 +160,6 @@ final class DYLiveStallProbe {
     private static var nextAttempt = 0
     private static var batteryUsers = 0
     private static var previousBatteryMonitoring = false
-    private static let statsQueue = DispatchQueue(label: "DouDuo.liveStall.stats", qos: .utility)
-    private static var statsInFlight = false
     private static var logAvailable = true
     private static let logStopped = PassthroughSubject<Void, Never>()
     private static var idleTimerOwners: Set<UUID> = []
@@ -295,6 +220,7 @@ final class DYLiveStallProbe {
     private struct Test {
         let room: String
         var remaining: ArraySlice<String>
+        var autoDeadline: TimeInterval?
         var target = ""
         var assignmentDeadline: TimeInterval = 0
         var mediaDeadline: TimeInterval?
@@ -303,6 +229,12 @@ final class DYLiveStallProbe {
         var failed = false
     }
     private var test: Test?
+    var blocksAdaptation: Bool {
+        if deferredRestore != nil { return true }
+        if let test { return test.autoDeadline == nil }
+        guard !Self.launchAutoMode, let model else { return false }
+        return Self.launchTarget?.owner == ObjectIdentifier(model)
+    }
 
     static func startRun() { _ = DYLiveStallLog.shared }
 
@@ -354,6 +286,7 @@ final class DYLiveStallProbe {
                         bindLaunchTarget(model, room: room.id)
                         DYLiveStallLog.shared.append(
                             "ev=autotest-room index=\(launchRoomIndex) tiers=\(tiers.joined(separator: ","))")
+                        if launchAutoMode { model.beginStallAutoObservation(in: room) }
                         return
                     }
                 }
@@ -449,6 +382,14 @@ final class DYLiveStallProbe {
     private static func releaseIdleTimer(_ owner: UUID) {
         guard idleTimerOwners.remove(owner) != nil, idleTimerOwners.isEmpty else { return }
         UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+    }
+
+    var isSampling: Bool { task != nil }
+
+    func beginAutoObservation(room: String) {
+        guard let model else { return }
+        beginTest(Test(room: room, remaining: [], autoDeadline: DYLiveStallLog.uptime + 360), model: model)
+        startSampling()
     }
 
     func startSampling() {
@@ -551,7 +492,7 @@ final class DYLiveStallProbe {
     }
 
     private func failStep(reason: String) {
-        guard var test, !test.failed else { return }
+        guard var test, test.autoDeadline == nil, !test.failed else { return }
         test.failed = true
         self.test = test
         DYLiveStallLog.shared.append("ev=autotest-step-failed q=\(test.target) reason=\(reason)")
@@ -641,28 +582,25 @@ final class DYLiveStallProbe {
     }
 
     private func sampleStats(media: VLCMedia?, generation: UUID, at time: TimeInterval, fields: String) {
+        // DEBUG diagnostics read stats for every tier; only the adaptive policy is gated (Release reads only when it applies).
+        let applyAdaptiveSample = model?.adaptiveStatsHandler(at: time)
         guard let media else {
-            DYLiveStallLog.shared.append(t: time, "\(fields) \(DYLiveStallStats.missing())")
+            DYLiveStallLog.shared.append(t: time, "\(fields) \(DYLiveMediaStatsRead.missing())")
             return
         }
-        guard !Self.statsInFlight else {
-            DYLiveStallLog.shared.append(t: time, "\(fields) \(DYLiveStallStats.missing("busy"))")
-            return
-        }
-        Self.statsInFlight = true
-        let heldMedia = DYLiveStallMediaHold(media: media)
         let sampledAttempt = attempt
         let epoch = samplingEpoch
-        Self.statsQueue.async { [weak self] in
-            let stats = DYLiveStallStats.fields(for: heldMedia.media)
-            Task { @MainActor [weak self] in
-                Self.statsInFlight = false
-                guard let self, let model = self.model, Self.logAvailable, self.samplingEpoch == epoch,
-                      model.streamGeneration == generation, !model.vlc.stallSwitching else { return }
-                self.updateAttempt()
-                guard self.attempt == sampledAttempt else { return }
-                DYLiveStallLog.shared.append(t: time, "\(fields) \(stats)")
-            }
+        let accepted = DYLiveMediaStatsSampler.sample(media) { [weak self] read in
+            guard let self, let model = self.model, Self.logAvailable, self.samplingEpoch == epoch,
+                  model.streamGeneration == generation, !model.vlc.stallSwitching else { return }
+            self.updateAttempt()
+            guard self.attempt == sampledAttempt else { return }
+            DYLiveStallLog.shared.append(t: time, "\(fields) \(read.fields)")
+            applyAdaptiveSample?(read)
+        }
+        if !accepted {
+            DYLiveStallLog.shared.append(t: time, "\(fields) \(DYLiveMediaStatsRead.missing("busy"))")
+            applyAdaptiveSample?(nil)
         }
     }
 
@@ -687,6 +625,8 @@ final class DYLiveStallProbe {
             if let reason = abortReason(model: model, eligibility: eligibility, room: test.room) {
                 abort(reason, deferReload: reason != "room-changed")
                 restoreIfPossible()
+            } else if let autoDeadline = test.autoDeadline {
+                if now >= autoDeadline { nextStep() }
             } else if test.failed {
                 if eligibility.permitsRetry { nextStep() }
             } else if let firstFrame = test.firstFrame {
@@ -708,17 +648,21 @@ final class DYLiveStallProbe {
               !Self.attemptedRooms.contains(room), autotestEnabled(model, room: room) else { return }
         let available = Set(model.qualityOptions)
         let steps = Self.qualities.filter(available.contains)
-        guard !steps.isEmpty else { return }
-        Self.attemptedRooms.insert(room)
+        guard !Self.launchAutoMode, !steps.isEmpty else { return }
+        beginTest(Test(room: room, remaining: steps[...]), model: model)
+        nextStep()
+    }
+
+    private func beginTest(_ test: Test, model: DYLiveModel) {
+        Self.attemptedRooms.insert(test.room)
         if Self.launchAutotest {
             Self.launchStarted = true
             Self.clearLaunchFirstFrameDeadline()
         }
-        test = Test(room: room, remaining: steps[...])
+        self.test = test
         holdIdleTimer()
         observeAbortSignals(model)
-        DYLiveStallLog.shared.append("ev=autotest-begin")
-        nextStep()
+        DYLiveStallLog.shared.append(test.autoDeadline == nil ? "ev=autotest-begin" : "ev=autotest-begin mode=auto")
     }
 
     private func resetObsoleteFrame(generation: UUID) {
@@ -789,7 +733,12 @@ final class DYLiveStallProbe {
             clearTest()
             DYLiveStallLog.shared.append("ev=autotest-end")
             model.quality = model.stallSavedQuality
-            model.retry()
+            if test.autoDeadline != nil {
+                deferredRestore = (test.room, model.streamGeneration)
+                restoreIfPossible()
+            } else {
+                model.retry()
+            }
             return
         }
         test.target = quality
@@ -827,7 +776,7 @@ final class DYLiveStallProbe {
             deferredRestore = nil
             return false
         }
-        guard model.stallEligibility.permitsRetry else { return false }
+        guard model.stallEligibility.permitsRetry, model.vlc.acceptsReplacement else { return false }
         model.retry()
         deferredRestore = nil
         return true

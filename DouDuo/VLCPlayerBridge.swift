@@ -122,13 +122,14 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     private var replacement: VLCReplacement?
     private var stopInFlight = false
     private var releasesInFlight = 0
-    #if DEBUG
     var stallSwitching: Bool { replacement != nil || stopInFlight }
+    private static var nextLoadID = 0
+    private(set) var loadID = 0
+    var acceptsReplacement: Bool { !handoffInFlight && !interruptionRebuild }
+    #if DEBUG
     /// 诊断：还在后台释放的旧播放器只数。
     var retiringPlayers: Int { releasesInFlight }
     private static var didAttachLogCounter = false
-    private static var nextLoadID = 0
-    private(set) var loadID = 0
     var onReplaceMode: ((String) -> Void)?
     private var pendingLegacyReplaceMode: (token: Int, mode: String)?
     #endif
@@ -355,10 +356,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #endif
         // 换视频必须清掉上个流的进度/尺寸，否则单调防抖会把新流前几十秒都吞掉。
         lastReported = 0; seekTarget = nil; current = 0; duration = 0; videoSize = .zero
-        #if DEBUG
         Self.nextLoadID += 1
         loadID = Self.nextLoadID
-        #endif
         mediaPlayer.media = media
         pendingURL = url
         pendingAutoplay = autoplay
@@ -440,29 +439,41 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #endif
     }
 
+    private var forceLegacyReplacement: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["DOUDUO_LIVE_REPLACE_LEGACY"] == "1"
+        #else
+        false
+        #endif
+    }
+
+    var canReplaceWithFreshPlayer: Bool {
+        acceptsReplacement && mediaPlayer?.media != nil && UIApplication.shared.applicationState == .active
+            && !forceLegacyReplacement && releasesInFlight < 3 && VLCPlayerCensus.releaseBacklog < 3
+    }
+
     /// 换成新的直播媒体。旧播放器仍有媒体时，优先在独立实例上启动。
-    func replace(url: URL, headers: [String: String] = [:], cachingMs: Int32 = 1500) {
-        if handoffInFlight || interruptionRebuild { return }
+    @discardableResult
+    func replace(url: URL, headers: [String: String] = [:], cachingMs: Int32 = 1500,
+                 requireFreshPlayer: Bool = false) -> Bool {
+        guard acceptsReplacement else { return false }
+        let useFreshPlayer = canReplaceWithFreshPlayer
+        guard !requireFreshPlayer || useFreshPlayer else { return false }
         replacementToken += 1
         #if DEBUG
         pendingLegacyReplaceMode = nil
         #endif
+        if useFreshPlayer {
+            replaceWithFreshPlayer(url: url, headers: headers, cachingMs: cachingMs)
+            return true
+        }
+        #if DEBUG
         if mediaPlayer.media != nil {
             let active = UIApplication.shared.applicationState == .active
-            #if DEBUG
-            let forceLegacy = ProcessInfo.processInfo.environment["DOUDUO_LIVE_REPLACE_LEGACY"] == "1"
-            #else
-            let forceLegacy = false
-            #endif
-            if active, !forceLegacy, releasesInFlight < 3, VLCPlayerCensus.releaseBacklog < 3 {
-                replaceWithFreshPlayer(url: url, headers: headers, cachingMs: cachingMs)
-                return
-            }
-            #if DEBUG
-            let mode = !active ? "legacy-background" : (forceLegacy ? "legacy" : "legacy-cap")
+            let mode = !active ? "legacy-background" : (forceLegacyReplacement ? "legacy" : "legacy-cap")
             pendingLegacyReplaceMode = (replacementToken, mode)
-            #endif
         }
+        #endif
         replayIfStopped = nil
         pendingStartEpoch = nil
         pendingOwned = nil
@@ -477,14 +488,15 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
             replacement = nil
             stopInFlight = false
             play(url: url, headers: headers, cachingMs: cachingMs, replacementOwner: job.token)
-            return
+            return true
         }
         replacement = job
         if stopInFlight {
             armStopDeadline(token: job.token)
-            return
+            return true
         }
         beginStop()
+        return true
     }
 
     private func replaceWithFreshPlayer(url: URL, headers: [String: String], cachingMs: Int32) {

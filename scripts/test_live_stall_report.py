@@ -12,6 +12,7 @@ from live_stall_report import AUTOTEST_TIERS, analyze, parse
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "scripts/fixtures/live_stall"
 PROBE = ROOT / "DouDuo/DYLiveStallProbe.swift"
+STATS = ROOT / "DouDuo/DYLiveMediaStats.swift"
 APP_CHANGES = ("DouyinLiveRoom.swift", "VLCPlayerBridge.swift", "DYSettingsScreen.swift", "DouyinFeedView.swift")
 FRAMEWORKS = ROOT / "Vendor/VLCKit/VLCKit-all.xcframework"
 IOS_SLICES = ("ios-arm64_armv7_armv7s", "ios-arm64_i386_x86_64-simulator")
@@ -58,6 +59,22 @@ def release_source(source):
 
 
 class ReportTests(unittest.TestCase):
+    def test_adaptive_events_keep_only_allowed_values(self):
+        report = analyze(parse([
+            "LS1 run=abcdef01 t=1000 attempt=1 ev=autoq from=HD1 to=SD2 reason=continuous dryrun=1",
+            "LS1 run=abcdef01 t=1500 attempt=1 ev=autoq from=SD2 to=SD1 reason=window dryrun=0",
+            "LS1 run=abcdef01 t=2000 attempt=2 ev=autoq-block reason=pip",
+            "LS1 run=abcdef01 t=3000 attempt=2 ev=autoq from=invalid to=ORIGION reason=secret dryrun=9",
+        ]))
+        decision, window, block, malformed = report["events"]
+        self.assertEqual((decision["from"], decision["to"], decision["reason"], decision["dryrun"]),
+                         ("HD1", "SD2", "continuous", 1))
+        self.assertEqual((window["from"], window["to"], window["reason"], window["dryrun"]),
+                         ("SD2", "SD1", "window", 0))
+        self.assertEqual((block["event"], block["reason"]), ("autoq-block", "pip"))
+        self.assertEqual((malformed["from"], malformed["to"], malformed["reason"], malformed["dryrun"]),
+                         ("unknown", "unknown", "unknown", None))
+
     def test_normal_startup_and_healthy_rates(self):
         report = fixture("playback.txt")
         row, = report["segments"][0]["groups"]
@@ -230,9 +247,9 @@ class SourceTests(unittest.TestCase):
 
     def test_stall_diagnostic_symbols_in_app_files_are_debug_only(self):
         symbols = re.compile(
-            r"\b(?:stallProbe|stallSavedQuality|stallEligibility|stallSwitching|"
+            r"\b(?:stallProbe|stallSavedQuality|stallEligibility|"
             r"DYLiveStall\w*|DOUDUO_LIVE_STALL_\w*|onReplaceMode|logReplaceMode|"
-            r"pendingLegacyReplaceMode|loadID|nextLoadID|DOUDUO_LIVE_REPLACE_LEGACY|"
+            r"pendingLegacyReplaceMode|retiringPlayers|DOUDUO_LIVE_REPLACE_LEGACY|"
             r"debug_live_stall_autotest_v1|liveStallAutotest|launchStallAutotest)\b"
         )
         for name in APP_CHANGES:
@@ -246,8 +263,8 @@ class SourceTests(unittest.TestCase):
         bridge = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text(encoding="utf-8")
         self.assertIn("private(set) var loadID = 0", bridge)
         self.assertEqual(bridge.count("Self.nextLoadID += 1"), 1)
-        self.assertRegex(bridge, r"#if DEBUG\s+Self.nextLoadID \+= 1\s+loadID = Self.nextLoadID"
-                                 r"\s+#endif\s+mediaPlayer.media = media")
+        self.assertRegex("\n".join(release_source(bridge)),
+                         r"Self.nextLoadID \+= 1\s+loadID = Self.nextLoadID\s+mediaPlayer.media = media")
         probe = PROBE.read_text(encoding="utf-8")
         self.assertIn('load=\\(lastLoadID) ev=\\(name)', probe)
         self.assertIn('load=\\(lastLoadID) q=\\(quality)', probe)
@@ -268,7 +285,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn(migration_key, room.split("private static func loadSavedQuality(", 1)[1].split("\n    }", 1)[0])
 
     def test_native_stats_layout_matches_both_ios_headers(self):
-        source = PROBE.read_text(encoding="utf-8")
+        source = STATS.read_text(encoding="utf-8")
         swift_body = source.split("struct DYLibVLCMediaStats {", 1)[1].split("static var", 1)[0]
         fields = re.findall(r"^\s*var\s+(\w+)\s*:\s*(\w+)\s*=\s*(\S+)", swift_body, re.MULTILINE)
         self.assertEqual(len(fields), 15)
@@ -296,7 +313,8 @@ class SourceTests(unittest.TestCase):
             if found:
                 keys.update(found)
                 self.assertNotIn("DOUDUO_LIVE_STALL_", "\n".join(release_source(text)), path)
-        self.assertEqual(keys, {"DOUDUO_LIVE_STALL_AUTOTEST", "DOUDUO_LIVE_STALL_ROOM_INDEX"})
+        self.assertEqual(keys, {"DOUDUO_LIVE_STALL_AUTOTEST", "DOUDUO_LIVE_STALL_AUTOTEST_MODE",
+                                "DOUDUO_LIVE_STALL_ROOM_INDEX"})
 
     def test_pip_reconnect_rebuilds_sources_from_saved_quality(self):
         room = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text(encoding="utf-8")
@@ -373,15 +391,19 @@ class SourceTests(unittest.TestCase):
         source = PROBE.read_text(encoding="utf-8")
         tick, sample = source.split("private func tick()", 1)[1].split("private func sampleStats(", 1)
         self.assertIn("media: switching ? nil : media", tick)
-        self.assertNotIn("DYLiveStallStats.fields(", tick)
-        self.assertIn("DYLiveStallMediaHold: @unchecked Sendable", source)
-        guard, work = sample.split("Self.statsQueue.async", 1)
+        self.assertNotIn("DYLiveMediaStatsReader.read(", tick)
+        shared = STATS.read_text(encoding="utf-8")
+        self.assertIn("DYLiveStatsMediaHold: @unchecked Sendable", shared)
+        guard, work = shared.split("Self.statsQueue.async", 1)
         self.assertIn("guard !Self.statsInFlight", guard)
-        self.assertIn('missing("busy")', guard)
-        self.assertIn("DYLiveStallStats.fields(for: heldMedia.media)", work.split("Task { @MainActor", 1)[0])
-        self.assertIn("self.samplingEpoch == epoch", work)
-        self.assertIn("model.streamGeneration == generation", work)
-        self.assertIn("self.attempt == sampledAttempt", work)
+        self.assertIn('missing("busy")', sample)
+        native_call, delivery = work.split("Task { @MainActor", 1)
+        self.assertIn("DYLiveMediaStatsReader.read(heldMedia.media)", native_call)
+        self.assertIn("Self.statsInFlight = false", delivery)
+        self.assertIn("DYLiveMediaStatsSampler.sample(media)", sample)
+        self.assertIn("self.samplingEpoch == epoch", sample)
+        self.assertIn("model.streamGeneration == generation", sample)
+        self.assertIn("self.attempt == sampledAttempt", sample)
 
     def test_log_cap_rotation_and_close_stops_sampling(self):
         source = PROBE.read_text(encoding="utf-8")

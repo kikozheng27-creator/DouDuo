@@ -15,10 +15,13 @@ PROTOCOLS = {"FLV", "HLS", "unknown"}
 NETWORKS = {"wifi", "cell", "wired", "other", "none", "unknown"}
 PIP_PHASES = {"idle", "preparing", "warming", "prepared", "takenOver"}
 EVENTS = {
-    "run", "cap", "ended", "exhausted", "fallback", "replace",
+    "run", "cap", "ended", "exhausted", "fallback", "replace", "autoq", "autoq-block",
     "autotest-begin", "autotest-step", "autotest-first-frame", "autotest-step-timeout", "autotest-step-failed",
     "autotest-end", "autotest-abort", "autotest-room",
 }
+ADAPTIVE_TIERS = {"FULL_HD1", "HD1", "SD2", "SD1"}
+ADAPTIVE_REASONS = {"continuous", "window"}
+ADAPTIVE_BLOCKS = {"manual", "autotest", "pip", "recovery", "playback", "no-lower-tier", "replacement-busy", "eligible"}
 REPLACE_MODES = ("fresh", "legacy", "legacy-cap", "legacy-background")
 ABORT_REASONS = {"room-changed", "left-room", "background", "pip", "manual-quality", "disabled",
                  "no-room", "no-first-frame", "index-out-of-range", "log-closed"}
@@ -90,6 +93,9 @@ class Event:
     tiers: tuple
     available: int | None
     mode: str
+    from_tier: str
+    to_tier: str
+    dryrun: int | None
 
 
 def parse(lines, selected_run=None):
@@ -109,13 +115,20 @@ def parse(lines, selected_run=None):
         quality = enum_value(fields.get("q"), QUALITIES)
         event = fields.get("ev")
         if event in EVENTS:
-            allowed_reasons = STEP_FAILURE_REASONS if event == "autotest-step-failed" else ABORT_REASONS
+            allowed_reasons = {
+                "autotest-step-failed": STEP_FAILURE_REASONS,
+                "autoq": ADAPTIVE_REASONS,
+                "autoq-block": ADAPTIVE_BLOCKS,
+            }.get(event, ABORT_REASONS)
             reason = enum_value(fields.get("reason"), allowed_reasons)
             logged_tiers = fields.get("tiers", "").split(",")
             tiers = tuple(tier for tier in ("SD1", *AUTOTEST_TIERS) if tier in logged_tiers)
             runs[run].append(Event(order, t, event, attempt, load, quality, reason,
                                    integer(fields.get("index")), tiers, integer(fields.get("available")),
-                                   enum_value(fields.get("mode"), REPLACE_MODES)))
+                                   enum_value(fields.get("mode"), REPLACE_MODES),
+                                   enum_value(fields.get("from"), ADAPTIVE_TIERS),
+                                   enum_value(fields.get("to"), ADAPTIVE_TIERS),
+                                   integer(fields.get("dryrun"), high=1)))
         elif event is None and attempt is not None:
             pip = enum_value(fields.get("pip"), PIP_PHASES)
             eligible = pip not in {"takenOver", "unknown"} and all(
@@ -356,6 +369,12 @@ def analyze(runs):
                     load_replace_modes[row.load] = row.mode
                 events.append({"run": run, "t": row.t, "event": row.kind, "attempt": row.attempt,
                                "load": row.load, "mode": row.mode})
+            elif row.kind in {"autoq", "autoq-block"}:
+                event = {"run": run, "t": row.t, "event": row.kind, "attempt": row.attempt,
+                         "reason": row.reason}
+                if row.kind == "autoq":
+                    event.update({"from": row.from_tier, "to": row.to_tier, "dryrun": row.dryrun})
+                events.append(event)
             elif row.kind in ATTEMPT_END_REASONS or row.kind == "cap":
                 events.append({"run": run, "t": row.t, "event": row.kind, "attempt": row.attempt})
                 if row.kind == "cap":
@@ -468,6 +487,8 @@ def print_text(report):
             line += f' reason={event["reason"]}'
         if "available" in event:
             line += f' available={format_value(event["available"])}'
+        if event["event"] == "autoq":
+            line += f' from={event["from"]} to={event["to"]} dryrun={format_value(event["dryrun"])}'
         if "mode" in event:
             line += f' load={format_value(event["load"])} mode={event["mode"]}'
         print(line)

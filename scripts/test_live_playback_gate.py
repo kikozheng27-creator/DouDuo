@@ -176,19 +176,27 @@ class LivePlaybackGateTests(unittest.TestCase):
     def test_live_replace_can_start_on_a_fresh_player(self):
         bridge = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text()
         replace = bridge.split("func replace(", 1)[1].split("private func replaceWithFreshPlayer", 1)[0]
-        self.assertLess(replace.index("if handoffInFlight || interruptionRebuild { return }"),
+        self.assertLess(replace.index("guard acceptsReplacement else { return false }"),
                         replace.index("if mediaPlayer.media != nil"))
+        self.assertIn("var acceptsReplacement: Bool { !handoffInFlight && !interruptionRebuild }", bridge)
         self.assertIn("let active = UIApplication.shared.applicationState == .active", replace)
-        self.assertIn("if active, !forceLegacy, releasesInFlight < 3, VLCPlayerCensus.releaseBacklog < 3", replace)
+        eligibility = bridge.split("var canReplaceWithFreshPlayer: Bool {", 1)[1].split("\n    }", 1)[0]
+        for condition in ("acceptsReplacement", "mediaPlayer?.media != nil", "applicationState == .active",
+                          "!forceLegacyReplacement", "releasesInFlight < 3", "VLCPlayerCensus.releaseBacklog < 3"):
+            self.assertIn(condition, eligibility)
+        self.assertLess(replace.index("guard !requireFreshPlayer || useFreshPlayer else { return false }"),
+                        replace.index("replacementToken += 1"))
+        self.assertLess(replace.index("let useFreshPlayer = canReplaceWithFreshPlayer"),
+                        replace.index("if useFreshPlayer"))
         self.assertIn('!active ? "legacy-background"', replace)
         self.assertIn("replaceWithFreshPlayer(url:", replace)
         self.assertIn("DYLivePlaybackGate.mediaReplacement", replace)
         self.assertIn("replacementOwner: job.token", replace)
         self.assertIn("armStopDeadline(token: job.token)", replace)
         self.assertIn("beginStop()", replace)
-        self.assertRegex(replace, r'#if DEBUG\s+let forceLegacy = ProcessInfo\.processInfo\.environment'
-                                  r'\["DOUDUO_LIVE_REPLACE_LEGACY"\] == "1"\s+#else\s+'
-                                  r'let forceLegacy = false\s+#endif')
+        force_legacy = bridge.split("private var forceLegacyReplacement: Bool {", 1)[1].split("\n    }", 1)[0]
+        self.assertRegex(force_legacy, r'#if DEBUG\s+ProcessInfo\.processInfo\.environment'
+                                       r'\["DOUDUO_LIVE_REPLACE_LEGACY"\] == "1"\s+#else\s+false\s+#endif')
         self.assertEqual(bridge.count("DOUDUO_LIVE_REPLACE_LEGACY"), 1)
 
         fresh = bridge.split("private func replaceWithFreshPlayer", 1)[1].split(

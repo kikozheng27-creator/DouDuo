@@ -72,7 +72,8 @@ class LiveQualityIntegrationTests(unittest.TestCase):
         play = SOURCE.split("func play(_ room:", 1)[1].split("func noteVisibleRoom", 1)[0]
         self.assertIn("let preferredSources = quality.map { quality in", play)
         self.assertIn("return room.liveStreams(for: quality)", play)
-        self.assertIn("DYLiveQualityPolicy(sources: room.liveStreams, preferredSources: preferredSources)", play)
+        self.assertIn("roomSources = room.liveStreams", play)
+        self.assertIn("DYLiveQualityPolicy(sources: roomSources, preferredSources: preferredSources)", play)
         self.assertIn("sources = policy.candidates", play)
         returned = SOURCE.split("if returnAction == .reconnectVLC {", 1)[1].split("else if", 1)[0]
         self.assertIn("startCurrentSource()", returned)
