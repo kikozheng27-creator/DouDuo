@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Source checks for adaptive quality ownership and DEBUG/Release boundaries."""
+import subprocess
 import unittest
 
 from live_stall_report import ADAPTIVE_REASONS
@@ -8,6 +9,19 @@ from test_live_stall_report import ROOT, release_source
 
 def swift(filename):
     return (ROOT / "DouDuo" / filename).read_text(encoding="utf-8")
+
+
+# Baseline = the auto-downgrade commit, looked up by subject so the check survives rebases onto new upstream tags.
+BASELINE_SUBJECT = "清晰度「自动」在持续卡顿时自动降档"
+
+
+def baseline_source(filename):
+    commits = subprocess.check_output(
+        ["git", "log", "--format=%H", "--fixed-strings", "--grep", BASELINE_SUBJECT, "HEAD"],
+        cwd=ROOT, text=True).split()
+    if len(commits) != 1:
+        raise AssertionError(f"expected exactly one baseline commit, found {len(commits)}")
+    return subprocess.check_output(["git", "show", f"{commits[0]}:DouDuo/{filename}"], cwd=ROOT, text=True)
 
 
 class AdaptiveQualityIntegrationTests(unittest.TestCase):
@@ -36,6 +50,10 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertIn("guard quality == nil, requiredQuality == nil, adaptiveBlock == nil", downgrade)
         self.assertIn("excludedURLs.insert(source.url)", downgrade)
         self.assertIn("lowerTiers(after: source.quality, available: available)", downgrade)
+        self.assertIn("time - cellularObservation.first >= 5", downgrade)
+        self.assertIn("automaticSources.permitsNetworkCap(from:", downgrade)
+        self.assertIn("DYLiveAdaptiveQuality.networkCapTiers(", downgrade)
+        self.assertIn("automaticSources.recordFailedNetworkCap(from:", model)
 
     def test_shared_native_reader_and_load_identity_are_in_release(self):
         model = "\n".join(release_source(swift("DouyinLiveRoom.swift")))
@@ -51,8 +69,13 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
 
     def test_experiment_controls_and_decision_logging_are_debug_only(self):
         for filename, symbols in {
-            "DouyinLiveRoom.swift": ("DOUDUO_LIVE_ADAPTIVE_DRYRUN", 'event("autoq"', 'event("autoq-block"'),
-            "DYLiveStallProbe.swift": ("DOUDUO_LIVE_STALL_AUTOTEST_MODE", "autoDeadline", "blocksAdaptation"),
+            "DouyinLiveRoom.swift": (
+                "DOUDUO_LIVE_ADAPTIVE_DRYRUN", "DOUDUO_LIVE_ADAPTIVE_UPGRADE_SECS",
+                'event("autoq"', 'event("autoq-block"', 'event("autoq-trial"'),
+            "DYLiveStallProbe.swift": (
+                "DOUDUO_LIVE_STALL_AUTOTEST_MODE", "DOUDUO_LIVE_STALL_AUTOTEST_OBSERVE",
+                "autoDeadline", "blocksAdaptation"),
+            "DYStreamCache.swift": ("DOUDUO_FORCE_CELLULAR",),
         }.items():
             source = swift(filename)
             release = "\n".join(release_source(source))
@@ -63,15 +86,20 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
     def test_debug_probe_reports_policy_reasons_verbatim(self):
         policy = swift("DYLiveAdaptiveQuality.swift")
         reason = policy.split("enum Reason: String, Equatable {", 1)[1].split("\n    }", 1)[0]
-        self.assertEqual({line.split()[1] for line in reason.strip().splitlines()}, ADAPTIVE_REASONS)
-        self.assertEqual(ADAPTIVE_REASONS, {"continuous", "window"})
+        self.assertEqual({line.split()[1] for line in reason.strip().splitlines()} | {"upgrade"}, ADAPTIVE_REASONS)
+        self.assertEqual(ADAPTIVE_REASONS, {"continuous", "window", "network", "upgrade"})
         self.assertIn(r"reason=\(reason.rawValue)", swift("DouyinLiveRoom.swift"))
 
     def test_selection_commits_after_bridge_acceptance_and_survives_room_restore(self):
         model = swift("DouyinLiveRoom.swift")
         start = model.split("private func startCurrentSource(", 1)[1].split("\n    }", 1)[0]
-        self.assertLess(start.index("guard startVLCSources("), start.index("automaticSources.accept("))
-        self.assertIn("requireFreshPlayer: adaptiveReplacement != nil", start)
+        downgrade, normal = start.split("if let adaptiveReplacement {", 1)[1].split("} else {", 1)
+        self.assertLess(normal.index("guard startVLCSources("), normal.index("automaticSources.accept("))
+        self.assertIn("guard startVLCSources(generation: generation, source: source, requireFreshPlayer: true) else { return }", downgrade)
+        self.assertLess(downgrade.index("guard startVLCSources("), downgrade.index("sources = adaptiveReplacement.candidates"))
+        self.assertLess(downgrade.index("guard startVLCSources("), downgrade.index("automaticSources.recordDowngrade("))
+        self.assertNotIn("recordDowngrade(", normal)
+        self.assertIn("guard startVLCSources(generation: generation, source: source) else { return }", normal)
         self.assertIn("guard vlc.replace(", model)
         self.assertIn("excluding: automaticSources.excludedURLs", model)
         self.assertIn("currentID == saved.currentID ? automaticSources : saved.automaticSources", model)
@@ -85,11 +113,19 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertIn("!vlc.hasPendingStart && DYLivePlaybackGate.shouldRestartSameRoom", play)
         self.assertNotIn("!vlc.stallSwitching", play)
         self.assertIn("if quality == nil, room.id == currentID", play)
-        self.assertIn("DYLiveAdaptiveQuality.tiers(from: tier)", play)
+        self.assertIn("room.rememberedAutomaticStreams(from: tier, excluding: automaticSources.excludedURLs)", play)
+        remembered = model.split("fileprivate func rememberedAutomaticStreams(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("DYLiveAdaptiveQuality.tiers(from: tier)", remembered)
         advance = model.split("private func tryNextSource(", 1)[1].split("func reconnect()", 1)[0]
-        self.assertLess(advance.index("automaticSources.recordFailure(failed.url)"), advance.index("filterAutomaticQueue()"))
+        self.assertLess(advance.index("automaticSources.recordFailure(failed.url)"), advance.index("filterAutomaticQueue("))
         self.assertIn("if userInitiated, room.id == currentID { automaticSources.retryFailedSources() }", model)
         self.assertIn("if adaptiveReplacement == nil { filterAutomaticQueue() }", model)
+        self.assertIn("room.automaticStreams(network: adaptiveNetwork", play)
+        neighbors = model.split("func warmNeighbors(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("qualityPolicy(for: rooms[idx]).candidates.first", neighbors)
+        ordering = model.split("fileprivate func automaticStreams(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("playableQualityKeys(excluding: excludedURLs)", ordering)
+        self.assertLess(ordering.index("startOrder("), ordering.index("liveStreams(for: order, excluding: excludedURLs)"))
 
     def test_native_sampling_gate_and_notice_load_identity(self):
         model = swift("DouyinLiveRoom.swift")
@@ -109,6 +145,167 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertIn("let applyAdaptiveSample = model?.adaptiveStatsHandler(at: time)", probe)
         self.assertIn("applyAdaptiveSample?(read)", probe)
         self.assertIn("applyAdaptiveSample?(nil)", probe)
+
+
+    def test_trial_owns_only_model_state_and_keeps_lifecycle_recovery(self):
+        model, bridge = swift("DouyinLiveRoom.swift"), swift("VLCPlayerBridge.swift")
+        for removed in ("cancelAdaptiveReplacement", "recoverCancelledSwitch", "interruptionRecoveryPending",
+                        "ignoresCancelledAdaptiveFailure", "cancelAdaptiveSwitch", "cancelUnownedAdaptiveSwitch",
+                        "DYLiveAdaptiveTrialBudget", "freshStartAllowed", "startDenied", "readyAt",
+                        "handleAdaptiveTrialOutcome", "updateAdaptiveTrialClock", "canObserveAdaptiveTrial", "continuingTrial"):
+            self.assertNotIn(removed, model + bridge + swift("DYLiveAdaptiveQuality.swift"))
+        self.assertIn("private var replacementToken", bridge)
+        self.assertNotIn("replacementToken", model)
+        owned = model.split("private var ownedAdaptiveTrial:", 1)[1].split("\n    }", 1)[0]
+        for condition in ("trial.room.id == loadedRoom", "trial.room.id == currentID",
+                          "trial.generation == streamGeneration", "owner.load == vlc.loadID",
+                          "owner.player == ObjectIdentifier(player)", "owner.media == ObjectIdentifier(media)"):
+            self.assertIn(condition, owned)
+        self.assertIn("if adaptiveTrial?.mediaOwner != nil, ownedAdaptiveTrial == nil { adaptiveTrial = nil }", model)
+        trial = model.split("private var ownedAdaptiveTrial:", 1)[1].split("private func recordNetworkCapFailure", 1)[0]
+        for call in ("vlc.pause(", "vlc.stop(", "vlc.play(", "rebuildPlayerAfterInterruption(", "retry(", "reconnect("):
+            self.assertNotIn(call, trial)
+        self.assertNotIn("startCurrentSource(", trial)
+
+    def test_initial_trial_requires_fresh_acceptance_and_only_confirmation_commits(self):
+        model = swift("DouyinLiveRoom.swift")
+        start = model.split("private func beginAdaptiveTrial(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("adaptiveBlock == nil", start)
+        self.assertIn("requireFreshPlayer: true, trial: trial", start)
+        self.assertLess(start.index("onAccepted:"), start.index("automaticSources.setRecoveryCeilingIfNeeded("))
+        self.assertLess(start.index("setRecoveryCeilingIfNeeded("), start.index("sources = [candidate] + committed"))
+        confirm = model.split("private func observeAdaptiveTrialPicture(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("let trial = ownedAdaptiveTrial, let source = sources.first, source.quality == trial.tier, ready", confirm)
+        self.assertLess(confirm.index("canConfirm(ready: ready"), confirm.index("automaticSources.confirmUpgrade("))
+        self.assertLess(confirm.index("confirmUpgrade("), confirm.index('showQualityNotice("已切到'))
+        pip = model.split("private func preparePiPHandoffIfNeeded()", 1)[1].split("#if DEBUG", 1)[0]
+        self.assertIn("guard ownedAdaptiveTrial == nil else { return }", pip)
+
+    def test_single_target_failure_uses_normal_fallback(self):
+        model = swift("DouyinLiveRoom.swift")
+        advance = model.split("private func tryNextSource(", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(advance.index("liveCanProgress else { return }"), advance.index("let trial = ownedAdaptiveTrial"))
+        self.assertLess(advance.index("automaticSources.recordFailure(failed.url)"), advance.index("finishFailure("))
+        self.assertLess(advance.index("finishFailure("), advance.index("startCurrentSource()"))
+        self.assertIn("adaptiveTrial = nil", advance)
+        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn(".first(where: { $0.quality == tier })", handler)
+        self.assertIn("self.beginAdaptiveTrial(candidate: candidate", handler)
+        end = model.split("c.onEnd =", 1)[1].split("\n        }", 1)[0]
+        self.assertLess(end.index("self.liveCanProgress else { return }"), end.index("if self.ownedAdaptiveTrial != nil"))
+        self.assertLess(end.index("self.tryNextSource(reason: .playback"), end.index("self.playbackError ="))
+
+    def test_ready_trial_with_zero_pictures_fails_through_normal_fallback(self):
+        model = swift("DouyinLiveRoom.swift")
+        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("let sameEpoch = self.adaptiveEpoch == epoch", handler)
+        self.assertIn("self.observeAdaptiveTrialPicture(displayedPictures: stats?.displayedPictures, eligible: eligible)", handler)
+        observe = model.split("private func observeAdaptiveTrialPicture(", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(observe.index(", ready else { return }"), observe.index(".shouldFail("))
+        self.assertLess(observe.index(".shouldFail("), observe.index(
+            "tryNextSource(reason: .playback, generation: trial.generation, noPicture: true)"))
+
+    def test_trial_feeds_the_ordinary_stall_detector_before_confirmation(self):
+        model = swift("DouyinLiveRoom.swift")
+        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        sample = handler.index("self.adaptivePolicy.sample(")
+        trial = handler.index("if trialActive {")
+        observe = handler.index("self.observeAdaptiveTrialPicture(")
+        self.assertLess(sample, trial)
+        self.assertLess(trial, observe)
+        self.assertIn("eligible: currentBlock == nil", handler[sample:trial])
+        self.assertIn("if sameEpoch, block == nil {", handler[:sample])
+        self.assertIn("guard self.adaptiveTrial == nil, self.streamGeneration == generation else { return }", handler[observe:])
+
+    def test_confirmation_rebuilds_the_remembered_queue_without_restarting_the_load(self):
+        model = swift("DouyinLiveRoom.swift")
+        observe = model.split("private func observeAdaptiveTrialPicture(", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(observe.index("automaticSources.confirmUpgrade("), observe.index("sources = room.rememberedAutomaticStreams("))
+        self.assertIn("room.liveStreams(for: trial.tier).map", observe)
+        self.assertIn("excluding: automaticSources.excludedURLs", observe)
+        self.assertIn("current: source", observe)
+        self.assertNotIn("resetAdaptiveEvidence()", observe)
+        self.assertNotIn("startCurrentSource(", observe)
+
+    def test_stall_wins_the_tick_before_a_due_network_cap(self):
+        model = swift("DouyinLiveRoom.swift")
+        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        stall = "if case .downgrade(let reason) = decision,\n               self.downgradeAdaptiveQuality(reason: reason, at: time) { return }"
+        cap = "if self.downgradeAdaptiveQuality(reason: .network, at: time) { return }"
+        self.assertLess(handler.index(stall), handler.index(cap))
+
+    def test_trial_logging_and_server_tier_labels_are_debug_only(self):
+        source = swift("DouyinLiveRoom.swift")
+        release = "\n".join(release_source(source))
+        self.assertNotIn("logAdaptiveTrial", release)
+        self.assertNotIn('failure = vlc.mediaPlayer?.state == .ended', release)
+        self.assertNotIn('"no-picture"', release)
+        self.assertIn('if noPicture { failure = "no-picture" }', source)
+        downgrade = source.split("private func downgradeAdaptiveQuality(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('["FULL_HD1", "HD1", "SD2", "SD1", "ORIGION"].contains(source.quality) ? source.quality : "other"', downgrade)
+        self.assertIn(r"from=\(from)", downgrade)
+        self.assertNotIn(r"from=\(source.quality)", downgrade)
+
+    def test_preview_and_trial_use_the_baseline_watchdog_and_error_gate(self):
+        model = swift("DouyinLiveRoom.swift")
+        baseline = baseline_source("DouyinLiveRoom.swift")
+        for begin, end in (
+            ("    private func armSourceTimeout(", "    /// 沿用当前会话之后"),
+            ("        c.onError =", "        c.onEnd ="),
+            ("    private func tryNextSource(", "              liveCanProgress else { return }"),
+            ("    func leaveRoom() {", "\n    }"),
+        ):
+            with self.subTest(section=begin):
+                actual = model.split(begin, 1)[1].split(end, 1)[0]
+                if begin == "    private func tryNextSource(":
+                    actual = actual.replace(", noPicture: Bool = false", "", 1)
+                self.assertEqual(actual, baseline.split(begin, 1)[1].split(end, 1)[0])
+        assignment = model.split("controller.onMediaAssigned =", 1)[1].split("\n            }", 1)[0]
+        assignment = assignment.split("let assignedAt = ProcessInfo.processInfo.systemUptime", 1)[1]
+        self.assertIn("adaptiveTrial?.mediaOwner = (controller.loadID, ObjectIdentifier(player), ObjectIdentifier(media))", assignment)
+        self.assertNotIn("return", assignment)
+        self.assertIn("self.armSourceTimeout(", assignment)
+        warmed = model.split("private func adoptWarm(", 1)[1].split("\n    }", 1)[0]
+        self.assertEqual(warmed.count("armSourceTimeout("), 1)
+        self.assertEqual(model.count("armSourceTimeout("), 3)
+
+    def test_bridge_only_adds_the_fresh_acceptance_callback(self):
+        bridge = swift("VLCPlayerBridge.swift")
+        baseline = baseline_source("VLCPlayerBridge.swift")
+        normalize = bridge.replace(", onAccepted: (() -> Void)? = nil", "", 1).replace(
+            "            // Set the trial queue and watchdog callback before synchronous media assignment.\n"
+            "            onAccepted?()\n", "", 1)
+        self.assertEqual(normalize, baseline)
+        replace = bridge.split("func replace(url:", 1)[1].split("private func replaceWithFreshPlayer", 1)[0]
+        self.assertLess(replace.index("guard !requireFreshPlayer || useFreshPlayer"), replace.index("onAccepted?()"))
+        self.assertLess(replace.index("onAccepted?()"), replace.index("replaceWithFreshPlayer("))
+
+    def test_picker_availability_validates_each_tier_independently(self):
+        model = swift("DouyinLiveRoom.swift")
+        picker = model.split("private var availableQualities:", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("room.playableQualityKeys()", picker)
+        playable = model.split("fileprivate func playableQualityKeys(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("liveStreams(for: [$0], excluding: excludedURLs)", playable)
+
+    def test_cap_failure_requires_live_progress_and_trial_title_uses_committed_tier(self):
+        model = swift("DouyinLiveRoom.swift")
+        for marker in ("c.onEnd =", "private func tryNextSource("):
+            section = model.split(marker, 1)[1].split("recordNetworkCapFailure()", 1)[0]
+            self.assertIn("liveCanProgress else { return }", section)
+        title = model.split("var automaticQualityTitle:", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("adaptiveTrial?.previous.quality ?? playingQuality", title)
+
+    def test_dry_run_skips_the_source_change_and_history(self):
+        model = swift("DouyinLiveRoom.swift")
+        dry_runs = model.split("if Self.adaptiveDryRun {")[1:]
+        self.assertEqual(len(dry_runs), 2)
+        for section in dry_runs:
+            body = section.split("#endif", 1)[0]
+            self.assertIn("resetAdaptiveEvidence()", body)
+            self.assertIn("return", body)
+            self.assertNotIn("automaticSources", body)
+            self.assertNotIn("startCurrentSource(", body)
+            self.assertNotIn("startVLCSources(", body)
 
 
 

@@ -102,6 +102,34 @@ func input(_ room: DYLiveRoom) -> Input? {
 let data = FileHandle.standardInput.readDataToEndOfFile()
 let rooms = try JSONDecoder().decode([DYLiveRoom].self, from: data)
 let original = input(rooms[0])!
+let sharedFLV = "https://fixture.invalid/shared.flv"
+let sdHLS = "https://fixture.invalid/sd.m3u8"
+let aliased = DYLiveRoom(id: "alias", webRid: "alias", title: "", owner: "", avatar: nil, cover: nil, viewers: "",
+    hls: ["SD2": sdHLS], flv: ["HD1": sharedFLV, "SD2": sharedFLV], portrait: false)
+let cellular = aliased.automaticStreams(network: .cellular)
+precondition(cellular.map(\.quality) == ["SD2", "SD2"])
+precondition(cellular.map(\.isFLV) == [true, false])
+precondition(aliased.automaticStreams(network: .wifi).first?.quality == "HD1")
+precondition(aliased.automaticStreams(network: .unknown).first == cellular.first)
+precondition(aliased.automaticStreams(network: .cellular, excluding: [URL(string: sharedFLV)!]).first == cellular.last)
+let sharedOnly = DYLiveRoom(id: "alias", webRid: "alias", title: "", owner: "", avatar: nil, cover: nil, viewers: "",
+    hls: [:], flv: ["HD1": sharedFLV, "SD2": sharedFLV], portrait: false)
+precondition(Set(sharedOnly.playableQualityKeys()) == ["HD1", "SD2"])
+precondition(sharedOnly.liveStreams(for: "SD2").first?.url == URL(string: sharedFLV))
+let sdFLV = "https://fixture.invalid/sd.flv"
+let bluRayHLS = "https://fixture.invalid/blu-ray.m3u8"
+let upgradeRoom = DYLiveRoom(id: "upgrade", webRid: "upgrade", title: "", owner: "", avatar: nil, cover: nil,
+    viewers: "", hls: ["FULL_HD1": bluRayHLS, "HD1": "https://fixture.invalid/hd.m3u8", "SD2": sdHLS],
+    flv: ["HD1": sharedFLV, "SD2": sdFLV, "SD1": sharedFLV], portrait: false)
+let ordinaryHD = upgradeRoom.rememberedAutomaticStreams(from: "HD1", excluding: [])
+precondition(ordinaryHD.map(\.quality) == ["HD1", "HD1", "SD2", "SD2"])
+precondition(ordinaryHD.map(\.isFLV) == [true, false, true, false])
+let playingHLS = ordinaryHD[1]
+precondition(upgradeRoom.rememberedAutomaticStreams(from: "HD1", excluding: [], current: playingHLS)
+    == [playingHLS, ordinaryHD[0], ordinaryHD[2], ordinaryHD[3]])
+let playingFLV = ordinaryHD[0]
+precondition(upgradeRoom.rememberedAutomaticStreams(from: "HD1", excluding: [playingHLS.url, ordinaryHD[2].url],
+    current: playingFLV) == [playingFLV, ordinaryHD[3]])
 let metadata = DYLiveRoom(rooms[1].followMetadata)
 precondition(metadata.liveStreams.isEmpty)
 let resolved = DYLiveRoom(playback: rooms[2], fallback: metadata)
@@ -157,7 +185,8 @@ print("PASS old detail completion rejected on same-room reselection")
 print("PASS equal inputs across four entry paths; same quality with different HLS; same HLS with different warm-up")
 `);
         execFileSync("xcrun", ["swiftc", swift, path.join(app, "DYLivePiPPolicy.swift"),
-            path.join(app, "FollowLiveLogic.swift"), "-module-cache-path", path.join(tmp, "modules"), "-o", binary]);
+            path.join(app, "FollowLiveLogic.swift"), path.join(app, "DYLiveAdaptiveQuality.swift"),
+            "-module-cache-path", path.join(tmp, "modules"), "-o", binary]);
         const result = execFileSync(binary, [], {
             input: JSON.stringify([featured, listed, detail, zone, otherDetail, hlsOnly, encodedSDK]), encoding: "utf8"
         });

@@ -455,7 +455,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     /// 换成新的直播媒体。旧播放器仍有媒体时，优先在独立实例上启动。
     @discardableResult
     func replace(url: URL, headers: [String: String] = [:], cachingMs: Int32 = 1500,
-                 requireFreshPlayer: Bool = false) -> Bool {
+                 requireFreshPlayer: Bool = false, onAccepted: (() -> Void)? = nil) -> Bool {
         guard acceptsReplacement else { return false }
         let useFreshPlayer = canReplaceWithFreshPlayer
         guard !requireFreshPlayer || useFreshPlayer else { return false }
@@ -464,6 +464,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         pendingLegacyReplaceMode = nil
         #endif
         if useFreshPlayer {
+            // Set the trial queue and watchdog callback before synchronous media assignment.
+            onAccepted?()
             replaceWithFreshPlayer(url: url, headers: headers, cachingMs: cachingMs)
             return true
         }

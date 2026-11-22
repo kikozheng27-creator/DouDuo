@@ -144,8 +144,13 @@ final class DYNetPath: @unchecked Sendable {
     static let shared = DYNetPath()
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
-    private var _cellular = false
-    var cellular: Bool { lock.lock(); defer { lock.unlock() }; return _cellular }
+    private var _cellular: Bool?
+    var knownCellular: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cellular
+    }
+    var cellular: Bool { knownCellular ?? false }
 
     private init() {
         #if DEBUG
@@ -153,8 +158,11 @@ final class DYNetPath: @unchecked Sendable {
         if ProcessInfo.processInfo.environment["DOUDUO_FORCE_CELLULAR"] == "1" { _cellular = true; return }
         #endif
         monitor.pathUpdateHandler = { [weak self] path in
-            let cell = path.status == .satisfied && (path.isExpensive || path.usesInterfaceType(.cellular))
-            self?.lock.lock(); self?._cellular = cell; self?.lock.unlock()
+            guard let self else { return }
+            let cell = path.isExpensive || path.usesInterfaceType(.cellular)
+            self.lock.lock()
+            self._cellular = path.status == .satisfied ? cell : nil
+            self.lock.unlock()
         }
         monitor.start(queue: DispatchQueue(label: "douduo.netpath"))
     }

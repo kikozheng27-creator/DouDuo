@@ -142,6 +142,10 @@ final class DYLiveStallProbe {
     static let launchAutotest = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST"] == "1"
     private static let launchAutoMode = launchAutotest
         && ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST_MODE"] == "auto"
+    private static let autoObservationSeconds: TimeInterval = {
+        let value = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST_OBSERVE"].flatMap(Double.init)
+        return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 360
+    }()
     private static let launchRoomIndexSetting = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_ROOM_INDEX"]
     private static let launchRoomIndex = launchRoomIndexSetting.map { Int($0) ?? -1 } ?? 0
     private static let launchNavigationDeadline = DYLiveStallLog.uptime + 60
@@ -388,7 +392,7 @@ final class DYLiveStallProbe {
 
     func beginAutoObservation(room: String) {
         guard let model else { return }
-        beginTest(Test(room: room, remaining: [], autoDeadline: DYLiveStallLog.uptime + 360), model: model)
+        beginTest(Test(room: room, remaining: [], autoDeadline: DYLiveStallLog.uptime + Self.autoObservationSeconds), model: model)
         startSampling()
     }
 
@@ -732,11 +736,12 @@ final class DYLiveStallProbe {
         guard let quality = test.remaining.popFirst() else {
             clearTest()
             DYLiveStallLog.shared.append("ev=autotest-end")
-            model.quality = model.stallSavedQuality
             if test.autoDeadline != nil {
+                model.restoreStallAutoObservation()
                 deferredRestore = (test.room, model.streamGeneration)
                 restoreIfPossible()
             } else {
+                model.quality = model.stallSavedQuality
                 model.retry()
             }
             return
@@ -763,7 +768,11 @@ final class DYLiveStallProbe {
         guard let test, let model else { return }
         clearTest()
         DYLiveStallLog.shared.append("ev=autotest-abort reason=\(reason)")
-        model.quality = model.stallSavedQuality
+        if test.autoDeadline != nil {
+            model.restoreStallAutoObservation()
+        } else {
+            model.quality = model.stallSavedQuality
+        }
         if deferReload {
             deferredRestore = (test.room, model.streamGeneration)
         }

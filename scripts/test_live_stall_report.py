@@ -75,6 +75,42 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((malformed["from"], malformed["to"], malformed["reason"], malformed["dryrun"]),
                          ("unknown", "unknown", "unknown", None))
 
+    def test_upgrade_network_and_trial_outcomes(self):
+        report = analyze(parse([
+            "LS1 run=abcdef01 t=1000 attempt=1 ev=autoq from=SD1 to=SD2 reason=upgrade dryrun=1",
+            "LS1 run=abcdef01 t=2000 attempt=1 ev=autoq from=ORIGION to=HD1 reason=network dryrun=0",
+            "LS1 run=abcdef01 t=3000 attempt=2 load=3 ev=autoq-trial result=confirmed to=SD2 reason=picture",
+            "LS1 run=abcdef01 t=4000 attempt=3 load=4 ev=autoq-trial result=failed to=HD1 reason=timeout",
+            "LS1 run=abcdef01 t=5000 attempt=4 load=5 ev=autoq-trial result=cancelled to=HD1 reason=ownership",
+            "LS1 run=abcdef01 t=6000 attempt=5 load=6 ev=autoq-trial result=private to=private reason=private",
+        ]))
+        upgrade, network, confirmed, failed, cancelled, malformed = report["events"]
+        self.assertEqual((upgrade["reason"], upgrade["dryrun"]), ("upgrade", 1))
+        self.assertEqual((network["reason"], network["to"]), ("network", "HD1"))
+        self.assertEqual(network["from"], "ORIGION")
+        for event, expected in zip((confirmed, failed, cancelled, malformed), (
+            ("confirmed", "SD2", "picture", 3),
+            ("failed", "HD1", "timeout", 4),
+            ("cancelled", "HD1", "ownership", 5),
+            ("unknown", "unknown", "unknown", 6),
+        )):
+            self.assertEqual(event["event"], "autoq-trial")
+            self.assertEqual((event["result"], event["to"], event["reason"], event["load"]), expected)
+
+    def test_ready_trial_without_pictures_has_distinct_failure_reason(self):
+        report = analyze(parse([
+            "LS1 run=abcdef01 t=1000 attempt=1 load=2 ev=autoq-trial result=failed to=HD1 reason=no-picture",
+        ]))
+        failure, = report["events"]
+        self.assertEqual((failure["result"], failure["reason"]), ("failed", "no-picture"))
+
+    def test_network_cap_keeps_sanitized_other_label(self):
+        report = analyze(parse([
+            "LS1 run=abcdef01 t=1000 attempt=1 ev=autoq from=other to=HD1 reason=network dryrun=0",
+        ]))
+        cap, = report["events"]
+        self.assertEqual((cap["from"], cap["to"], cap["reason"]), ("other", "HD1", "network"))
+
     def test_normal_startup_and_healthy_rates(self):
         report = fixture("playback.txt")
         row, = report["segments"][0]["groups"]
@@ -314,7 +350,7 @@ class SourceTests(unittest.TestCase):
                 keys.update(found)
                 self.assertNotIn("DOUDUO_LIVE_STALL_", "\n".join(release_source(text)), path)
         self.assertEqual(keys, {"DOUDUO_LIVE_STALL_AUTOTEST", "DOUDUO_LIVE_STALL_AUTOTEST_MODE",
-                                "DOUDUO_LIVE_STALL_ROOM_INDEX"})
+                                "DOUDUO_LIVE_STALL_ROOM_INDEX", "DOUDUO_LIVE_STALL_AUTOTEST_OBSERVE"})
 
     def test_pip_reconnect_rebuilds_sources_from_saved_quality(self):
         room = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text(encoding="utf-8")
@@ -323,6 +359,9 @@ class SourceTests(unittest.TestCase):
         source = PROBE.read_text(encoding="utf-8")
         abort, restore = source.split("private func abort(_ reason:", 1)[1].split("func restoreIfPossible()", 1)
         self.assertIn("model.quality = model.stallSavedQuality", abort)
+        self.assertIn("model.restoreStallAutoObservation()", abort)
+        self.assertIn("quality = snapshot.quality", room)
+        self.assertIn("automaticSources = snapshot.history", room)
         self.assertIn("model.retry()\n        deferredRestore = nil", restore)
 
     def test_step_frames_and_end_events_belong_to_assigned_media(self):
