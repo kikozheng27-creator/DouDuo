@@ -2034,9 +2034,10 @@ struct PlayerPage: View {
         if let p = player {
             let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds
             if isPlaying || p.rate != 0 {
+                // 先更新状态，避免暂停同步触发 rateDidChange 后重入 resumeIfStolen 并恢复播放。
+                isPlaying = false
                 seamAudio.pause()
                 p.pause()
-                isPlaying = false
                 savePosition(pos)
             } else {
                 seamAudio.pause()
@@ -2386,13 +2387,15 @@ struct PlayerPage: View {
         }
         guard let p = player else { return }
         if isPlaying {
-            seamAudio.pause()
+            // 先更新状态，避免暂停同步触发 rateDidChange 后重入 resumeIfStolen 并恢复播放。
             isPlaying = false
+            userPaused = true
+            seamAudio.pause()
         } else {
+            userPaused = false
             isPlaying = true
             seamAudio.play(rate: playRate, muted: outMuted)
         }
-        userPaused = !isPlaying
         let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds
         dmClock.userToggle(pos, playing: isPlaying, rate: Double(playRate))
         if userPaused && offlineContext?.inLibrary == true { savePosition(pos) }
