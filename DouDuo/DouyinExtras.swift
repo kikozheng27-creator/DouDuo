@@ -2590,32 +2590,31 @@ private struct DYSelfProfileBackdrop: View {
 
     var body: some View {
         if let url {
-            // 宽度写死为容器宽度：以前 scaledToFill 后接 .frame(maxWidth: .infinity)，
-            // 封面比例比容器宽时这个框会按图片自身宽度撑开（居中），clipped 只裁到撑开后的框，
-            // 右边就画出容器、盖到右侧栏那一列（合屏时最明显）。顶部仍延伸到状态栏。
-            GeometryReader { geo in
-                let inset = geo.safeAreaInsets
-                let width = max(0, geo.size.width - inset.leading - inset.trailing)
-                CachedAsyncImage(url: url, thumbnailMaxPixel: 1600) { image in
-                    image.resizable().scaledToFill()
-                        .frame(width: width, height: 240)
-                        .clipped()
-                        .overlay {
-                            LinearGradient(
-                                colors: [.ddBackground.opacity(0.88), .ddBackground.opacity(0.72), .ddBackground],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                } placeholder: {
-                    Color.clear
+            // 宽度 = 内容区宽度：透明底撑满容器给的宽度，封面叠在上面 scaledToFill 后按透明底裁边，
+            // 既不会按图片自身比例撑出容器、盖到右侧栏（14523a3 修的问题），
+            // 也不再自己减安全区——容器宽度本来就不含右侧系统栏，再减一次右边就少一截（经典合屏时偏窄）。
+            // 顶部仍延伸到状态栏。
+            Color.clear
+                .overlay(alignment: .top) {
+                    CachedAsyncImage(url: url, thumbnailMaxPixel: 1600) { image in
+                        Color.clear
+                            .overlay { image.resizable().scaledToFill() }
+                            .clipped()
+                            .overlay {
+                                LinearGradient(
+                                    colors: [.ddBackground.opacity(0.88), .ddBackground.opacity(0.72), .ddBackground],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            }
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .frame(height: 240)
                 }
-                .frame(width: width, height: 240)
-                .padding(.leading, inset.leading)
-            }
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 }
