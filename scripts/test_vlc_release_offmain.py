@@ -9,4 +9,17 @@ assert "DispatchQueue.global" in body and "release.player = nil" in body, "最�
 assert body.index("release.player = mediaPlayer") < body.index("mediaPlayer = nil"), "先交给 release 再放手"
 assert not re.search(r"let player = mediaPlayer|guard let player = mediaPlayer", body), "deinit 不能用局部变量拿着播放器（最后一次释放会落回主线程）"
 assert "private(set) var mediaPlayer: VLCMediaPlayer!" in s
+fresh_release = s.split("private func releaseReplacedPlayer", 1)[1].split("private func logReplaceMode", 1)[0]
+assert re.search(
+    r"DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ 0\.5\)[^\n]*\n"
+    r"\s*DispatchQueue\.main\.async [^\n]*\n"
+    r"\s*DispatchQueue\.global\(qos: \.utility\)\.async [^\n]*\n"
+    r"\s*#if DEBUG.*?#endif\s*release\.player = nil",
+    fresh_release, re.S,
+)
+assert fresh_release.index("releasesInFlight += 1") < fresh_release.index("DispatchQueue.global")
+assert fresh_release.index("DispatchQueue.global(qos: .utility).async {") < fresh_release.index(".now() + 3")
+assert fresh_release.index(".now() + 3") < fresh_release.index("release.player = nil")
+assert re.search(r"Task \{ @MainActor [^\n]*\n\s*self\?\.releasesInFlight -= 1", fresh_release)
+assert fresh_release.index("release.player = nil") < fresh_release.index("releasesInFlight -= 1")
 print("ok vlc release off main")

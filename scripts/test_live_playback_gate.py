@@ -173,6 +173,77 @@ if failures.isEmpty {
 
 
 class LivePlaybackGateTests(unittest.TestCase):
+    def test_live_replace_can_start_on_a_fresh_player(self):
+        bridge = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text()
+        replace = bridge.split("func replace(", 1)[1].split("private func replaceWithFreshPlayer", 1)[0]
+        self.assertLess(replace.index("if handoffInFlight || interruptionRebuild { return }"),
+                        replace.index("if mediaPlayer.media != nil"))
+        self.assertIn("let active = UIApplication.shared.applicationState == .active", replace)
+        self.assertIn("if active, !forceLegacy, releasesInFlight < 3, VLCPlayerCensus.releaseBacklog < 3", replace)
+        self.assertIn('!active ? "legacy-background"', replace)
+        self.assertIn("replaceWithFreshPlayer(url:", replace)
+        self.assertIn("DYLivePlaybackGate.mediaReplacement", replace)
+        self.assertIn("replacementOwner: job.token", replace)
+        self.assertIn("armStopDeadline(token: job.token)", replace)
+        self.assertIn("beginStop()", replace)
+        self.assertRegex(replace, r'#if DEBUG\s+let forceLegacy = ProcessInfo\.processInfo\.environment'
+                                  r'\["DOUDUO_LIVE_REPLACE_LEGACY"\] == "1"\s+#else\s+'
+                                  r'let forceLegacy = false\s+#endif')
+        self.assertEqual(bridge.count("DOUDUO_LIVE_REPLACE_LEGACY"), 1)
+
+        fresh = bridge.split("private func replaceWithFreshPlayer", 1)[1].split(
+            "private func releaseReplacedPlayer", 1)[0]
+        retirement = ("activePlayer.suspendAcceptance()", "mediaPlayer.delegate = nil",
+                      "mediaPlayer.drawable = nil", "mediaPlayer.stop()", "release.player = mediaPlayer",
+                      "mediaPlayer = nil", "releaseReplacedPlayer(release)", "let player = Self.makePlayer()",
+                      "mediaPlayer = player", "activePlayer.adopt(player, armStaleLog: true)",
+                      "player.delegate = self", "player.scaleFactor = 0",
+                      "play(url: url, headers: headers, cachingMs: cachingMs, replacementOwner: nil)",
+                      'logReplaceMode("fresh", makeMs: makeMs)')
+        positions = [fresh.index(step) for step in retirement]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("Task {", fresh)
+        self.assertNotIn("pendingFreshStart", bridge)
+        self.assertIn("var blocksSurfaceAttachment: Bool { handoffInFlight }", bridge)
+        play = bridge.split("func play(url:", 1)[1].split("private func commitOwnedPlay", 1)[0]
+        self.assertIn("surface.window != nil", play)
+        self.assertIn("[.stopped, .ended, .error].contains(mediaPlayer.state)", play)
+        self.assertIn("if pendingStartEpoch != epoch", play)
+        self.assertIn("if epoch != callbackEpoch.current", play)
+        self.assertLess(play.index("mediaPlayer.media = media"), play.index("Task { @MainActor"))
+        self.assertLess(play.index("onMediaAssigned?()"), play.index("logReplaceMode(pending.mode"))
+        self.assertIn("pending.token == replacementOwner", play)
+        self.assertIn("pending.token == replacementToken", play)
+        self.assertIn("pendingLegacyReplaceMode = nil", play)
+        release = bridge.split("private func releaseReplacedPlayer", 1)[1].split("private func logReplaceMode", 1)[0]
+        self.assertRegex(release, r"DispatchQueue\.main\.asyncAfter\(deadline: \.now\(\) \+ 0\.5\)"
+                                  r"[^\n]*\n\s*DispatchQueue\.main\.async[^\n]*\n"
+                                  r"\s*DispatchQueue\.global\(qos: \.utility\)\.async")
+        pause = bridge.split("func pause()", 1)[1].split("func resume()", 1)[0]
+        self.assertIn("pendingStartEpoch = nil", pause)
+        self.assertIn("pendingAutoplay = false", pause)
+        self.assertIn("pendingStartEpoch != nil || (pendingURL != nil && pendingAutoplay)", bridge)
+        self.assertIn("loadedRoom != room.id || (!pipSession.hasTakenOver && !vlc.hasPendingStart", SOURCE)
+        stop = bridge.split("func stop()", 1)[1].split("private nonisolated func", 1)[0]
+        self.assertIn("replacementToken += 1", stop)
+        self.assertIn("syncMuteOnAudio = true", fresh)
+        self.assertIn("muteSyncStartTime = nil", fresh)
+        audio = bridge.split("private func applyRestoredAudioIfNeeded(", 1)[1].split("guard restoreAudio", 1)[0]
+        self.assertIn("audio?.isMuted = outputMuted", audio)
+        self.assertIn("if !outputMuted, mediaPlayer.currentAudioTrackIndex >= 0, audio?.isMuted == false", audio)
+        self.assertIn("else if outputMuted, let mediaTime, mediaTime >= 0", audio)
+        self.assertIn("let start = muteSyncStartTime ?? mediaTime", audio)
+        self.assertIn("muteSyncStartTime = start", audio)
+        self.assertIn("if mediaTime - start >= 2 { syncMuteOnAudio = false }", audio)
+        self.assertNotIn("volume", audio)
+        time_changed = bridge.split("func mediaPlayerTimeChanged", 1)[1].split("func mediaPlayerStateChanged", 1)[0]
+        self.assertIn("applyRestoredAudioIfNeeded(mediaTime: raw)", time_changed)
+        self.assertEqual(bridge.count("applyRestoredAudioIfNeeded(mediaTime: raw)"), 1)
+        state_changed = bridge.split("func mediaPlayerStateChanged", 1)[1]
+        for state in (".playing", ".esAdded"):
+            case = state_changed.split(f"case {state}:", 1)[1].split("\n            case ", 1)[0]
+            self.assertIn("applyRestoredAudioIfNeeded()", case)
+
     def test_gate_matches_foreground_and_room_rules(self):
         swift = "import Foundation\n" + gate_source() + "\n" + HARNESS
         with tempfile.TemporaryDirectory(prefix=".test-live-playback-", dir=ROOT) as tmp:

@@ -105,6 +105,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     var outputMuted = false
     /// 后台拆过音频输出后，要等音轨重新加上再取消静音。
     private var restoreAudio = false
+    private var syncMuteOnAudio = false
+    private var muteSyncStartTime: Double?
     private var audioReopenID = 0
     /// SwiftUI 还拿着的渲染层。stop 之后 libvlc 的 nsobject 可能已空，drawable 读出来是 nil。
     weak var boundSurface: UIView?
@@ -119,14 +121,23 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     private var replacementToken = 0
     private var replacement: VLCReplacement?
     private var stopInFlight = false
+    private var releasesInFlight = 0
     #if DEBUG
     var stallSwitching: Bool { replacement != nil || stopInFlight }
+    /// 诊断：还在后台释放的旧播放器只数。
+    var retiringPlayers: Int { releasesInFlight }
+    private static var didAttachLogCounter = false
+    private static var nextLoadID = 0
+    private(set) var loadID = 0
+    var onReplaceMode: ((String) -> Void)?
+    private var pendingLegacyReplaceMode: (token: Int, mode: String)?
     #endif
     private var stopWait: Task<Void, Never>?
     /// 这次换流已经调用 play，但 libVLC 仍可能再报一次旧输入的 stopped。只允许同一 token 再开一次。
     private var replayIfStopped: VLCReplacement?
     /// replace/stop 换代后，已经排队的那一次启动不能再碰播放器。
     private var pendingStartEpoch: Int?
+    var hasPendingStart: Bool { pendingStartEpoch != nil || (pendingURL != nil && pendingAutoplay) }
     /// 当前 play 属于哪一次换流。短视频直接 play 时为空，迟到的 stopped 不会重开它。
     private var pendingOwned: VLCReplacement?
 
@@ -186,6 +197,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         pendingURL = nil
         pendingAutoplay = false
         restoreAudio = false
+        syncMuteOnAudio = false
         audioReopenID &+= 1
         isPlaying = false
         #if DEBUG
@@ -282,13 +294,31 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
             "--avcodec-hw=videotoolbox",       // 强制 avcodec 走硬件加速
             "--network-caching=1500",          // 网络流缓存 1.5s，抗抖动
             "--file-caching=1500",
-            "--clock-jitter=0",                // 关时钟抖动补偿
+            "--clock-jitter=\(clockJitter)",   // 关时钟抖动补偿（Release 固定 0）
             "--clock-synchro=0"
             // ⚠️ 不要加 --no-drop-late-frames / --no-skip-frames：解码一跟不上就死等 → 进度卡住不走。
             // 默认丢帧才能保持进度持续推进。
         ]
         // 刷 8 小时累计 89 套没回收的 VLC 工作线程）。这些选项原来是给每个实例的，现在放进共享实例，效果一样。
-        return VLCMediaPlayer(library: VLCPlayerCensus.library(options))
+        let player = VLCMediaPlayer(library: VLCPlayerCensus.library(options))
+        #if DEBUG
+        // loggers 属于共享的 libVLC，换播放器时沿用已有监听。
+        if !didAttachLogCounter {
+            didAttachLogCounter = true
+            DYVLCLogCounter.attach(to: player)
+        }
+        #endif
+        return player
+    }
+
+    private static var clockJitter: Int {
+        #if DEBUG
+        // Experiment switch for cellular HLS stalls: libVLC's default is 5000.
+        if let value = ProcessInfo.processInfo.environment["DOUDUO_LIVE_CLOCK_JITTER"].flatMap(Int.init), value >= 0 {
+            return value
+        }
+        #endif
+        return 0
     }
 
     /// 设 media 但**不立即 play**——必须等 VLCPlayerSurface 把 drawable 挂上后
@@ -313,8 +343,22 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         media.addOption(":codec=videotoolbox,avcodec")
         media.addOption(":network-caching=\(cachingMs)")
         media.addOption(":live-caching=\(cachingMs)")
+        #if DEBUG
+        // Experiment switches for cellular HLS stalls (adaptive demux only; FLV ignores them).
+        let env = ProcessInfo.processInfo.environment
+        if let delay = env["DOUDUO_LIVE_HLS_LIVEDELAY"].flatMap(Int.init), delay > 0 {
+            media.addOption(":adaptive-livedelay=\(delay)")
+        }
+        if let maxBuffer = env["DOUDUO_LIVE_HLS_MAXBUFFER"].flatMap(Int.init), maxBuffer > 0 {
+            media.addOption(":adaptive-maxbuffer=\(maxBuffer)")
+        }
+        #endif
         // 换视频必须清掉上个流的进度/尺寸，否则单调防抖会把新流前几十秒都吞掉。
         lastReported = 0; seekTarget = nil; current = 0; duration = 0; videoSize = .zero
+        #if DEBUG
+        Self.nextLoadID += 1
+        loadID = Self.nextLoadID
+        #endif
         mediaPlayer.media = media
         pendingURL = url
         pendingAutoplay = autoplay
@@ -368,6 +412,13 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
             #endif
         }
         onMediaAssigned?()
+        #if DEBUG
+        if let pending = pendingLegacyReplaceMode, pending.token == replacementOwner,
+           pending.token == replacementToken {
+            pendingLegacyReplaceMode = nil
+            logReplaceMode(pending.mode, makeMs: 0)
+        }
+        #endif
     }
 
     /// 真正调用 libVLC play 之前才记住这一次换流。先换代，装媒体时已经排队的 stopped 不能用掉这一次重开。
@@ -389,10 +440,29 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #endif
     }
 
-    /// 换成新的直播媒体。正在拆旧流时只记住这一次请求，等状态落到 stopped/error 再 play。
+    /// 换成新的直播媒体。旧播放器仍有媒体时，优先在独立实例上启动。
     func replace(url: URL, headers: [String: String] = [:], cachingMs: Int32 = 1500) {
         if handoffInFlight || interruptionRebuild { return }
         replacementToken += 1
+        #if DEBUG
+        pendingLegacyReplaceMode = nil
+        #endif
+        if mediaPlayer.media != nil {
+            let active = UIApplication.shared.applicationState == .active
+            #if DEBUG
+            let forceLegacy = ProcessInfo.processInfo.environment["DOUDUO_LIVE_REPLACE_LEGACY"] == "1"
+            #else
+            let forceLegacy = false
+            #endif
+            if active, !forceLegacy, releasesInFlight < 3, VLCPlayerCensus.releaseBacklog < 3 {
+                replaceWithFreshPlayer(url: url, headers: headers, cachingMs: cachingMs)
+                return
+            }
+            #if DEBUG
+            let mode = !active ? "legacy-background" : (forceLegacy ? "legacy" : "legacy-cap")
+            pendingLegacyReplaceMode = (replacementToken, mode)
+            #endif
+        }
         replayIfStopped = nil
         pendingStartEpoch = nil
         pendingOwned = nil
@@ -416,6 +486,93 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         }
         beginStop()
     }
+
+    private func replaceWithFreshPlayer(url: URL, headers: [String: String], cachingMs: Int32) {
+        #if DEBUG
+        let token = replacementToken
+        #endif
+        callbackEpoch.bump()
+        audioReopenID &+= 1
+        stopWait?.cancel()
+        stopWait = nil
+        replacement = nil
+        stopInFlight = false
+        replayIfStopped = nil
+        pendingStartEpoch = nil
+        pendingOwned = nil
+        pendingURL = nil
+        pendingAutoplay = false
+        restoreAudio = false
+        syncMuteOnAudio = true
+        muteSyncStartTime = nil
+        isPlaying = false
+
+        activePlayer.suspendAcceptance()
+        mediaPlayer.delegate = nil
+        mediaPlayer.drawable = nil
+        mediaPlayer.stop() // VLCKit 3.6 hands input teardown to the old player's worker.
+        let release = VLCPlayerRelease()
+        release.player = mediaPlayer
+        mediaPlayer = nil
+        releaseReplacedPlayer(release)
+
+        #if DEBUG
+        let makeStarted = ProcessInfo.processInfo.systemUptime
+        #endif
+        let player = Self.makePlayer()
+        #if DEBUG
+        let makeMs = Int((ProcessInfo.processInfo.systemUptime - makeStarted) * 1000)
+        #endif
+        mediaPlayer = player
+        activePlayer.adopt(player, armStaleLog: true)
+        player.delegate = self
+        player.scaleFactor = 0
+        play(url: url, headers: headers, cachingMs: cachingMs, replacementOwner: nil)
+        #if DEBUG
+        if token == replacementToken { logReplaceMode("fresh", makeMs: makeMs) }
+        #endif
+    }
+
+    private func releaseReplacedPlayer(_ release: VLCPlayerRelease) {
+        releasesInFlight += 1
+        VLCPlayerCensus.releaseStarted()
+        DDAudioSessionGuard.beginRetiredRelease()
+        #if DEBUG
+        let retiredAt = ProcessInfo.processInfo.systemUptime
+        #endif
+        // stop() enqueues the Stopped handler before this timer. The handler enqueues its
+        // idle-timer update on main, so the extra hop runs after both player references drain.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    #if DEBUG
+                    let done = VLCReleaseFlag()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+                        if !done.isSet { ddWrite("DDVLCRELEASE replace stuck>3s") }
+                    }
+                    #endif
+                    release.player = nil
+                    DDAudioSessionGuard.endRetiredRelease()
+                    VLCPlayerCensus.releaseFinished()
+                    #if DEBUG
+                    done.set()
+                    let releaseMs = Int((ProcessInfo.processInfo.systemUptime - retiredAt) * 1000)
+                    ddWrite("DDVLCRELEASE replace done release_ms=\(releaseMs)")
+                    #endif
+                    Task { @MainActor [weak self] in
+                        self?.releasesInFlight -= 1
+                    }
+                }
+            }
+        }
+    }
+
+    #if DEBUG
+    private func logReplaceMode(_ mode: String, makeMs: Int) {
+        ddWrite("DDLIVE_TRACE replace mode=\(mode) releases=\(releasesInFlight) make_ms=\(makeMs)")
+        onReplaceMode?(mode)
+    }
+    #endif
 
     /// 会话拆掉后没有 aout 时，libvlc 会丢掉 `set_mute`，`get_mute` 的 -1 又被报成静音。
     /// 音轨要等这一轮返回后再选回去，输出出现后才写取消静音。
@@ -453,7 +610,19 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     }
 
     /// 只在重新接上音频输出时写。用户静音或已经取消静音后不再碰音量。
-    private func applyRestoredAudioIfNeeded() {
+    private func applyRestoredAudioIfNeeded(mediaTime: Double? = nil) {
+        if syncMuteOnAudio {
+            let audio = mediaPlayer.audio
+            audio?.isMuted = outputMuted
+            if !outputMuted, mediaPlayer.currentAudioTrackIndex >= 0, audio?.isMuted == false {
+                syncMuteOnAudio = false
+            } else if outputMuted, let mediaTime, mediaTime >= 0 {
+                // A missing output can read back as muted. Keep writing through startup.
+                let start = muteSyncStartTime ?? mediaTime
+                muteSyncStartTime = start
+                if mediaTime - start >= 2 { syncMuteOnAudio = false }
+            }
+        }
         guard restoreAudio else { return }
         if outputMuted {
             restoreAudio = false
@@ -674,8 +843,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         Task { @MainActor in
             guard epoch == callbackEpoch.current, activePlayer.accepts(weakSource.object), mediaPlayer.isPlaying else { return }
             publishAcceptedVideoSize(epoch: epoch)
-            applyRestoredAudioIfNeeded()
             let raw = Double(mediaPlayer.time.intValue) / 1000.0
+            applyRestoredAudioIfNeeded(mediaTime: raw)
             let dur = mediaPlayer.media?.length.intValue ?? 0
             if dur > 0 { duration = Double(dur) / 1000.0 }
 

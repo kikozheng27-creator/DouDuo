@@ -14,5 +14,22 @@ app = (root / "DouDuoApp.swift").read_text()
 assert "DDAudioSessionGuard.install()" in app, "启动时要装守卫"
 g = (root / "DDAudioSessionGuard.swift").read_text()
 assert 'NSSelectorFromString("setActive:withOptions:error:")' in g and 'NSSelectorFromString("setActive:error:")' in g
+assert 'let backgroundPlayback = UserDefaults.standard.bool(forKey: "douyin_bg_play_v1")' in g
+assert "allowDepth > 0 || (!foreground && retiredReleases == 0 && !backgroundPlayback)" in g
+assert 'foreground ? "foreground" : (retiredReleases > 0 ? "retired-release" : "background-playback")' in g
+for method, operation in (("beginRetiredRelease", "+="), ("endRetiredRelease", "-=")):
+    body = g.split(f"static func {method}() {{", 1)[1].split("\n    }", 1)[0]
+    assert body.index("lock.lock()") < body.index(f"retiredReleases {operation} 1")
+    assert "defer { lock.unlock() }" in body
+
+bridge = (root / "VLCPlayerBridge.swift").read_text()
+release = bridge.split("private func releaseReplacedPlayer", 1)[1].split("\n    }", 1)[0]
+assert re.search(
+    r"DDAudioSessionGuard\.beginRetiredRelease\(\).*?DispatchQueue\.global\(qos: \.utility\)\.async \{"
+    r".*?release\.player = nil\s+DDAudioSessionGuard\.endRetiredRelease\(\)",
+    release, re.S,
+)
+assert all(bridge.count(f"DDAudioSessionGuard.{method}()") == 1
+           for method in ("beginRetiredRelease", "endRetiredRelease"))
 assert bad == [], "自己关会话没包 allowDeactivate（前台会被守卫拦掉）: " + ", ".join(bad)
 print("ok audio guard")

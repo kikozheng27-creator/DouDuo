@@ -7,7 +7,15 @@ struct DYLiveStream: Hashable {
     let url: URL
     let quality: String
     let isFLV: Bool
-    var cacheMS: Int32 { isFLV ? 800 : 1500 }
+    var cacheMS: Int32 {
+        #if DEBUG
+        // Experiment switch for cellular HLS stalls; Release keeps the fixed values.
+        if !isFLV, let value = ProcessInfo.processInfo.environment["DOUDUO_LIVE_HLS_CACHE"].flatMap(Int32.init), value > 0 {
+            return value
+        }
+        #endif
+        return isFLV ? 800 : 1500
+    }
 }
 
 extension DYLiveRoom {
@@ -643,6 +651,7 @@ final class DYLiveModel: ObservableObject {
         #if DEBUG
         traceVLCPlaying?.cancel()
         traceVLCPlaying = nil
+        c.onReplaceMode = nil
         #endif
         c.onProgress = nil; c.onVideoSize = nil; c.onError = nil; c.onEnd = nil; c.onMediaAssigned = nil
     }
@@ -697,7 +706,7 @@ final class DYLiveModel: ObservableObject {
         if let upgraded, upgraded.matches(room) { activeH264Room = upgraded }
         roomRef = room
         // AVPlayer 接管后 VLC 是停着的，那不是要重开同一间的信号。
-        let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && DYLivePlaybackGate.shouldRestartSameRoom(
+        let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && !vlc.hasPendingStart && DYLivePlaybackGate.shouldRestartSameRoom(
             state: playbackState(), ready: ready, hasMedia: vlc.mediaPlayer.media != nil))
         let applicationActive = UIApplication.shared.applicationState == .active
         if DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), restart {
@@ -1572,6 +1581,13 @@ final class DYLiveModel: ObservableObject {
     /// VLC 已经出画后才在下面静音预备 HLS；HLS 有可显示的首帧才静音试播，真正播起来才接管，否则一直留在 VLC。
     /// 冷启动首帧和预热接手都走这里。回到前台或暂时性失败后也可重新准备。
     private func preparePiPHandoffIfNeeded() {
+        #if DEBUG
+        // Experiment switch: the muted AVPlayer HLS prep shares the cellular link with VLC.
+        if ProcessInfo.processInfo.environment["DOUDUO_LIVE_NO_PIP_PREP"] == "1" {
+            DYLiveTrace.mark("pip-prep-skip", gen: streamGeneration, "experiment=no-pip-prep")
+            return
+        }
+        #endif
         guard pipSession.pictureInPictureController.supported,
               let roomID = loadedRoom, roomID == currentID, roomID == roomRef?.id,
               roomRef?.isAudioOnly != true, !audioInterrupted, !browsing else {
@@ -1901,11 +1917,17 @@ final class DYLiveModel: ObservableObject {
         if sessionOK { sessionReleased = false }
         vlc.outputMuted = DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted)
         let flv = source.isFLV
+        let controller = vlc
         #if DEBUG
         let stallQuality = source.quality
         stallProbe.startSampling()
+        controller.onReplaceMode = { [weak self, weak controller] mode in
+            guard let self, let controller, controller === self.vlc,
+                  self.streamGeneration == generation, self.startedAt == attemptStartedAt,
+                  self.loadedRoom == roomID, self.currentID == roomID, self.roomRef?.id == roomID else { return }
+            self.stallProbe.event("replace", detail: "mode=\(mode)")
+        }
         #endif
-        let controller = vlc
         controller.onMediaAssigned = { [weak self, weak controller] in
             guard let self, let controller, controller === self.vlc,
                   self.streamGeneration == generation, self.startedAt == attemptStartedAt,
@@ -1922,6 +1944,8 @@ final class DYLiveModel: ObservableObject {
         traceGap = nil
         DYLiveTrace.mark("vlc-source", gen: generation, "flv=\(flv) cache=\(source.cacheMS)")
         #endif
+        // 两个 VLC 并用时先回收未接手的预热，给可能的新换流实例腾出解码资源。
+        if vlc.mediaPlayer.media != nil { releaseWarm(reason: "replace") }
         vlc.replace(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
         Self.log("DDLIVEPLAY protocol=\(source.isFLV ? "FLV" : "HLS") q=\(source.quality) cache=\(source.cacheMS) drawable=\(vlc.mediaPlayer.drawable != nil) session=\(sessionOK ? 1 : 0)")
     }
