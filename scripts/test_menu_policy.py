@@ -133,13 +133,24 @@ class MenuPolicyTests(unittest.TestCase):
         self.assertLess(quick.index('"不感兴趣"'), quick.index('"下载"'))
         self.assertNotIn("role: .destructive", quick)
         self.assertEqual(menu.count('"不感兴趣"'), 1)
-        # 表层：倍速 / 静音 / 听书 / 自动连播 + 发弹幕；刷新推荐、弹幕设置、界面都只在设置页
+        # 表层：界面模式（仅推荐）/ 倍速 / 静音 / 听书 / 自动连播 + 发弹幕。
         for token in ('"douyin.quick.speed"', "$muted", "$bgPlay", "$autoNext", '"douyin.quick.autonext"',
                       '"发弹幕"', "dm.showInput = true", "danmakuFocused = true", "moreExtras"):
             self.assertIn(token, menu)
-        for gone in ("DYDanmakuOptions", "$chromeModeRaw", '"刷新推荐"', "界面模式"):
+        for gone in ("DYDanmakuOptions", "$chromeModeRaw", '"刷新推荐"'):
             self.assertNotIn(gone, menu)
         self.assertLess(menu.index('"发弹幕"'), menu.index("moreExtras"))
+
+    def test_chrome_mode_submenu_is_recommend_root_only(self):
+        menu = block(UPSTREAM_PAGE, "private func moreMenu")
+        submenu = block(menu, "if onBack == nil, let chromeModeSelection")
+        self.assertIn('Picker("界面模式", selection: chromeModeSelection)', submenu)
+        self.assertIn("ForEach(DDChromeMode.availableCases)", submenu)
+        self.assertLess(menu.index('"douyin.quick.chromeMode"'), menu.index('"douyin.quick.speed"'))
+        page = block(UPSTREAM_ROOT, "private func page(for item:")
+        self.assertIn("chromeModeSelection: tab == .recommend ? Binding(", page)
+        self.assertIn("set: switchChromeMode) : nil", page)
+        self.assertEqual(FEED.count('"douyin.quick.chromeMode"'), 1)
 
     def test_danmaku_settings_only_in_settings_screen(self):
         self.assertNotIn("struct DYDanmakuOptions", EXTRAS)
@@ -148,7 +159,7 @@ class MenuPolicyTests(unittest.TestCase):
             self.assertIn(token, screen)
 
     def test_settings_paths_and_duration_preferences(self):
-        # 刷新推荐 / 弹幕 / 界面都在设置页。
+        # 「更多」最后一节只有「设置」，点进完整设置页；刷新推荐和弹幕设置在设置页。
         upstream = block(UPSTREAM_ROOT, "private func moreExtrasMenu")
         classic = block(FEED, "    private var moreExtrasMenu: some View")
         for menu in (upstream, classic):

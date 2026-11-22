@@ -1831,8 +1831,14 @@ extension EnvironmentValues {
     @Entry var duoContentInsets = EdgeInsets()
     @Entry var duoVisibleVideo: Binding<DYAweme?> = .constant(nil)
     @Entry var duoCleanScreen = false
+    @Entry var dyUpstreamCleanScreen: Binding<Bool>? = nil
+    @Entry var dyPersonalCleanExit: Binding<Bool>? = nil
 }
 
+private struct DYFeedWorkControlsPreference: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
 
 struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     init(bridge: DouyinBridge, feed: DYFeedModel) {
@@ -1930,6 +1936,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// 本视图在 `douduo.feed` 里的框，用来把窗格坐标换成 overlay 的本地坐标。
     @State private var feedHost = CGRect.zero
     @State private var railInputActive = false
+    @State private var showsPersonalCleanExit = false
+    @State private var hasWorkControls = false
     /// 极简模式：长按模块入口时显示当前视频的作者和标题，松开消失
     private let peek = DDPeekInfo.shared
     /// 播放速度（更多 → 倍速）：全局速度，长按锁定只作用于单条视频，不写这里
@@ -1939,6 +1947,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     private var immersiveOn: Bool {
         DYImmersiveState.shared.on && tab != .live && !(tab == .recommend && current?.live != nil)
+            && (!showsPersonalCleanExit || hasWorkControls)
     }
 
     private var chrome: some View {
@@ -1986,6 +1995,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
         }
+        .onPreferenceChange(DYFeedWorkControlsPreference.self) { hasWorkControls = $0 }
         .onPreferenceChange(DYFeedInputActivePreference.self) { railInputActive = $0 }
         .environment(\.dyRailInputActive, railInputActive)
         .onPreferenceChange(DYTopChromeFrameKey.self) { next in
@@ -2432,6 +2442,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onToast: { showToast($0) }, onComments: { item in
                                  followCommentItem = item; showComments = true
                              })
+                    .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
             } else {
                 recommendArea
             }
@@ -2594,8 +2605,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// The selector and current video actions share the same outer-column geometry.
     /// Empty and live pages reserve the same slots, so changing modules never moves the selector.
     private func rootActionRail(_ entry: DYFeedRailEntry?, selector: Bool) -> some View {
-        let groupHeight = 3 * CGFloat(50) + 44 + 3 * theme.media.actionItemSpacing + 16
-        let railHeight = 50 + theme.media.actionGroupSpacing + groupHeight + theme.media.actionGroupSpacing + 50
+        let groupHeight = 3 * CGFloat(50) + 2 * DDRailMetrics.iconRowHeight
+            + 4 * theme.media.actionItemSpacing + 16
+        let railHeight = 2 * (DDRailMetrics.entryDiameter + theme.media.actionGroupSpacing) + groupHeight
         return DYAdaptiveActionRail { edge in
             // Read the current container's inset before expanding into the outer column.
             // A size class does not describe the width of the system's vertical bar.
@@ -2613,7 +2625,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                     .allowsHitTesting(!immersiveOn)
                                     .accessibilityHidden(immersiveOn)
                             } else {
-                                Color.clear.frame(height: 50).allowsHitTesting(false)
+                                Color.clear.frame(height: DDRailMetrics.entryDiameter).allowsHitTesting(false)
                             }
                             if let entry {
                                 entry.actions.id("\(entry.tab)-\(entry.id)")
@@ -2891,13 +2903,26 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            onToast: { showToast($0) },
                            onDislike: { dislike(item.id) },
                            moreExtras: extras,
-                           onEnded: { playNext(after: item.id) })
+                           onEnded: { playNext(after: item.id) },
+                           chromeModeSelection: tab == .recommend ? Binding(
+                               get: { chromeModeRaw }, set: switchChromeMode) : nil)
+            .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+    }
+
+    private func switchChromeMode(_ rawValue: String) {
+        guard tab == .recommend, rawValue != chromeModeRaw,
+              let mode = DDChromeMode(rawValue: rawValue), DDChromeMode.availableCases.contains(mode) else { return }
+        if mode == .duoClassic {
+            saveSession()
+            UserDefaults.standard.set(DYMainTab.home.rawValue, forKey: DYMainTab.storageKey)
+        }
+        chromeModeRaw = mode.rawValue
     }
 
     private func rateTitle(_ r: Double) -> String { r == 1 ? "正常速度" : String(format: "%g 倍速", r) }
 
-    /// 「更多」最后一节：设置（点进完整设置页）。刷新推荐 / 弹幕 / 界面都在设置页里。
+    /// 「更多」最后一节：设置（点进完整设置页）。
     @ViewBuilder
     private func moreExtrasMenu(_ item: DYAweme) -> some View {
         Section { DYSettingsButton() }
@@ -2941,6 +2966,7 @@ private struct DDRailProgressRing: View {
 
 enum DDRailMetrics {
     static let entryDiameter: CGFloat = DYRailCapsule.width
+    static let iconRowHeight: CGFloat = 36
 }
 
 /// 按住 ≥ threshold 秒算「长按」，抬手前一直保持；不满 threshold 抬手算「单击」。
@@ -3010,8 +3036,8 @@ enum DDChromeMode: String, CaseIterable, Identifiable {
     }
     var usesRail: Bool { self == .rail || self == .minimal }
     static var availableCases: [Self] {
-        if #available(iOS 27.1, *) { return allCases }
-        return [.classic, .rail, .minimal]
+        if #available(iOS 27.1, *) { return [.classic, .rail, .duoClassic] }
+        return [.classic, .rail]
     }
     var hidesInfo: Bool { self == .minimal }
 }
@@ -3131,6 +3157,7 @@ struct DYVideoPage: View {
     var onNavigateLeft: (() -> Void)? = nil
     var onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
+    let chromeModeSelection: Binding<String>?
     init(item: DYAweme, isCurrent: Bool, insets: EdgeInsets, resume: Double?, liked: Bool, collected: Bool,
          onLike: @escaping () -> Void, onCollect: @escaping () -> Void, onDoubleTap: @escaping () -> Void,
          onComments: @escaping () -> Void, onSearch: @escaping () -> Void = {}, onAuthor: @escaping () -> Void, onSavePosition: @escaping (Double) -> Void,
@@ -3139,7 +3166,8 @@ struct DYVideoPage: View {
          onEnded: (() -> Void)? = nil,
          onShowFollowing: (() -> Void)? = nil, onNavigateLeft: (() -> Void)? = nil, onBack: (() -> Void)? = nil,
          onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil,
-         onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil) {
+         onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil,
+         chromeModeSelection: Binding<String>? = nil) {
         self.item = item; self.isCurrent = isCurrent; self.insets = insets; self.resume = resume
         self.liked = liked; self.collected = collected
         self.onLike = onLike; self.onCollect = onCollect; self.onDoubleTap = onDoubleTap
@@ -3152,6 +3180,7 @@ struct DYVideoPage: View {
         self.onSearch = onSearch; self.moreExtras = moreExtras; self.onBack = onBack
         self.onChannelDrag = onChannelDrag
         self.onChannelDragEnd = onChannelDragEnd
+        self.chromeModeSelection = chromeModeSelection
     }
 
     var body: some View {
@@ -3168,7 +3197,8 @@ struct DYVideoPage: View {
                     liked: liked, collected: collected, onLike: onLike, onCollect: onCollect,
                     onDoubleTap: onDoubleTap, onComments: onComments, onSearch: onSearch, onAuthor: onAuthor,
                     onSavePosition: onSavePosition, preloader: preloader, bridge: bridge, onToast: onToast,
-                    onDislike: onDislike, moreExtras: moreExtras, onEnded: onEnded, onBack: onBack ?? standaloneBack)
+                    onDislike: onDislike, moreExtras: moreExtras, onEnded: onEnded, onBack: onBack ?? standaloneBack,
+                    chromeModeSelection: chromeModeSelection)
             }
         }
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
@@ -4168,7 +4198,6 @@ struct DYUpstreamVideoPage: View {
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
     @Environment(\.horizontalSizeClass) private var hSize
-    private var railWidth: CGFloat { hSize == .compact ? 50 : 54 }
     private var actionColumnWidth: CGFloat { 54 }
     private var chromeSidePadding: CGFloat { 12 }
     // Full-bleed ancestors may report zero safe-area insets. Read the app's
@@ -4178,6 +4207,15 @@ struct DYUpstreamVideoPage: View {
         return max(insets.trailing, windowInset)
     }
     @Environment(\.dyCommentsOpen) private var commentsOpen
+    @Environment(\.duoCleanScreen) private var standaloneCleanScreen
+    @Environment(\.dyUpstreamCleanScreen) private var cleanScreenSelection
+    @Environment(\.dyPersonalCleanExit) private var personalCleanExit
+    private var cleanScreen: Bool { immersed || standaloneCleanScreen }
+    private var hasCleanControl: Bool { onBack == nil || cleanScreenSelection != nil }
+    private var showsCleanExitInCapsule: Bool {
+        cleanScreen && !showsOnlyBack && (onBack != nil || personalCleanExit?.wrappedValue == true)
+    }
+    private var showsOnlyBack: Bool { cleanScreen && commentsOpen && onBack != nil }
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     let item: DYAweme
@@ -4203,6 +4241,7 @@ struct DYUpstreamVideoPage: View {
     /// 播完切下一条（「自动连播」打开才生效）
     var onEnded: (() -> Void)? = nil
     var onBack: (() -> Void)? = nil
+    let chromeModeSelection: Binding<String>?
     @AppStorage("douyin_autoplay_v1") private var autoNext = false
     @AppStorage("douyin_muted_v1") private var muted = false
     @AppStorage("douyin_bg_play_v1") private var bgPlay = false
@@ -4227,7 +4266,8 @@ struct DYUpstreamVideoPage: View {
          onComments: @escaping () -> Void, onSearch: @escaping () -> Void, onAuthor: @escaping () -> Void, onSavePosition: @escaping (Double) -> Void,
          preloader: DYPreloader, bridge: DouyinBridge? = nil, onToast: ((String) -> Void)? = nil,
          onDislike: (() -> Void)? = nil, moreExtras: AnyView = AnyView(EmptyView()),
-         onEnded: (() -> Void)? = nil, onBack: (() -> Void)? = nil) {
+         onEnded: (() -> Void)? = nil, onBack: (() -> Void)? = nil,
+         chromeModeSelection: Binding<String>? = nil) {
         self.item = item; self.isCurrent = isCurrent; self.insets = insets; self.resume = resume
         self.liked = liked; self.collected = collected
         self.onLike = onLike; self.onCollect = onCollect; self.onDoubleTap = onDoubleTap
@@ -4237,6 +4277,7 @@ struct DYUpstreamVideoPage: View {
         self.moreExtras = moreExtras
         self.onEnded = onEnded
         self.onBack = onBack
+        self.chromeModeSelection = chromeModeSelection
     }
 
     var body: some View {
@@ -4272,7 +4313,7 @@ struct DYUpstreamVideoPage: View {
                                     headEndSeconds: nil,
                                     continuationURL: nil,
                                     boost: boost)
-                    .environment(\.duoCleanScreen, immersed)
+                    .environment(\.duoCleanScreen, cleanScreen)
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
@@ -4281,6 +4322,7 @@ struct DYUpstreamVideoPage: View {
                                musicURL: item.musicURL.flatMap(URL.init(string:)),
                                isActive: isCurrent,
                                muted: muted,
+                               hidesIndex: cleanScreen,
                                onDoubleTap: {
                                    onDoubleTap()
                                    heart = true
@@ -4288,7 +4330,7 @@ struct DYUpstreamVideoPage: View {
                                })
             }
 
-            if heart {
+            if heart && !cleanScreen {
                 Image(systemName: "heart.fill")
                     .font(.system(size: theme.typography.pointSize(.splash)))
                     .scaleEffect(1.7)
@@ -4298,14 +4340,14 @@ struct DYUpstreamVideoPage: View {
                     .allowsHitTesting(false)
             }
 
-            if commentsOpen {
+            if commentsOpen && !showsOnlyBack {
                 // 评论打开：视频上的按钮 / 信息全部收起，评论在最顶层
             } else if chromeMode.usesRail {
                 // 简洁 / 极简：整组按钮跟着系统侧栏边缘走
                 DYAdaptiveActionRail { edge in
                     HStack(alignment: .bottom, spacing: 12) {
                         if edge == .leading { actionRail(fg, edge: edge) }
-                        if !immersed, !chromeMode.hidesInfo || (isCurrent && peek.on) { info(fg).transition(.opacity) }
+                        if !cleanScreen, !chromeMode.hidesInfo || (isCurrent && peek.on) { info(fg).transition(.opacity) }
                         Spacer(minLength: 0)
                         if edge == .trailing { actionRail(fg, edge: edge) }
                     }
@@ -4318,7 +4360,7 @@ struct DYUpstreamVideoPage: View {
                 .animation(.easeOut(duration: 0.15), value: boost.boosting)
             } else {
                 HStack(alignment: .bottom, spacing: 12) {
-                    info(fg).opacity(immersed ? 0 : 1).allowsHitTesting(!immersed)
+                    info(fg).hiddenWhenClean(cleanScreen)
                     Spacer(minLength: 0)
                     actions(fg)
                         .offset(x: DYDuoMetrics.actionRailHorizontalOffset(
@@ -4336,18 +4378,22 @@ struct DYUpstreamVideoPage: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if dm.showInput, rootRailTab == nil || onBack != nil {
+            if !cleanScreen, dm.showInput, rootRailTab == nil || onBack != nil {
                 DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 12) + 6)
             }
         }
-        .preference(key: DYFeedInputActivePreference.self, value: isCurrent && dm.showInput)
+        .preference(key: DYFeedInputActivePreference.self, value: isCurrent && !cleanScreen && dm.showInput)
+        .preference(key: DYFeedWorkControlsPreference.self, value: isCurrent && onBack == nil)
         .preference(key: DYFeedComposerPreference.self, value: composerEntry)
         .preference(key: DYFeedRailPreference.self, value: railEntry(fg))
         .preference(key: DYTouchpadActionsKey.self, value: isCurrent && onBack == nil ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg))) : nil)
         .animation(.snappy, value: heart)
         .onChange(of: isCurrent) { _, c in
-            if !c { dm.showInput = false }
+            if !c { closeDanmakuInput() }
             if c, onBack == nil { DYBoostRouter.shared.adopt(boost) }
+        }
+        .onChange(of: cleanScreen) { _, clean in
+            if clean { closeDanmakuInput() }
         }
         .onAppear { if isCurrent, onBack == nil { DYBoostRouter.shared.adopt(boost) } }
         // 弹幕：轮到这条时才拉（一次拉整条视频的）——共用 DYDanmakuModel
@@ -4358,8 +4404,13 @@ struct DYUpstreamVideoPage: View {
         Task { if await dm.send(item, bridge: bridge, onToast: onToast) { danmakuFocused = false } }
     }
 
+    private func closeDanmakuInput() {
+        dm.showInput = false
+        danmakuFocused = false
+    }
+
     private var composerEntry: [DYFeedComposerEntry] {
-        guard isCurrent, dm.showInput, onBack == nil, let rootRailTab else { return [] }
+        guard isCurrent, !cleanScreen, dm.showInput, onBack == nil, let rootRailTab else { return [] }
         return [DYFeedComposerEntry(id: item.id, tab: rootRailTab,
                                    content: AnyView(DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, 8)))]
     }
@@ -4477,7 +4528,7 @@ struct DYUpstreamVideoPage: View {
                     }
                     .buttonStyle(.plain)
                     .ddMediaGlassCircle()   // 亮色模式下视频上的玻璃控件仍保持暗色
-                    if chromeMode.usesRail && !usesOfflineFile {
+                    if chromeMode.usesRail && !usesOfflineFile && !cleanScreen {
                         DDRailProgressRing(show: isCurrent, fg: fg)
                     }
                 }
@@ -4487,13 +4538,17 @@ struct DYUpstreamVideoPage: View {
                 .accessibilityIdentifier(backIdentifier)
             }
             DYRailCapsule(slots: railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost)
-                .opacity(immersed ? 0 : 1)
-                .allowsHitTesting(!immersed)
-                .accessibilityHidden(immersed)
-            if immersed {
-                DYImmersiveExitButton(tint: fg) { withAnimation(.easeOut(duration: 0.2)) { immersive.on = false } }
+                .hiddenWhenClean(cleanScreen)
+                .overlay(alignment: .bottom) {
+                    if showsCleanExitInCapsule {
+                        cleanExitButton(fg)
+                            .padding(.bottom, 8)
+                    }
+                }
+            if immersed && !showsCleanExitInCapsule {
+                DYImmersiveExitButton(tint: fg) { setCleanScreen(false, fromCapsule: false) }
             } else {
-                moreMenu(fg)
+                moreMenu(fg).hiddenWhenClean(cleanScreen)
             }
         }
         .themeShadow(.mediaLabel)
@@ -4511,12 +4566,46 @@ struct DYUpstreamVideoPage: View {
         if item.images.isEmpty {
             out.append(DYRailSlot.fit(fill: autoFit, tint: fg) { autoFit.toggle(); onToast?(autoFit ? "铺满：开" : "完整画面") })
         }
+        if hasCleanControl {
+            out.append(DYRailSlot(id: "douyin.cleanScreen", icon: "eye.slash", tint: fg, label: "清屏") {
+                setCleanScreen(true, fromCapsule: true)
+            })
+        }
         return out
+    }
+
+    private func cleanExitButton(_ fg: Color) -> some View {
+        Button {
+            if !boost.blocksTap { setCleanScreen(false, fromCapsule: true) }
+        } label: {
+            Image(systemName: "eye")
+                .font(.title3)
+                .foregroundStyle(fg)
+                .frame(width: DYRailCapsule.width, height: DDRailMetrics.iconRowHeight)
+                .contentShape(Rectangle())
+                .ddMediaGlassCapsule()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("退出清屏")
+        .accessibilityIdentifier("douyin.cleanScreen")
+        .modifier(DYHoldBoost(control: boost))
+    }
+
+    private func setCleanScreen(_ enabled: Bool, fromCapsule: Bool) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            if let cleanScreenSelection {
+                cleanScreenSelection.wrappedValue = enabled
+            } else {
+                // 「更多」仍用上游暂停后显现的退出键。右侧清屏键在原处退出。
+                personalCleanExit?.wrappedValue = enabled && fromCapsule
+                immersive.on = enabled
+            }
+        }
     }
 
     private func rateTitle(_ r: Double) -> String { r == 1 ? "正常速度" : String(format: "%g 倍速", r) }
 
-    /// 「更多」：转发 / 不感兴趣 / 下载 → 铺满宽度 / 倍速 / 静音 / 听书 / 自动连播 → 发弹幕 → 设置。
+    /// 「更多」：转发 / 不感兴趣 / 下载 → 铺满宽度 / 界面模式 / 倍速 / 静音 / 听书 / 自动连播 → 发弹幕 → 设置。
     @ViewBuilder
     private func moreMenu(_ fg: Color) -> some View {
         Menu {
@@ -4541,13 +4630,25 @@ struct DYUpstreamVideoPage: View {
                 .disabled(saving)
                 .accessibilityIdentifier("douyin.save")
             }
-            // 表层：铺满宽度 / 倍速 / 静音 / 听书 / 自动连播。其余全局偏好都在设置页，不重复。
+            // 表层：铺满宽度 / 界面模式 / 倍速 / 静音 / 听书 / 自动连播。
             Section {
                 if item.images.isEmpty, DYVideoFit.showsLabeledControl(on: .upstreamMore) {
                     Toggle(isOn: $autoFit) {
                         Label(DYVideoFit.title, systemImage: "arrow.up.left.and.arrow.down.right")
                     }
                     .accessibilityIdentifier(DYVideoFit.moreIdentifier)
+                }
+                if onBack == nil, let chromeModeSelection {
+                    Menu {
+                        Picker("界面模式", selection: chromeModeSelection) {
+                            ForEach(DDChromeMode.availableCases) { mode in
+                                Label(mode.title, systemImage: mode.symbol).tag(mode.rawValue)
+                            }
+                        }
+                    } label: {
+                        Label("界面模式 · \(chromeMode.title)", systemImage: chromeMode.symbol)
+                    }
+                    .accessibilityIdentifier("douyin.quick.chromeMode")
                 }
                 Menu {
                     Picker("倍速", selection: Binding(
@@ -4572,7 +4673,7 @@ struct DYUpstreamVideoPage: View {
             }
             if onBack == nil {
                 Button("沉浸模式", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    withAnimation(.easeOut(duration: 0.2)) { immersive.on = true }
+                    setCleanScreen(true, fromCapsule: false)
                 }
                 .accessibilityIdentifier("douyin.immersive")
             }
@@ -4595,6 +4696,14 @@ struct DYUpstreamVideoPage: View {
                                         onVisibilityChanged: { shareCoversOfflineVideo = usesOfflineFile && $0 }))
     }
 
+}
+
+private extension View {
+    func hiddenWhenClean(_ hidden: Bool) -> some View {
+        opacity(hidden ? 0 : 1)
+            .allowsHitTesting(!hidden)
+            .accessibilityHidden(hidden)
+    }
 }
 
 @available(iOS 27.1, *)

@@ -649,7 +649,7 @@ final class DouDuoUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["DOUDUO_HASHTAG_FIXTURE"] = "1"
-        app.launchArguments += ["-douyin_chrome_mode_v1", "minimal"]
+        app.launchEnvironment["DOUDUO_CHROME_MODE"] = "rail"
         app.launch()
         let more = app.buttons["douyin.more"].firstMatch
         XCTAssertTrue(more.waitForExistence(timeout: 20))
@@ -923,7 +923,7 @@ final class DouDuoUITests: XCTestCase {
         result.tap()
         let back = app.buttons["douyin.list.back"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10))
-        // 简洁/极简模式：作者是左下的「@名字」（douyin.author）；经典模式：系统栏头像（douyin.author.avatar）
+        // 简洁模式：作者是左下的「@名字」（douyin.author）；经典模式：系统栏头像（douyin.author.avatar）
         let avatar = app.buttons["douyin.author"].firstMatch
         XCTAssertTrue(avatar.waitForExistence(timeout: 10))
         avatar.tap()
@@ -932,8 +932,8 @@ final class DouDuoUITests: XCTestCase {
         attach(app, "search-result-author-direct")
     }
 
-    /// 极简模式暂停后，点模块入口让左下角作者出来，再单击作者要直接进作者页（不能要双击）。
-    func testMinimalPausedAuthorSingleTap() throws {
+    /// 旧极简配置迁移到简洁后，暂停并单击作者要直接进作者页。
+    func testMigratedMinimalPausedAuthorSingleTap() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["DOUDUO_CHROME_MODE"] = "minimal"
@@ -951,20 +951,11 @@ final class DouDuoUITests: XCTestCase {
         let playback = app.staticTexts["douyin.video.playback"].firstMatch
         XCTAssertTrue(waitUntil(timeout: 5) { playback.label == "paused" }, "先暂停")
         let author = app.buttons["douyin.author"].firstMatch
-        XCTAssertFalse(author.exists, "极简模式平时不显示作者")
-        module.tap()
-        XCTAssertTrue(author.waitForExistence(timeout: 3), "点开模块入口后左下角显示作者")
-        attach(app, "b45-minimal-menu-open")
-        // 菜单开着时，第一下会被系统拿去关菜单；作者区必须留着，紧接着点作者就能进作者页
-        //（原来菜单一收作者区立刻消失，第二下落到视频上变成暂停/播放）
+        XCTAssertTrue(author.waitForExistence(timeout: 3), "旧极简配置应迁移为简洁并显示作者")
         author.tap()
         let panel = app.descendants(matching: .any).matching(identifier: "douyin.author.panel").firstMatch
-        if !panel.waitForExistence(timeout: 1.5) {
-            XCTAssertTrue(author.exists && author.isHittable, "菜单收起后作者区要留着，能接着点")
-            author.tap()
-        }
         XCTAssertTrue(panel.waitForExistence(timeout: 5), "点作者要打开作者页")
-        attach(app, "b45-minimal-author-opened")
+        attach(app, "migrated-minimal-author-opened")
     }
 
     /// 播到一半拖进度条快进，播完必须照样切下一条。
@@ -1719,7 +1710,7 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 简洁 / 极简：信息页 → 右侧栏「我的」→「去登录」要打开网页
+    /// 简洁：信息页 → 右侧栏「我的」→「去登录」要打开网页
     func testMessagesMineLoginOpensWeb() throws {
         continueAfterFailure = false
         let mode = ProcessInfo.processInfo.environment["DD_ONLY_MODE"] ?? "rail"
@@ -1760,7 +1751,7 @@ final class DouDuoUITests: XCTestCase {
                 app.buttons["我的"].firstMatch.tap()
             case "classic":
                 XCTAssertTrue(app.buttons["douyin.mine.top"].firstMatch.waitForExistence(timeout: 30)); app.buttons["douyin.mine.top"].firstMatch.tap()
-            default:   // 简洁 / 极简：模块菜单 →「我的」
+            default:   // 简洁：模块菜单 →「我的」
                 let menu = app.buttons["douyin.module.menu"].firstMatch
                 XCTAssertTrue(menu.waitForExistence(timeout: 30), "\(mode): 没有模块菜单"); menu.tap()
                 let mine = app.buttons["douyin.module.mine"].firstMatch
@@ -1904,7 +1895,7 @@ final class DouDuoUITests: XCTestCase {
         attach(app, "accounts-removed")
     }
 
-    /// 简洁 / 极简「我的」：右侧栏只有 返回 / 账号 / 信息 / 我的，不显示 互动 粉丝 系统 陌生人；「账号」不跟返回键重叠
+    /// 简洁「我的」：右侧栏只有 返回 / 账号 / 信息 / 我的，不显示 互动 粉丝 系统 陌生人；「账号」不跟返回键重叠
     /// 剪贴板里有抖音分享（长链接 / 抖音口令短链）：回到 App 直接打开那条视频
     func testShareLinkOpensVideo() throws {
         continueAfterFailure = false
@@ -2059,7 +2050,7 @@ final class DouDuoUITests: XCTestCase {
                                     "-douduo_dismissed_update_v1", "9.9.9"]
             app.launch()
             XCTAssertTrue(wait(label: "7678628867820506406", on: app.staticTexts["douyin.currentID"].firstMatch, timeout: 60), mode)
-            // 经典：长按视频出面板；默认 / 简洁 / 极简：视频的「更多」菜单
+            // 经典：长按视频出面板；默认 / 简洁：视频的「更多」菜单
             if mode == "duoClassic" {
                 app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.45)).press(forDuration: 0.9)
             } else {
@@ -2073,15 +2064,15 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 「我的」等列表播放页：外屏横屏视频上移 / 内屏右侧 / 半折常驻，四种界面与推荐页同一套
+    /// 「我的」等列表播放页：外屏横屏视频上移 / 内屏右侧 / 半折常驻，各界面与推荐页同一套
     func testListPlayerCommentsMatchFeedInEveryMode() throws {
         continueAfterFailure = false
-        let modes = ProcessInfo.processInfo.environment["DD_ONLY_MODE"].map { [$0] } ?? ["rail", "classic", "minimal", "duoClassic"]
+        let modes = ProcessInfo.processInfo.environment["DD_ONLY_MODE"].map { [$0] } ?? ["rail", "classic", "duoClassic"]
         for mode in modes {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_COMMENT_ENTRY"] = "mine"
-            if mode == "rail" || mode == "minimal" { app.launchEnvironment["DOUDUO_OPEN"] = "mine" }
+            if mode == "rail" { app.launchEnvironment["DOUDUO_OPEN"] = "mine" }
             app.launchEnvironment["DOUDUO_VIDEO_ID"] = "7707707401935336335"   // 1920x1080 横屏视频
             app.launchArguments += ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO", "-duoduomain_tab_v1", "首页",
                                     "-douduo_dismissed_update_v1", "9.9.9"]
@@ -2113,10 +2104,10 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 内屏横拿：评论从右侧滑出，右划关闭——四种界面同一套
+    /// 内屏横拿：评论从右侧滑出，右划关闭——各界面同一套
     func testInnerSideCommentsSwipeRightToCloseInEveryMode() throws {
         continueAfterFailure = false
-        for mode in ["duoClassic", "rail", "classic", "minimal"] {
+        for mode in ["duoClassic", "rail", "classic"] {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_VIDEO_ID"] = "7678628867820506406"
@@ -2140,10 +2131,10 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 半折评论常驻：四种界面同一套
+    /// 半折评论常驻：各界面同一套
     func testPhysicalHalfFoldCommentsHideSidebar() throws {
         continueAfterFailure = false
-        for mode in ["duoClassic", "rail", "classic", "minimal"] {
+        for mode in ["duoClassic", "rail", "classic"] {
             let app = launchOnlineRegression(mode: mode)
             XCTAssertTrue(app.scrollViews["douyin.comments.list"].firstMatch.waitForExistence(timeout: 15), "\(mode) 实际半折自动显示评论")
             pauseRegressionVideo(app)
@@ -3662,7 +3653,7 @@ final class DouDuoUITests: XCTestCase {
         attach(app, "rail-aligned")
     }
 
-    /// 三档界面模式：默认=顶部页签+原右侧栏；简洁=侧边功能栏；极简=简洁且隐藏作者标题。
+    /// 界面模式：默认使用顶部页签，简洁使用侧边功能栏，经典使用系统竖栏。
     /// 注意：不能用 -key value 启动参数——它是只读的参数域，会盖住运行时在「更多」里的修改。
     /// 改用 DOUDUO_CHROME_MODE 环境变量，只在首次启动时写入存储。
     private func launchChrome(_ mode: String) -> XCUIApplication {
@@ -3700,19 +3691,11 @@ final class DouDuoUITests: XCTestCase {
         XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 10) || app.searchFields.firstMatch.waitForExistence(timeout: 5), "点搜索应打开搜索页")
     }
 
-    func testChromeModeMinimalHidesAuthorAndTitle() throws {
-        let app = launchChrome("minimal")
-        XCTAssertTrue(app.buttons["douyin.module.menu"].waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons.matching(identifier: "douyin.author").allElementsBoundByIndex.contains { $0.isHittable }, "极简模式应隐藏作者")
-        XCTAssertFalse(app.staticTexts.matching(identifier: "douyin.video.metadata").allElementsBoundByIndex.contains { $0.isHittable }, "极简模式应隐藏标题信息")
-        attach(app, "chrome-minimal")
-    }
-
-    /// 点已选中的「推荐」= 刷新推荐，四种界面都一样（docs/ui-modes.md）。
+    /// 点已选中的「推荐」= 刷新推荐，各界面模式都一样（docs/ui-modes.md）。
     /// 离线数据刷不到新视频，这里只验证「点了确实触发刷新」：入口的 value 会短暂变成「正在刷新」。
     func testTapSelectedRecommendRefreshesInEveryMode() throws {
         continueAfterFailure = false
-        for mode in ["classic", "rail", "minimal", "duoClassic"] {
+        for mode in ["classic", "rail", "duoClassic"] {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_HASHTAG_FIXTURE"] = "1"
@@ -3723,7 +3706,7 @@ final class DouDuoUITests: XCTestCase {
             let current = app.staticTexts["douyin.currentID"].firstMatch
             XCTAssertTrue(wait(label: "hashtag-cat", on: current, timeout: 20), "\(mode): 首屏没出来")
             let entry: XCUIElement
-            if mode == "rail" || mode == "minimal" {
+            if mode == "rail" {
                 let menu = app.buttons["douyin.module.menu"].firstMatch
                 XCTAssertTrue(menu.waitForExistence(timeout: 10), "\(mode): 没有模块入口")
                 menu.tap()
@@ -3741,10 +3724,10 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 外屏横屏视频打开评论：四种界面都把视频移到评论上方
+    /// 外屏横屏视频打开评论：各界面都把视频移到评论上方
     func testOuterLandscapeVideoLiftsAboveCommentsInEveryMode() throws {
         continueAfterFailure = false
-        for mode in ["rail", "classic", "minimal", "duoClassic"] {
+        for mode in ["rail", "classic", "duoClassic"] {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_VIDEO_ID"] = "7707707401935336335"   // 1920x1080 横屏视频
@@ -3772,10 +3755,10 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 评论四种界面统一用经典那套（DYCommentStage）：点评论按钮，评论列表出来、输入框可点、菜单全部收起。
+    /// 评论各界面统一用经典那套（DYCommentStage）：点评论按钮，评论列表出来、输入框可点、菜单全部收起。
     func testCommentsOpenInEveryMode() throws {
         continueAfterFailure = false
-        for mode in ["rail", "classic", "minimal", "duoClassic"] {
+        for mode in ["rail", "classic", "duoClassic"] {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_HASHTAG_FIXTURE"] = "1"
@@ -3800,7 +3783,7 @@ final class DouDuoUITests: XCTestCase {
 
     func testCrossLayoutCommentsCloseInEveryMode() throws {
         continueAfterFailure = false
-        for mode in ["classic", "rail", "minimal", "duoClassic"] {
+        for mode in ["classic", "rail", "duoClassic"] {
             let app = crossLayoutFixture(mode)
             app.launch()
             defer { app.terminate() }
@@ -3863,12 +3846,12 @@ final class DouDuoUITests: XCTestCase {
         continueAfterFailure = false
         let closeOnly = ProcessInfo.processInfo.environment["DD_CLOSE_ONLY"] == "1"
         if closeOnly { XCUIDevice.shared.orientation = .landscapeLeft }
-        let modes = ProcessInfo.processInfo.environment["DD_ONLY_MODE"].map { [$0] } ?? ["classic", "rail", "minimal", "duoClassic"]
+        let modes = ProcessInfo.processInfo.environment["DD_ONLY_MODE"].map { [$0] } ?? ["classic", "rail", "duoClassic"]
         for mode in modes {
             let app = XCUIApplication()
             app.launchEnvironment["DOUDUO_CHROME_MODE"] = mode
             app.launchEnvironment["DOUDUO_COMMENT_ENTRY"] = "mine"
-            if mode == "rail" || mode == "minimal" { app.launchEnvironment["DOUDUO_OPEN"] = "mine" }
+            if mode == "rail" { app.launchEnvironment["DOUDUO_OPEN"] = "mine" }
             app.launchEnvironment["DOUDUO_VIDEO_ID"] = "7678628867820506406"
             // 上一轮停在「我的」会被记住，固定从首页起
             app.launchArguments += ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO", "-duoduomain_tab_v1", "首页"]
@@ -3880,7 +3863,7 @@ final class DouDuoUITests: XCTestCase {
                 app.buttons["我的"].firstMatch.tap()
             } else if mode == "classic" {
                 app.buttons["douyin.mine.top"].firstMatch.tap()
-            }   // 简洁 / 极简：启动时 DOUDUO_OPEN=mine 直接打开「我的」
+            }   // 简洁：启动时 DOUDUO_OPEN=mine 直接打开「我的」
             XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "douyin.list.player").firstMatch.waitForExistence(timeout: 30))
             let comment = app.buttons.matching(identifier: "douyin.comments").allElementsBoundByIndex.first { $0.isHittable }
             XCTAssertNotNil(comment)
@@ -3910,7 +3893,7 @@ final class DouDuoUITests: XCTestCase {
             XCTAssertTrue(list.waitForExistence(timeout: 10))
             if !closeOnly {
                 XCTAssertTrue(related.waitForExistence(timeout: 20))
-                // 评论面板四种界面统一经典样式：相关搜索在评论列表上方
+                // 评论面板各界面统一经典样式：相关搜索在评论列表上方
                 XCTAssertLessThanOrEqual(related.frame.maxY, list.frame.minY + 2, mode + " 相关搜索应在评论上方")
                 if app.windows.firstMatch.frame.width < 700 {
                     XCTAssertEqual(list.frame.maxX, app.windows.firstMatch.frame.maxX, accuracy: 2, mode + " 评论右边不应留空")
@@ -3982,7 +3965,7 @@ final class DouDuoUITests: XCTestCase {
 
     func testCommentPresentationIsUnifiedAcrossLayouts() throws {
         continueAfterFailure = false
-        for mode in ["classic", "rail", "minimal", "duoClassic"] {
+        for mode in ["classic", "rail", "duoClassic"] {
             let app = launchChrome(mode)
             addTeardownBlock { app.terminate() }
             let comments = app.buttons.matching(identifier: "douyin.comments").allElementsBoundByIndex.first { $0.isHittable }
@@ -3995,7 +3978,7 @@ final class DouDuoUITests: XCTestCase {
             XCTAssertTrue(related.waitForExistence(timeout: 20))
             let input = app.descendants(matching: .any).matching(identifier: "douyin.comment.input").firstMatch
             XCTAssertTrue(input.isHittable)
-            // 评论四种界面统一用经典样式
+            // 评论各界面统一用经典样式：
             // 相关搜索在评论列表上方；窄屏贴边占满宽，不在右边留空；打开评论时视频上的按钮收起。
             XCTAssertLessThanOrEqual(related.frame.maxY, list.frame.minY + 2, mode + " 相关搜索应在评论上方（经典样式）")
             if app.windows.firstMatch.frame.width < 700 {
@@ -4008,11 +3991,11 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    func testAllFourChromeModesRoundTrip() throws {
+    func testAllChromeModesRoundTrip() throws {
         continueAfterFailure = false
         let app = launchChrome("classic")
         addTeardownBlock { app.terminate() }
-        for title in ["经典", "简洁", "极简", "默认"] {
+        for title in ["经典", "简洁", "默认"] {
             let more = app.buttons.matching(identifier: "douyin.more").allElementsBoundByIndex.first { $0.isHittable }
             XCTAssertNotNil(more)
             more?.tap()
@@ -4030,7 +4013,7 @@ final class DouDuoUITests: XCTestCase {
             sleep(3)
             if title == "经典" {
                 XCTAssertTrue(app.buttons["douyin.cleanScreen"].waitForExistence(timeout: 8))
-            } else if title == "简洁" || title == "极简" {
+            } else if title == "简洁" {
                 XCTAssertTrue(app.buttons["douyin.module.menu"].waitForExistence(timeout: 8))
             } else {
                 XCTAssertFalse(app.buttons["douyin.module.menu"].exists)
@@ -4040,7 +4023,7 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 切换界面模式（默认 ⇄ 经典 ⇄ 简洁 ⇄ 极简）必须留在同一条视频上：两套根视图共用同一份推荐流。
+    /// 切换界面模式（默认 ⇄ 经典 ⇄ 简洁）必须留在同一条视频上：两套根视图共用同一份推荐流。
     /// 真实推荐流，只读；不点赞不发帖。
     func testChromeModeSwitchKeepsCurrentVideo() throws {
         continueAfterFailure = false
@@ -4065,7 +4048,7 @@ final class DouDuoUITests: XCTestCase {
         sleep(4)
         let pinned = current.label
         print("DDMODE_KEEP start " + pinned)
-        for title in ["经典", "简洁", "经典", "极简", "默认"] {
+        for title in ["经典", "简洁", "经典", "默认"] {
             // 经典布局的「更多」在系统顶栏里，isHittable 报 false 但坐标可点：按元素中心点
             let more = app.buttons.matching(identifier: "douyin.more").allElementsBoundByIndex.first { $0.isHittable }
                 ?? app.buttons["douyin.more"].firstMatch
@@ -4101,18 +4084,18 @@ final class DouDuoUITests: XCTestCase {
         let more = app.buttons.matching(identifier: "douyin.more").allElementsBoundByIndex.filter { $0.isHittable }
         XCTAssertFalse(more.isEmpty)
         more[0].tap()
-        let item = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH '界面'")).firstMatch
+        let item = app.descendants(matching: .any).matching(identifier: "douyin.quick.chromeMode").firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5), "「更多」第一层应有界面模式")
         item.tap()
         XCTAssertTrue(app.buttons["简洁"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["极简"].exists)
+        XCTAssertFalse(app.buttons["极简"].exists)
         attach(app, "chrome-mode-list")
-        app.buttons["极简"].tap()
+        app.buttons["简洁"].tap()
         sleep(3)
         attach(app, "chrome-after-tap")
-        XCTAssertTrue(app.buttons["douyin.module.menu"].waitForExistence(timeout: 8), "切到极简后应出现模块入口")
-        XCTAssertFalse(app.buttons.matching(identifier: "douyin.author").allElementsBoundByIndex.contains { $0.isHittable }, "切到极简后应隐藏作者")
-        attach(app, "chrome-switched-minimal")
+        XCTAssertTrue(app.buttons["douyin.module.menu"].waitForExistence(timeout: 8), "切到简洁后应出现模块入口")
+        XCTAssertTrue(app.buttons.matching(identifier: "douyin.author").allElementsBoundByIndex.contains { $0.isHittable }, "切到简洁后应保留作者")
+        attach(app, "chrome-switched-rail")
     }
 
     func testClassicTopTabsFrame() throws {
@@ -4134,58 +4117,9 @@ final class DouDuoUITests: XCTestCase {
         attach(app, "top-frame")
     }
 
-    /// 极简：底部进度条隐藏，进度画在模块入口外圈；长按入口显示作者标题，松开消失。
-    func testMinimalProgressRingAndPeekInfo() throws {
-        let app = launchChrome("minimal")
-        let menu = app.buttons["douyin.module.menu"].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 10))
-        sleep(6)
-        let ring = app.otherElements["douyin.module.ring"].firstMatch
-        XCTAssertTrue(ring.waitForExistence(timeout: 5), "极简模式应有进度外圈")
-        let v1 = ring.value as? String ?? ""
-        print("DDRING value1=\(v1)")
-        sleep(5)
-        let v2 = ring.value as? String ?? ""
-        print("DDRING value2=\(v2)")
-        XCTAssertNotEqual(v1, v2, "进度外圈应随播放前进")
-        attach(app, "minimal-ring")
-        XCTAssertFalse(app.otherElements["douyin.peek.info"].exists, "平时不显示作者标题")
-        menu.press(forDuration: 1.2)
-        // 按住期间截图不可行（press 是阻塞的），松开后应已消失
-        sleep(1)
-        XCTAssertFalse(app.otherElements["douyin.peek.info"].exists, "松开后作者标题应消失")
-    }
-
-    func testMinimalLongPressShowsInfoWhileHeld() throws {
-        let app = launchChrome("minimal")
-        let menu = app.buttons["douyin.module.menu"].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 10))
-        sleep(4)
-        let c = menu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        // 按住 3 秒；另起一个 DispatchQueue 在按住中途采样
-        var seenDuring = false
-        let exp = expectation(description: "sample")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.8) {
-            seenDuring = app.otherElements["douyin.peek.info"].exists || app.staticTexts["douyin.peek.info"].exists
-            let shot = XCUIScreen.main.screenshot()
-            let att = XCTAttachment(screenshot: shot); att.name = "minimal-peek-held"; att.lifetime = .keepAlways
-            self.add(att)
-            exp.fulfill()
-        }
-        c.press(forDuration: 3.0)
-        wait(for: [exp], timeout: 5)
-        XCTAssertTrue(seenDuring, "按住模块入口时应显示作者标题")
-        attach(app, "minimal-after-peek")
-        sleep(1)
-        XCTAssertFalse(app.otherElements["douyin.peek.info"].exists, "松开后应消失")
-    }
-
-    /// 长按模块入口：按住期间和松手后，系统菜单都不能弹出；单击仍能弹菜单。
-    func testModuleLongPressDoesNotOpenMenuMinimal() throws { try runLongPressNoMenu("minimal") }
-    func testModuleLongPressDoesNotOpenMenuRail() throws { try runLongPressNoMenu("rail") }
-
-    private func runLongPressNoMenu(_ mode: String) throws {
-        let app = launchChrome(mode)
+    /// 长按模块入口期间和松手后都不弹菜单，单击才打开菜单。
+    func testModuleLongPressDoesNotOpenMenuRail() throws {
+        let app = launchChrome("rail")
         let menu = app.buttons["douyin.module.menu"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         sleep(4)
@@ -4214,17 +4148,11 @@ final class DouDuoUITests: XCTestCase {
         let peekAfter = app.buttons["douyin.author"].exists
         print("DDHOLD after: menu=\(menuAfter) peek=\(peekAfter)")
         XCTAssertFalse(samples.contains { $0.contains("menu=true") }, "按住期间不应弹出菜单：\(samples)")
-        if mode == "minimal" {
-            // 按下立刻显示：第一个采样点（0.7s）就应该看到
-            XCTAssertTrue(samples.contains { $0.hasPrefix("t=0.7") && $0.contains("peek=true") }, "极简按下后应立即显示作者标题：\(samples)")
-            XCTAssertTrue(samples.allSatisfy { $0.contains("peek=true") }, "按住期间标题应一直显示：\(samples)")
-        }
         XCTAssertFalse(menuAfter, "松手后不应弹出菜单")
-        if mode == "minimal" { XCTAssertFalse(peekAfter, "松手后作者标题应消失") }
         // 单击仍然弹菜单
         menu.tap()
         XCTAssertTrue(app.buttons["douyin.module.search"].waitForExistence(timeout: 5) || app.buttons["搜索"].waitForExistence(timeout: 5), "单击仍应弹出模块菜单")
-        attach(app, "minimal-menu-after-tap")
+        attach(app, "rail-menu-after-tap")
     }
 
     // 兼容旧名
@@ -4247,7 +4175,7 @@ final class DouDuoUITests: XCTestCase {
 
     /// 量布局：入口环、入口按钮、右侧胶囊（赞）、更多按钮的位置和尺寸，核对「环与胶囊同宽」「入口到胶囊的间距 = 胶囊到更多的间距」。
     func testModuleEntryGeometry() throws {
-        let app = launchChrome("minimal")
+        let app = launchChrome("rail")
         let menu = app.buttons["douyin.module.menu"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         sleep(5)
@@ -4258,35 +4186,18 @@ final class DouDuoUITests: XCTestCase {
         }
         let like = vis("douyin.like")!.frame
         let fit = vis("douyin.fit")!.frame
+        let clean = vis("douyin.cleanScreen")!.frame
         let more = vis("douyin.more")!.frame
+        XCTAssertGreaterThan(clean.minY, fit.maxY)
         print("DDGEO ring=\(ring.frame) menu=\(menu.frame) like=\(like) fit=\(fit) more=\(more)")
-        // 胶囊整体：赞的上沿 - 8（内边距）= 胶囊上沿；铺满下沿 + 8 = 胶囊下沿
-        let capsuleTop = like.minY - 8, capsuleBottom = fit.maxY + 8
+        // 胶囊整体：赞的上沿 - 8（内边距）= 胶囊上沿；清屏下沿 + 8 = 胶囊下沿
+        let capsuleTop = like.minY - 8, capsuleBottom = clean.maxY + 8
         let gapA = capsuleTop - ring.frame.maxY, gapB = more.minY - capsuleBottom
         print("DDGEO capsule=\(capsuleTop)...\(capsuleBottom) ringW=\(ring.frame.width) gapRingToCapsule=\(gapA) gapCapsuleToMore=\(gapB)")
         XCTAssertEqual(ring.frame.width, like.width, accuracy: 1.5, "进度环应和胶囊同宽")
         XCTAssertEqual(ring.frame.midX, like.midX, accuracy: 1.5, "进度环应和胶囊居中对齐")
         XCTAssertEqual(gapA, gapB, accuracy: 1.5, "入口到胶囊的间距应等于胶囊到「更多」的间距")
         attach(app, "geometry")
-    }
-
-    /// 极简：单击入口 → 菜单弹出，同时作者标题显示；菜单收起后标题消失。红点只在菜单「消息」行，入口上没有。
-    func testMinimalTapShowsInfoWithMenuAndBadgeOnMessagesRow() throws {
-        let app = launchChrome("minimal")
-        let menu = app.buttons["douyin.module.menu"].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 10))
-        sleep(4)
-        XCTAssertFalse(app.buttons["douyin.author"].exists, "平时不显示作者")
-        menu.tap()
-        XCTAssertTrue(app.buttons["douyin.module.search"].waitForExistence(timeout: 5), "单击应弹出菜单")
-        sleep(1)
-        XCTAssertTrue(app.buttons["douyin.author"].exists, "菜单打开期间应显示作者标题")
-        attach(app, "minimal-tap-menu-and-info")
-        // 关菜单：点「推荐」行（当前模块，选了也不换页）
-        app.buttons["douyin.module.item.recommend"].tap()
-        sleep(1)
-        XCTAssertFalse(app.buttons["douyin.author"].exists, "菜单收起后标题应消失")
-        XCTAssertFalse(app.otherElements["douyin.module.entry.badge"].exists, "入口上不再有红点")
     }
 
     /// 压测：连续滑 8 条视频，每条停几秒（触发预加载解码音频），期间改倍速。App 不能崩。
@@ -5764,7 +5675,7 @@ final class DouDuoUITests: XCTestCase {
 extension DouDuoUITests {
     /// 翻页固定「更快」（维护者定稿，无菜单）：上滑能翻到下一条，且连续翻页后当前视频与列表一致。只读，不点赞不发帖。
     func testPagingSpeedSettingAndVerticalNavigation() throws { try verifyFastPaging(mode: nil) }
-    /// 经典布局以前自己复制了一份分页 ScrollView、漏挂了「更快」收尾；现在四种界面共用 DYFeedPager。
+    /// 经典布局以前自己复制了一份分页 ScrollView、漏挂了「更快」收尾；现在各界面共用 DYFeedPager。
     func testPagingSpeedClassicLayout() throws { try verifyFastPaging(mode: "duoClassic") }
 
     private func verifyFastPaging(mode: String?) throws {
@@ -6127,7 +6038,7 @@ extension DouDuoUITests {
         print("CHATKB rest last=\(last.frame)")
         XCTAssertLessThanOrEqual(last.frame.maxY, editor.frame.minY + 1, "键盘没弹出时最后一条消息就应该看得见")
         attach(app, "chat-keyboard-rest")
-        // 自绘右侧栏（默认 / 简洁 / 极简才有；经典用系统竖栏）：输入时必须留在原位
+        // 自绘右侧栏（默认 / 简洁才有；经典用系统竖栏）：输入时必须留在原位
         // 经典布局的右侧栏由系统竖栏托管，位置不归 App 管，不在这里校验
         let systemRail = (ProcessInfo.processInfo.environment["DD_MODE"] ?? "") == "duoClassic"
         let railItem = app.buttons["douyin.messages.rail.fans"].firstMatch

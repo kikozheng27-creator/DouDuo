@@ -1,8 +1,8 @@
-# 四种界面模式的维护规矩
+# 界面模式的维护规矩
 
-DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`：`classic` / `rail` / `minimal` / `duoClassic`）。
+DouDuo 个人版提供 **默认 / 简洁 / 经典**（`DDChromeMode` 对应 `classic` / `rail` / `duoClassic`）。极简（`minimal`）在个人版隐藏，旧设置启动时迁移到简洁。
 
-**原则：交互统一，同一份代码。** 只有「菜单放在哪」或「手势冲突」的地方允许分开写。新功能默认四种模式都要有；改一个 bug，四种模式一起好。
+**原则：交互统一，同一份代码。** 只有「菜单放在哪」或「手势冲突」的地方允许分开写。新功能默认各模式都要有；改一个 bug，各模式一起好。
 
 ## 代码结构
 
@@ -12,7 +12,7 @@ DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`�
 | 弹幕（共用） | `DouDuo/DYDanmakuInput.swift` | 拉弹幕、发弹幕、输入条。 |
 | 推荐页评论（共用） | `DouDuo/DYCommentStage.swift` | 评论怎么摆：外屏横屏视频上移、内屏右侧滑出、半折常驻、贴边底部面板、右划关闭。**评论位置只改这里**。 |
 | 推荐流横竖选片（共用） | `DYVideoFit.feedPlaysLandscape` + `DYFeedOrientation` | 「横屏时只放横屏内容」按什么算横屏。 |
-| 推荐页外壳 | `DYUpstreamFeedScreen`（默认/简洁/极简）、`DYClassicFeedScreen`（经典） | 只负责摆放：菜单、顶栏、评论面板位置。都遵守 `DYRecommendFeedHost`。 |
+| 推荐页外壳 | `DYUpstreamFeedScreen`（默认/简洁）、`DYClassicFeedScreen`（经典） | 只负责摆放：菜单、顶栏、评论面板位置。都遵守 `DYRecommendFeedHost`。 |
 | 视频页外壳 | `DYUpstreamVideoPage`、`DYClassicVideoPage` | 只负责按钮放在哪个容器里。 |
 
 ### 不要做
@@ -26,8 +26,8 @@ DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`�
 
 1. **菜单入口**
    - 经典：系统 `TabView`（我的 / 消息 / 首页）+ 系统竖栏。
-   - 默认：顶栏 + 右侧按钮栏；简洁：系统侧栏 + 模块圆钮；极简：只留一个圆形入口（进度画在外圈）。
-   - 理由：这是四种模式的本质区别。
+   - 默认：顶栏 + 右侧按钮栏；简洁：系统侧栏 + 模块圆钮。
+   - 理由：这是各模式的本质区别。
 
 2. **互动按钮的外层容器**
    - 按钮本身（头像、点赞、评论、收藏、分享）是同一组动作；经典装在液态玻璃胶囊 / 系统栏里，其它模式装在自绘右侧栏里。
@@ -35,32 +35,34 @@ DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`�
 
 3. **左右滑**
    - 经典：左右滑切换「关注 / 推荐 / 直播」（跟手动画）。
-   - 默认 / 简洁 / 极简：左右滑是**快进快退**。
-   - 理由：简洁和极简没有底部进度条，左右滑是唯一的快进方式；合并会让它们没法快进。
+   - 默认 / 简洁：左右滑是**快进快退**。
+   - 理由：简洁没有底部进度条，左右滑是唯一的快进方式；合并会让它们没法快进。
 
 4. **清屏按钮的位置**
-   - 经典挂在系统竖栏上；其它模式靠长按面板。功能相同，只是入口位置不同（属于第 1 条）。
+   - 经典的清屏按钮在系统竖栏。默认和简洁的按钮在右侧栏的「铺满」下方，图集的按钮在胶囊末尾。用清屏按钮进入后，在原处退出。
+   - 默认和简洁推荐页的「更多 → 沉浸模式」与清屏共用状态。从「更多」进入时，退出键沿用上游行为，在手动暂停后显示。
+   - 经典清屏时关闭左右滑切频道，默认和简洁清屏时保留左右滑快进快退。
 
 5. **简介（视频描述）**
    - 经典：默认 3 行，点正文 / 「…展开」打开简介面板（作者、关注、全文、发布时间，下面接评论）——`DYClassicExpandableTitle`。
-   - 默认 / 简洁 / 极简：默认 1 行，点「展开」原地展开、「收起」收回——`DYExpandableTitle`。
+   - 默认 / 简洁：默认 1 行，点「展开」原地展开、「收起」收回——`DYExpandableTitle`。
    - 不要再把两边合并。
 
 ## 已统一 / 计划统一给所有模式
 
 - [x] 推荐流数据操作（14 个函数）合成一份
 - [x] 弹幕拉取 / 发送 / 输入条合成一份
-- [x] 点已选中的「推荐」刷新推荐（简洁 / 极简的模块菜单里显示为「刷新推荐」）
-- [x] 推荐页评论：四种模式同一份 `DYCommentStage` + 经典评论面板样式
+- [x] 点已选中的「推荐」刷新推荐（简洁的模块菜单里显示为「刷新推荐」）
+- [x] 推荐页评论：各模式同一份 `DYCommentStage` + 经典评论面板样式
   - Duo 外屏：横屏视频移到顶部，评论在下，贴满宽（原来简洁右边空约 84pt 的问题随之消失）
   - 内屏横拿：评论从右侧滑出、视频缩窄；横屏右划关闭
   - 半折：评论常驻
   - 评论打开 / 半折常驻时：顶栏、右侧按钮栏、模块圆钮、视频上的按钮全部收起，评论在最顶层
   - 外屏叠放评论时状态栏让位（原「必须分开」第 4 条，已统一）
   - 坑：侧栏评论时视频区必须裁边（`DDClipIf`），否则播放器的环境光底（忽略安全区、铺满整屏）会盖住右侧评论栏 → 简洁内屏评论空白
-  - 回归：`testOuterLandscapeVideoLiftsAboveCommentsInEveryMode`、`testInnerSideCommentsSwipeRightToCloseInEveryMode`、`testPhysicalHalfFoldCommentsHideSidebar`（四种模式）、`testCommentPresentationIsUnifiedAcrossLayouts`
+  - 回归：`testOuterLandscapeVideoLiftsAboveCommentsInEveryMode`、`testInnerSideCommentsSwipeRightToCloseInEveryMode`、`testPhysicalHalfFoldCommentsHideSidebar`（各模式）、`testCommentPresentationIsUnifiedAcrossLayouts`
 - [x] 推荐流横竖选片：**半折叠时横竖反过来**——竖拿半折（视频在上半块）按横屏规则；横拿半折（视频在左半块）按竖屏规则；没半折看窗口宽高。单元测试 `halfFoldFlipsFeedOrientation`
-- [x] 「我的 / 作者页 / 搜索」点进去的列表播放页（`DYCommentPlayerLayout`）：四种模式同一套经典评论几何（`playerLayout`），删掉非经典的 `upstreamBody`；只有菜单（经典系统导航栏 / 原生按钮）和简介面板按模式分。回归 `testListPlayerCommentsMatchFeedInEveryMode`、`testStandaloneCommentsRespectLayout`
+- [x] 「我的 / 作者页 / 搜索」点进去的列表播放页（`DYCommentPlayerLayout`）：各模式同一套经典评论几何（`playerLayout`），删掉非经典的 `upstreamBody`；只有菜单（经典系统导航栏 / 原生按钮）和简介面板按模式分。回归 `testListPlayerCommentsMatchFeedInEveryMode`、`testStandaloneCommentsRespectLayout`
 
 ## 验证分档（按改动大小，不默认跑模拟器）
 

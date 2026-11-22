@@ -833,6 +833,7 @@ struct DYCommentPlayerLayout<Video: View>: View {
                     .environment(\.dyStandaloneBackIdentifier, backIdentifier)
                     .environment(\.duoInlineVideoNavigation, layout.showsPane || showsComments)
                     .environment(\.duoCleanScreen, cleanScreen)
+                    .environment(\.dyUpstreamCleanScreen, usesClassicLayout ? nil : $cleanScreen)
                     .environment(\.dyCommentsOpen, showsComments || layout.showsPane)
                     .frame(width: layout.videoSize.width, height: layout.videoSize.height)
                     .environment(\.dyRestrictsPlaybackToPane, layout.showsPane && layout.sideBySide)

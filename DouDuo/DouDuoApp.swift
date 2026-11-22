@@ -21,6 +21,14 @@ final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
     #endif
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // 个人版隐藏「极简」：已保存的极简迁移到简洁（只看持久化的值，不动启动参数域）
+        let defaults = UserDefaults.standard
+        let chromeKey = DDChromeMode.key
+        let legacyMode = DDChromeMode.minimal.rawValue
+        let storedMode = Bundle.main.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0)?[chromeKey] as? String }
+        if storedMode == legacyMode {
+            defaults.set(DDChromeMode.rail.rawValue, forKey: chromeKey)
+        }
         // 不让 VLC（推荐直播卡）在前台关掉音频会话，否则下一条短视频开播后会被系统停住
         DDAudioSessionGuard.install()
         #if DEBUG
@@ -87,8 +95,10 @@ final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
             if appearance == "reset" { UserDefaults.standard.removeObject(forKey: DDAppearance.key) }
             else { UserDefaults.standard.set(appearance, forKey: DDAppearance.key) }
         }
-        // 自动测试用：DOUDUO_CHROME_MODE=classic|rail|minimal 启动时写入界面模式（不用 -key 启动参数，那会盖住运行时修改）
-        if let m = ProcessInfo.processInfo.environment["DOUDUO_CHROME_MODE"] { UserDefaults.standard.set(m, forKey: "douyin_chrome_mode_v1") }
+        // 自动测试用：不用 -key 启动参数，那会盖住运行时修改。
+        if let mode = ProcessInfo.processInfo.environment["DOUDUO_CHROME_MODE"] {
+            defaults.set(mode == legacyMode ? DDChromeMode.rail.rawValue : mode, forKey: chromeKey)
+        }
         if DYMessageFixture.enabled { UserDefaults.standard.set(0.36, forKey: "douyin_message_sidebar_fraction_v1") }
         #endif
         #if DEBUG
