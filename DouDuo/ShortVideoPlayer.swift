@@ -242,7 +242,8 @@ extension PlayerPage {
                          onSavePosition: @escaping (Double) -> Void, onClose: @escaping () -> Void,
                          fillWidth: Bool = true, onFillWidthChange: ((Bool) -> Void)? = nil,
                          danmaku: [DYDanmaku] = [], altURL: URL? = nil,
-                         quality: String? = nil, fastURL: URL? = nil, posterURL: URL? = nil,
+                         quality: String? = nil, chapters: [DYAweme.Chapter]? = nil,
+                         fastURL: URL? = nil, posterURL: URL? = nil,
                          videoAspect: Double = 0,
                          headEndSeconds: Double? = nil, continuationURL: URL? = nil,
                          onSwipeLeft: (() -> Void)? = nil, onSwipeRight: (() -> Void)? = nil,
@@ -253,7 +254,7 @@ extension PlayerPage {
                    resumePosition: resumePosition, preparedPlayer: preparedPlayer, returnPlayer: returnPlayer, onEnded: onEnded,
                    onDoubleTap: onDoubleTap, onSavePosition: onSavePosition, fillWidth: fillWidth,
                    onFillWidthChange: onFillWidthChange,
-                   topInset: topInset, danmaku: danmaku, altURL: altURL, quality: quality, fastURL: fastURL,
+                   topInset: topInset, danmaku: danmaku, altURL: altURL, quality: quality, chapters: chapters, fastURL: fastURL,
                    posterURL: posterURL, headEndSeconds: headEndSeconds,
                    continuationURL: continuationURL, videoAspect: videoAspect, title: title,
                    navigationSwipes: onSwipeLeft != nil || onSwipeRight != nil || onContextMenu != nil || onHorizontalDrag != nil,
@@ -434,6 +435,7 @@ struct PlayerPage: View {
     var altURL: URL? = nil
     /// 选中的清晰度描述（只进调试日志）
     var quality: String? = nil
+    var chapters: [DYAweme.Chapter]? = nil
     /// 秒开：低码率地址。滑到一条还没缓冲好的视频时先放它，高清在上层缓冲好后无缝盖上去
     var fastURL: URL? = nil
     /// 封面：首帧出来前先显示（网格里已经缓存过，点进来立刻有画面，不是黑屏转圈）
@@ -463,6 +465,10 @@ struct PlayerPage: View {
     private var progressOnRail: Bool {
         offlineContext?.inLibrary != true && (chromeModeRaw == "minimal" || chromeModeRaw == "rail")
     }
+    private var showsProgressBar: Bool { isActive && !cleanScreen && !progressOnRail }
+
+    /// 本次拖动 / 横滑当前所在的章节（跨章震动用）
+    @State private var seekChapterIndex: Int? = nil
     /// 上一次刷新「正在播放」信息的位置（约每秒一次）
     @State private var lastNowPlaying = -10.0
     /// 静音（右下角按钮，全局记住）
@@ -628,6 +634,11 @@ struct PlayerPage: View {
 
     var body: some View {
         let offlinePosition = isActive && firstFrame && playingLocalFile ? offlineContext?.position : nil
+        let usableChapters = seeking ? DYAweme.Chapter.usable(chapters, duration: duration) : []
+        let chapterIndex = seeking ? DYAweme.Chapter.index(at: seekPreview, in: usableChapters) : nil
+        let progressBottomPadding = showsProgressBar ? DYDuoMetrics.mediaBottomPadding(bottomInset) : 0
+        let lineFromBottom = chromeInsets.bottom + progressBottomPadding + 8 * ui
+        let seekBandHeight = showsProgressBar ? max(64, lineFromBottom + max(22, 28 * ui)) : nil
         ZStack {
             // 视频画面区出画前与留边一律纯黑，不随亮色外观变白
             Color.black
@@ -700,7 +711,7 @@ struct PlayerPage: View {
                 DYDanmakuLayer(items: danmaku, clock: dmClock, topInset: topInset)
             }
             // 手势层铺满整页（含视频上下黑边）：横滑快进 / 单击 / 双击 / 长按，竖滑漏给分页
-            if player != nil || vlc != nil { gestures }
+            if player != nil || vlc != nil { gestures(seekBandHeight: seekBandHeight) }
             #if DEBUG
             Text(String(format: "%.2f", videoScale)).font(.caption2).opacity(0.01)
                 .accessibilityIdentifier("douyin.video.zoom")
@@ -723,7 +734,7 @@ struct PlayerPage: View {
             }
             #endif
             if seeking && !cleanScreen {
-                seekHUD
+                seekHUD(chapterTitle: chapterIndex.map { usableChapters[$0].title })
             }
             if !usesClassicVideoLayout && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
                 Image(systemName: "play.fill").font(.system(size: 52 * ui)).foregroundStyle(.white.opacity(0.9))
@@ -740,15 +751,16 @@ struct PlayerPage: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            if isActive && !cleanScreen && !progressOnRail {
+            if showsProgressBar {
+                let markers = DYAweme.Chapter.markerFractions(chapters, duration: duration)
                 DDClockReader(clock: clock) { cur in
-                progressBar(cur)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("视频进度")
-                    .accessibilityValue("\(Int(cur.isFinite ? cur : 0)) / \(Int(duration.isFinite ? duration : 0)) 秒")
-                    .accessibilityIdentifier("douyin.progress")
-                    .padding(chromeInsets)
-                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(bottomInset))
+                    progressBar(cur, markers: markers)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("视频进度")
+                        .accessibilityValue("\(Int(cur.isFinite ? cur : 0)) / \(Int(duration.isFinite ? duration : 0)) 秒")
+                        .accessibilityIdentifier("douyin.progress")
+                        .padding(chromeInsets)
+                        .padding(.bottom, progressBottomPadding)
                 }
             }
         }
@@ -1086,6 +1098,7 @@ struct PlayerPage: View {
         holdAnchor = current
         seekPreview = current
         seeking = true
+        noteSeekChapter(begin: true)
     }
 
     private func changeSeekGesture(_ dx: CGFloat, _ w: CGFloat) {
@@ -1093,6 +1106,7 @@ struct PlayerPage: View {
         seekPreview = max(0, min(duration, holdAnchor + dx / max(w, 1) * duration * 0.9))
         seekDelta = seekPreview - current
         requestPreview(seekPreview)
+        noteSeekChapter()
     }
 
     private func endSeekGesture() {
@@ -1105,6 +1119,7 @@ struct PlayerPage: View {
         let target = seekPreview
         let probe = DDSeekProbe.drain()
         seekTo(target); seeking = false; previewImage = nil
+        seekChapterIndex = nil
         guard let p = player, vlc == nil else { return }
         let t0 = Date(), gen = seekGen
         func check(_ n: Int) {
@@ -1153,7 +1168,7 @@ struct PlayerPage: View {
 
     // MARK: 手势（UIKit 宿主：起手定方向，竖向优先让给分页）
 
-    private var gestures: some View {
+    private func gestures(seekBandHeight: CGFloat?) -> some View {
         PlayerGestureView(
             onSingleTap: { togglePlay() },
             onDoubleTap: { _, _ in onDoubleTap?() },
@@ -1167,6 +1182,10 @@ struct PlayerPage: View {
             onSeekChanged: { dx, w in changeSeekGesture(dx, w) },
             onSeekEnded: { endSeekGesture() },
             verticalFirst: true,
+            seekBandHeight: seekBandHeight,
+            onBandSeekChanged: duration > 0 ? updateBandSeek : nil,
+            onBandSeekEnded: endBandSeek,
+            onBandSeekCancelled: resetBandSeek,
             onHorizontalSwipe: navigationSwipes && onHorizontalDrag == nil ? { left in
                 if left { onSwipeLeft?() } else { onSwipeRight?() }
             } : nil,
@@ -1210,8 +1229,11 @@ struct PlayerPage: View {
             .accessibilityIdentifier("douyin.playbackSpeedHint")
     }
 
-    private var seekHUD: some View {
-        VStack(spacing: 10) {
+    private func seekHUD(chapterTitle: String?) -> some View {
+        let previewTime = fmt(seekPreview)
+        let totalTime = fmt(duration)
+        let delta = (seekDelta >= 0 ? "+" : "") + String(format: "%.0fs", seekDelta)
+        return VStack(spacing: 10) {
             Group {
                 if let img = previewImage {
                     Image(uiImage: img).resizable().aspectRatio(contentMode: .fill)
@@ -1222,18 +1244,30 @@ struct PlayerPage: View {
             .frame(width: 196 * ui, height: 110 * ui)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             HStack(spacing: 8) {
-                Text(fmt(seekPreview)).font(.subheadline.weight(.bold).monospacedDigit())
-                Text("/ " + fmt(duration)).font(.caption.monospacedDigit()).opacity(0.6)
-                Text((seekDelta >= 0 ? "+" : "") + String(format: "%.0fs", seekDelta))
+                Text(previewTime).font(.subheadline.weight(.bold).monospacedDigit())
+                Text("/ " + totalTime).font(.caption.monospacedDigit()).opacity(0.6)
+                Text(delta)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(seekDelta >= 0 ? Color.green : Color.orange)
             }
             .foregroundStyle(.white)
+            if let chapterTitle {
+                Text(chapterTitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 260 * ui)
+            }
         }
         .dyPlaybackHintStyle()
+        .padding(.horizontal, 16 * ui)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([previewTime + " / " + totalTime, delta, chapterTitle].compactMap { $0 }.joined(separator: "，"))
     }
 
-    private func progressBar(_ cur: Double) -> some View {
+    private func progressBar(_ cur: Double, markers: [Double]) -> some View {
         let pos = seeking ? seekPreview : cur
         let frac = duration > 0 ? max(0, min(1, pos / duration)) : 0
         // 不显示时间（拖动时预览气泡里有），只留细进度条
@@ -1243,6 +1277,21 @@ struct PlayerPage: View {
                     // 平时半透明不挡画面，只有进度条拖动时才变实
                     Capsule().fill(.white.opacity(seeking ? 0.28 : 0.12)).frame(height: (seeking ? 6 : 2) * ui)
                     Capsule().fill(.white.opacity(seeking ? 1 : 0.4)).frame(width: g.size.width * frac, height: (seeking ? 6 : 2) * ui)
+                    if !markers.isEmpty {
+                        Canvas { context, size in
+                            let tickHeight = (seeking ? 10 : 6) * ui
+                            let path = Path { path in
+                                for marker in markers {
+                                    let x = size.width * marker
+                                    path.move(to: CGPoint(x: x, y: (size.height - tickHeight) / 2))
+                                    path.addLine(to: CGPoint(x: x, y: (size.height + tickHeight) / 2))
+                                }
+                            }
+                            context.stroke(path, with: .color(.white.opacity(0.7)), lineWidth: ui)
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
                     Circle().fill(.white.opacity(seeking ? 1 : 0.45)).frame(width: (seeking ? 15 : 6) * ui, height: (seeking ? 15 : 6) * ui)
                         .offset(x: max(0, g.size.width * frac - (seeking ? 7.5 : 3) * ui))
                 }
@@ -1252,19 +1301,40 @@ struct PlayerPage: View {
             }
             .frame(height: 16 * ui)
             .padding(.horizontal, 16 * ui)
-            // 拖动区：进度条往上多 20pt 好按，不往下占空白
             .padding(.top, 20 * ui)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        guard duration > 0 else { return }
-                        if !seeking { holdAnchor = current; seeking = true }
-                        seekPreview = max(0, min(duration, holdAnchor + v.translation.width / max(barWidth, 1) * duration))
-                        seekDelta = seekPreview - current
-                        requestPreview(seekPreview)
-                    }
-                    .onEnded { _ in if seeking { finishSeek() } })
         }
+        .allowsHitTesting(false)
+    }
+
+    private func updateBandSeek(_ dx: CGFloat) {
+        guard duration > 0 else { return }
+        if !seeking { holdAnchor = current; seeking = true; noteSeekChapter(begin: true) }
+        seekPreview = max(0, min(duration, holdAnchor + dx / max(barWidth, 1) * duration))
+        seekDelta = seekPreview - current
+        requestPreview(seekPreview)
+        noteSeekChapter()
+    }
+
+    /// 跨进另一章时震一下，与「长按下滑锁定 2 倍速」相同的 UIImpactFeedbackGenerator(.medium)。
+    /// begin：记下起点所在章节，不震；拖到首章之前（nil）不震。
+    private func noteSeekChapter(begin: Bool = false) {
+        let idx = DYAweme.Chapter.index(at: begin ? holdAnchor : seekPreview,
+                                        in: DYAweme.Chapter.usable(chapters, duration: duration))
+        defer { seekChapterIndex = idx }
+        guard !begin, let idx, idx != seekChapterIndex else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    private func endBandSeek() {
+        guard seeking else { return }
+        finishSeek()
+    }
+
+    private func resetBandSeek() {
+        imgGen?.cancelAllCGImageGeneration()
+        seeking = false
+        previewImage = nil
+        seekChapterIndex = nil
     }
 
     // MARK: 播放

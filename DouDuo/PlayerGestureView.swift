@@ -23,6 +23,11 @@ struct PlayerGestureView: UIViewRepresentable {
     var onEdgeEnded: (CGFloat, CGFloat, CGFloat) -> Void = { _, _, _ in }  // 松手：(位移, 横向速度, 屏宽)
     /// 竖向优先（抖音短视频：上下滑切视频是主操作，只有明显横向才接管导航）；影库保持横向偏置
     var verticalFirst = false
+    /// From the gesture view's bottom to the top of the seek band, if the bar is visible.
+    var seekBandHeight: CGFloat? = nil
+    var onBandSeekChanged: ((CGFloat) -> Void)? = nil
+    var onBandSeekEnded: () -> Void = {}
+    var onBandSeekCancelled: () -> Void = {}
     /// When provided, a horizontal gesture navigates once on release and never seeks.
     var onHorizontalSwipe: ((Bool) -> Void)? = nil // true = left
     /// 经典频道跟手。有它时横滑按位移上报，不再在松手时发一次性的 onHorizontalSwipe。
@@ -99,6 +104,7 @@ struct PlayerGestureView: UIViewRepresentable {
         weak var edge: UIScreenEdgePanGestureRecognizer?
         weak var long: UILongPressGestureRecognizer?
         weak var pinch: UIPinchGestureRecognizer?
+        private var bandSeek = false
         private var pressStartY: CGFloat = 0
         private var pressLocked = false
         private var pressOpensMenu = false
@@ -212,6 +218,20 @@ struct PlayerGestureView: UIViewRepresentable {
 
         @objc func handlePan(_ g: UIPanGestureRecognizer) {
             guard let v = view else { return }
+            if bandSeek {
+                switch g.state {
+                case .began, .changed:
+                    parent.onBandSeekChanged?(g.translation(in: v).x)
+                case .ended:
+                    bandSeek = false
+                    parent.onBandSeekEnded()
+                case .cancelled, .failed:
+                    bandSeek = false
+                    parent.onBandSeekCancelled()
+                default: break
+                }
+                return
+            }
             if parent.onHorizontalDrag != nil || parent.onHorizontalDragEnd != nil {
                 let dx = g.translation(in: v).x
                 let width = max(v.bounds.width, 1)
@@ -266,16 +286,23 @@ struct PlayerGestureView: UIViewRepresentable {
                 return parent.onHorizontalSwipe == nil && parent.onHorizontalDrag == nil
             }
             guard let pg = g as? UIPanGestureRecognizer, let v = view else { return true }
+            bandSeek = false
             // 长按（2 倍速）期间不触发快进
             if let l = long, l.state == .began || l.state == .changed { return false }
-            let vel = pg.velocity(in: v)
-            // 底部 ~64pt 留给底部进度条手势，避免与全屏横滑重复触发
-            let start = pg.location(in: v)
-            if start.y > v.bounds.height - 64 { return false }
+            let location = pg.location(in: v)
+            let translation = pg.translation(in: v)
+            let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+            let startsInBottomArea = start.y > v.bounds.height - (parent.seekBandHeight ?? 64)
             // 起手那一帧速度可能是 0（0 >= 0 会被误判成快进，竖滑切不了视频）→ 退回用位移判方向；都为 0 让给分页
-            var d = vel
-            if abs(d.x) < 1, abs(d.y) < 1 { d = pg.translation(in: v) }
+            var d = pg.velocity(in: v)
+            if abs(d.x) < 1, abs(d.y) < 1 { d = translation }
             if abs(d.x) < 0.5, abs(d.y) < 0.5 { return false }
+            if startsInBottomArea {
+                guard parent.seekBandHeight != nil, parent.onBandSeekChanged != nil,
+                      abs(d.x) > abs(d.y) else { return false }
+                bandSeek = true
+                return true
+            }
             if parent.verticalFirst {
                 // 横向要比竖向大 20% 才接管，其余一律交给分页切视频
                 return abs(d.x) > abs(d.y) * 1.2

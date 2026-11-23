@@ -59,6 +59,12 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     var aiDeclaration: String? = nil
     /// Optional for compatibility with sessions saved before hashtag support.
     var hashtagNames: [String]? = nil
+    var chapters: [Chapter]? = nil
+    var chapterAbstract: String? = nil
+    struct Chapter: Codable, Equatable, Sendable {
+        let t: Double
+        let title: String
+    }
     /// 网页推荐里的广告（is_ads / raw_ad_data）。以前直接丢，现在保留并在简介下方标「广告」，设置可关（DYFeedExtras.adKey）
     var isAd: Bool? = nil
     /// 推荐流里混进来的直播间卡片（cell_room）。有值时这一页是直播，不是视频。
@@ -122,6 +128,26 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
         return width / height
     }
     var webURL: URL { URL(string: "https://www.douyin.com/video/\(id)")! }
+}
+
+extension DYAweme.Chapter {
+    static func usable(_ chapters: [Self]?, duration: Double) -> [Self] {
+        guard let chapters, duration.isFinite, duration > 0 else { return [] }
+        return chapters.filter { $0.t.isFinite && $0.t >= 0 && $0.t < duration }
+    }
+
+    // mapA orders chapters by start time.
+    static func index(at time: Double, in chapters: [Self]) -> Int? {
+        chapters.lastIndex { $0.t <= time }
+    }
+
+    static func chapter(at time: Double, in chapters: [Self]) -> Self? {
+        index(at: time, in: chapters).map { chapters[$0] }
+    }
+
+    static func markerFractions(_ chapters: [Self]?, duration: Double) -> [Double] {
+        usable(chapters, duration: duration).compactMap { $0.t > 0 ? $0.t / duration : nil }
+    }
 }
 
 /// 点赞/收藏的结果：成功 / 没登录 / 其它失败（带原因）
@@ -1231,7 +1257,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       const anyRedirect = pickRedirect(br ? br.play_addr.url_list : urls) || pickRedirect(allURLs);
       const fr = fastRate(v), fast = fr ? pickPlay(fr.play_addr.url_list) : null;
       const pd = v.play_addr || {};
-      return {
+      const mapped = {
         id: String(a.aweme_id), desc: a.desc || '',
         hashtagNames: [...new Set([...(a.text_extra || []).map(t => t.hashtag_name), ...(a.cha_list || []).map(t => t.cha_name)].filter(t => typeof t === 'string' && t.trim()))], width: v.width || 0, height: v.height || 0, duration: (v.duration || 0) / 1000,
         // ⚠️ 播放优先用重定向地址 /aweme/v1/play/：直连 CDN(douyinvod) 现在一律 403
@@ -1264,6 +1290,26 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         isCollect: (a.is_collect || a.is_collected || (a.collect_stat === 1)) ? 1 : 0,
         product: mapProduct(a)
       };
+      if (a.video && a.aweme_type !== 68) {
+        if (Array.isArray(a.chapter_list)) {
+          const chapters = new Map();
+          for (const entry of a.chapter_list) {
+            const ms = entry?.timestamp;
+            if (!Number.isFinite(ms) || ms < 0 || chapters.has(ms)) continue;
+            const desc = typeof entry.desc === 'string' ? entry.desc.trim() : '';
+            const detail = typeof entry.detail === 'string' ? entry.detail.trim() : '';
+            const title = desc || detail;
+            if (title) chapters.set(ms, title);
+          }
+          if (chapters.size) {
+            mapped.chapters = [...chapters].sort(([a], [b]) => a - b).map(([ms, title]) => ({ t: ms / 1000, title }));
+          }
+        }
+        if (typeof a.chapter_abstract === 'string' && a.chapter_abstract.trim()) {
+          mapped.chapterAbstract = a.chapter_abstract;
+        }
+      }
+      return mapped;
     };
     // 小黄车：anchor_info.extra 是 JSON 字符串数组，商品项带 product_id + product_detail_schema（ecom.douyin.com 详情页）。
     // anchor_info 也用于地点/游戏/小程序等挂件，只认带商品详情页的那种。
@@ -4307,6 +4353,7 @@ struct DYUpstreamVideoPage: View {
                                     danmaku: danmakuOn ? dm.items : [],
                                     altURL: usesOfflineFile ? nil : source,
                                     quality: item.q,
+                                    chapters: item.chapters,
                                     fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
                                     posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
                                     videoAspect: item.height > 0 ? item.width / item.height : 0,
@@ -4859,6 +4906,7 @@ struct DYClassicVideoPage: View {
                                     danmaku: danmakuOn ? dm.items : [],
                                     altURL: usesOfflineFile ? nil : source,
                                     quality: item.q,
+                                    chapters: item.chapters,
                                     fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
                                     posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
                                     videoAspect: item.videoAspect,
