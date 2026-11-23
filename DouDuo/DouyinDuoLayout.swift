@@ -1,6 +1,7 @@
 // DouDuo 三姿态：外屏 / 半折叠 / 内屏平放。
 // iOS 27.1 用 ArrangementView.overlay（书本：视频 leading、评论 trailing；桌面：视频在上、评论在下）。
 // 更低版本回退容器宽度 wide>=700，不读方向、不读 UIScreen。
+import Combine
 import SwiftUI
 
 enum DYDuoMetrics {
@@ -548,9 +549,10 @@ struct DYInlineCommentOverlay: ViewModifier {
 extension View {
     func dyBottomSheet<Panel: View>(isPresented: Binding<Bool>, kind: DYBottomSheetKind,
                                    hidesStatusBar: Bool = false,
+                                   onDismiss: (() -> Void)? = nil,
                                    @ViewBuilder content: @escaping () -> Panel) -> some View {
         modifier(DYBottomSheetPresenter(isPresented: isPresented, kind: kind,
-                                        hidesStatusBar: hidesStatusBar, panel: content))
+                                        hidesStatusBar: hidesStatusBar, onDismiss: onDismiss, panel: content))
     }
 
     @ViewBuilder
@@ -584,10 +586,11 @@ private struct DYBottomSheetPresenter<Panel: View>: ViewModifier {
     @Binding var isPresented: Bool
     let kind: DYBottomSheetKind
     let hidesStatusBar: Bool
+    let onDismiss: (() -> Void)?
     @ViewBuilder var panel: () -> Panel
 
     func body(content: Content) -> some View {
-        content.fullScreenCover(isPresented: $isPresented) {
+        content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss) {
             DYEdgeBottomPanel(kind: kind, panel: panel)
                 .presentationBackground(.clear)
                 .dyCommentStatusVisibility(hidden: hidesStatusBar)
@@ -754,6 +757,7 @@ struct DYCommentPlayerLayout<Video: View>: View {
     @Binding var showComments: Bool
     @State private var captionItem: DYAweme?
     @State private var openedCommentsManually = false
+    @State private var openedFromAIMenu = false
     @State private var bookFoldComments = false
     @State private var cleanScreen = false
     var focus: DYCommentFocus? = nil
@@ -762,6 +766,7 @@ struct DYCommentPlayerLayout<Video: View>: View {
     var allowsComments = true
     var allowsResidentComments = true
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
+    @Environment(\.dyAIHost) private var aiHost
     @Environment(\.dySearchPresented) private var searchPresented
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
     @Environment(\.dyDuoLandscapeWindow) private var duoLandscapeWindow
@@ -773,7 +778,17 @@ struct DYCommentPlayerLayout<Video: View>: View {
         return false
     }
 
-    private var commentItem: DYAweme? { allowsComments ? aweme ?? captionItem : nil }
+    private var commentItem: DYAweme? {
+        guard allowsComments, let item = aweme ?? captionItem, item.live == nil else { return nil }
+        return item
+    }
+    private func openAI(_ id: String) {
+        guard commentItem?.id == id, aiHost?.selectedID == id else { return }
+        captionItem = nil
+        openedFromAIMenu = true
+        DYAIStore.shared.tab = .ai
+        showComments = true
+    }
     private var showsComments: Bool { showComments && !searchPresented && commentItem != nil }
 
     /// 评论四种界面统一用经典那套：外屏横屏视频上移、内屏右侧滑出、半折常驻、贴边底部面板。
@@ -782,6 +797,9 @@ struct DYCommentPlayerLayout<Video: View>: View {
         Group {
             if usesClassicLayout { classicBody } else { sharedBody }
         }
+        .environment(\.dyAIExplicitEntry, openedFromAIMenu)
+        .onReceive(aiHost?.openAI.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher(), perform: openAI)
+        .onChange(of: showComments) { _, shown in if !shown { openedFromAIMenu = false } }
     }
 
     /// 默认 / 简洁 / 极简：同一套评论几何，没有系统导航栏；简介照旧原地展开
@@ -807,6 +825,13 @@ struct DYCommentPlayerLayout<Video: View>: View {
         NavigationStack { playerLayout }
             .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
                                          usesHorizontalStatus: horizontalCommentStatus))
+            .toolbar {
+                if let item = commentItem, aiHost?.selectedID == item.id, !showsComments, !cleanScreen {
+                    ToolbarItem(placement: .primaryAction) {
+                        DYVideoMoreMenu(extras: AnyView(DYAIMenuButton { openAI(item.id) }))
+                    }
+                }
+            }
             .environment(\.dyExpandedCaptionID, captionItem == nil ? nil : commentItem?.id)
             .environment(\.dyExpandVideoCaption, { item in
                 guard allowsComments else { return }

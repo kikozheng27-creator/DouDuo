@@ -1,5 +1,6 @@
 // AVPlayer 直连、横滑快进（预览缩略图 + 目标时间 HUD）、双击、长按 2 倍速、单击暂停、竖滑切视频、底部可拖进度条。
 import SwiftUI
+import Combine
 import AVFoundation
 import MediaPlayer
 
@@ -413,6 +414,7 @@ struct PlayerPage: View {
     @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.duoContentInsets) private var chromeInsets
     @Environment(\.ddCoverLevel) private var coverLevel
+    @Environment(\.dyAIHost) private var aiHost
     let id: String
     let url: URL
     let knownDuration: Double
@@ -585,6 +587,10 @@ struct PlayerPage: View {
     private var offlineContext: DYOfflinePlaybackContext? {
         offlineVideoContext?.id == id ? offlineVideoContext : nil
     }
+    private var aiSeekEvents: AnyPublisher<DYAIHost.Seek, Never> {
+        aiHost?.seeks.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+    }
+
     private var canControlPlayback: Bool {
         playbackIsActive && (!DDPlayback.shared.offlineLibraryPresented || offlineContext?.inLibrary == true)
     }
@@ -898,6 +904,7 @@ struct PlayerPage: View {
             guard let p = player, vlc == nil else { return }
             bindSeamlessAudio(to: p, initialPos: p.currentTime().seconds, active: isActive, playing: isPlaying)
         }
+        .onReceive(aiSeekEvents, perform: seekFromAI)
         .onChange(of: rateBoost) { _, on in boost?.boosting = on }
         // ⚠️ 不能在 current 的 setter 里直接推：setter 常在播放器时间回调里调，那个闭包捕获的是旧的 PlayerPage 副本，
         // 里面的 isActive 是挂回调时的值（预热时 = false）→ 极简模式进度环永远不动。
@@ -2469,6 +2476,16 @@ struct PlayerPage: View {
         let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds
         dmClock.userToggle(pos, playing: isPlaying, rate: Double(playRate))
         if userPaused && offlineContext?.inLibrary == true { savePosition(pos) }
+    }
+
+    @MainActor
+    private func seekFromAI(_ request: DYAIHost.Seek) {
+        guard let aiHost, request.hostID == aiHost.id, aiHost.selectedID == id, request.awemeID == id,
+              isActive, canControlPlayback, DDPlayback.shared.appIsActive,
+              UIApplication.shared.applicationState == .active, DDPlayback.shared.isUncovered(level: coverLevel),
+              player != nil || vlc != nil, request.seconds.isFinite, duration.isFinite, duration > 0,
+              request.consume() else { return }
+        seekTo(min(max(0, request.seconds), max(0, duration - 1)))
     }
 
     private func seekTo(_ pos: Double) {

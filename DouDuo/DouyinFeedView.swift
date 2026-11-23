@@ -309,7 +309,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var signReady = false
     /// 这一轮签名从什么时候开始（倒计时用）
     @Published private(set) var signStartedAt = Date()
-    private var signGen = 0
+    private(set) var signGen = 0
+    private(set) var aiTransport: DYAITransport?
     private var signPreparing = false
     /// 网页重载或登录失效时推进。界面用它清掉上一账号的关注直播，不代表登录态本身。
     @Published private(set) var followSession = 0
@@ -332,7 +333,13 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     /// 主签名页（App 里第一个按默认地址建的桥）：转发面板的「复制短链」、收藏后的「加入收藏夹」这些没有直接拿到桥的地方用
     static weak var primary: DouyinBridge?
 
-    init(startURL: URL) {
+    static weak var aiSigner: DouyinBridge?
+
+    convenience init(hostsAI: Bool) {
+        self.init(startURL: URL(string: "https://www.douyin.com/jingxuan")!, hostsAI: hostsAI)
+    }
+
+    init(startURL: URL, hostsAI: Bool = false) {
         self.startURL = startURL
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
@@ -353,6 +360,10 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         super.init()
         web.navigationDelegate = self
         if Self.primary == nil, startURL.host == "www.douyin.com" { Self.primary = self }
+        if hostsAI, startURL.host == "www.douyin.com", Self.aiSigner == nil {
+            Self.aiSigner = self
+            aiTransport = DYAITransport(bridge: self)
+        }
         reload()
     }
 
@@ -396,6 +407,10 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         }
         guard let context = liveContext, context.web.superview != nil else { throw DYError.notReady }
         return try await context.call(body, args: args, attempts: 1)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        aiTransport?.invalidateDocument()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -443,6 +458,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
 
     private func markSignPending() {
         signGen += 1
+        aiTransport?.invalidateDocument()
         signStartedAt = Date()
         if signReady { signReady = false }
     }
@@ -1900,6 +1916,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     }
     @State private var handoffID: String?
 
+    @State private var aiHost = DYAIHost(usesAppLogin: true)
     @State private var followCommentItem: DYAweme?
     // 评论排布与经典同一份（DYCommentStage）；系统铰链状态同一来源（DYHingeStateRoot）
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
@@ -2309,6 +2326,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     var body: some View {
         loadedFeed
+        .modifier(DYAIHostLifetime(host: aiHost,
+                                   selection: .init(channel: tab, awemeID: commentItem?.id)))
+        .onReceive(aiHost.openAI) { id in
+            guard commentItem?.id == id else { return }
+            DYAIStore.shared.tab = .ai
+            withAnimation(.snappy) { showComments = true }
+        }
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
         .environment(\.dyOpenLiveRoom, { room in
@@ -2332,6 +2356,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }) { t in
             DouyinWebScreen(start: t.url)
         }
+        .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
+                                isHostActive: { !overlayOpen && !showSearch && !showSettings && !showMessages && web == nil }))
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .fullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover(); messagesStartOnMine = false }) {
             // 信息 + 我的融合：点右侧栏「我的」在信息页里原地切换，返回键回到信息（不再跳到另一个全屏页）
@@ -2419,7 +2445,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// - 平放/外屏：视频铺满；够宽时评论从右侧滑出（视频缩窄），窄屏走底部 sheet
     /// - 半折叠：视频自动缩到一多半，另一半常驻评论（宽>高→左右分；高>宽→上下分）
     /// 右侧评论栏宽度（没有右侧栏 = 0）；布局和顶栏共用同一算法
-    private var commentItem: DYAweme? { tab == .follow ? followCommentItem : (current?.live == nil ? current : nil) }
+    private var commentItem: DYAweme? {
+        switch tab {
+        case .recommend: current?.live == nil ? current : nil
+        case .follow: followCommentItem?.live == nil ? followCommentItem : nil
+        case .live: nil
+        }
+    }
 
     private var horizontalCommentStatus: Bool {
         (bookFoldComments || (duoLandscapeWindow && showComments))
@@ -2487,7 +2519,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
                                  followCommentItem = item; showComments = true
-                             })
+                             }, onSelection: { followCommentItem = $0 })
                     .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
             } else {
                 recommendArea
@@ -3256,7 +3288,7 @@ struct DYVideoPage: View {
 /// 不带 @Published：外层不需要跟着推荐流的变化重算。
 @MainActor
 final class DYFeedShared: ObservableObject {
-    let bridge = DouyinBridge()
+    let bridge = DouyinBridge(hostsAI: true)
     let feed = DYFeedModel()
 }
 
@@ -3369,6 +3401,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
     @State private var forwardedChat: DYForwardReceipt?
     @State private var visibleVideo: DYAweme?
+    @State private var followAIItem: DYAweme?
+    @State private var aiHost = DYAIHost(usesAppLogin: true)
     @State private var cleanScreen = false
     private var showMine: Bool {
         get { mainTab == .mine }
@@ -3420,7 +3454,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         max(DYDuoMetrics.windowSafeTop, DYDuoMetrics.isDuoHardware ? 0 : contentTopInset, 8)
     }
 
-    private var commentAweme: DYAweme? { (tab == .follow ? visibleVideo : (current?.live == nil ? current : nil)) ?? captionItem }
+    private var selectedCommentWork: DYAweme? {
+        switch tab {
+        case .recommend: current?.live == nil ? current : nil
+        case .follow: followAIItem?.live == nil ? followAIItem : nil
+        case .live: nil
+        }
+    }
+    private var commentAweme: DYAweme? { selectedCommentWork ?? (tab == .live ? nil : captionItem) }
     private var horizontalCommentStatus: Bool {
         (bookFoldComments || (duoLandscapeWindow && showComments))
             && !showSearch && authorTarget == nil && tab != .live && commentAweme != nil
@@ -3669,6 +3710,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         }) { t in
             DouyinWebScreen(start: t.url)
         }
+        .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
+                                isHostActive: { mainTab == .home && !overlayOpen && !showSearch && !showSettings && web == nil }))
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
         .onChange(of: bridge.followSession) { _, _ in
@@ -3725,6 +3768,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             Tab("首页", systemImage: "house", value: DYMainTab.home) {
                 NavigationStack {
                     layoutRoot
+                        .modifier(DYAIHostLifetime(host: aiHost,
+                                                   selection: .init(channel: tab, awemeID: mainTab == .home ? selectedCommentWork?.id : nil)))
                         .background { DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false) }
                         .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
                                          : hidesCommentStatus ? .horizontal : [])
@@ -4124,10 +4169,12 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                          onLogin: { showAppLogin = true },
                          onToast: { showToast($0) },
                          onComments: { item in
+                             followAIItem = item
                              visibleVideo = item
                              authorTarget = nil
                              showComments = true
                          },
+                         onSelection: { followAIItem = $0 },
                          onShowRecommendations: { selectTab(.recommend) },
                          retainedList: followList,
                          preservedSelection: $followCurrentID,
@@ -4216,6 +4263,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     /// 经典顶栏「更多」：铺满宽度 / 静音 / 听书 / 自动连播在表层，其余全在设置页（刷新推荐 / 弹幕 / 界面不在这里重复）。
     @ViewBuilder
     private var moreExtrasMenu: some View {
+        if let item = selectedCommentWork, item.live == nil, !feed.offlinePlayback {
+            DYAIMenuButton {
+                guard selectedCommentWork?.id == item.id else { return }
+                authorTarget = nil
+                captionItem = nil
+                DYAIStore.shared.tab = .ai
+                showComments = true
+            }
+        }
         Section {
             if DYVideoFit.showsLabeledControl(on: .classicMore) {
                 Toggle(isOn: $autoFit) {
@@ -4240,6 +4296,7 @@ private extension Double {
 }
 
 struct DYUpstreamVideoPage: View {
+    @Environment(\.dyAIHost) private var aiHost
     @Environment(\.dyStandaloneBackIdentifier) private var backIdentifier
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
@@ -4676,6 +4733,10 @@ struct DYUpstreamVideoPage: View {
                 }
                 .disabled(saving)
                 .accessibilityIdentifier("douyin.save")
+            }
+            if let aiHost, isCurrent, item.live == nil,
+               aiHost.selectedID == item.id, offlinePlayback?.onlineActionsAllowed != false {
+                DYAIMenuButton { aiHost.openAI.send(item.id) }
             }
             // 表层：铺满宽度 / 界面模式 / 倍速 / 静音 / 听书 / 自动连播。
             Section {
@@ -5270,6 +5331,15 @@ private struct DYHorizontalCommentCloseButton: UIViewRepresentable {
 }
 
 struct DYCommentPanel: View {
+    @Environment(\.dyAIHost) private var aiHost
+    @Environment(\.dyAIExplicitEntry) private var aiExplicitEntry
+    @State private var usesFocusedComment = true
+    private let aiStore = DYAIStore.shared
+
+    private var allowsAI: Bool { aweme.live == nil && aiHost != nil }
+    private var showsAI: Bool {
+        allowsAI && !showsCaption && !(focus != nil && usesFocusedComment && !aiExplicitEntry) && aiStore.tab == .ai
+    }
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @Environment(\.horizontalSizeClass) private var hSize
@@ -5423,6 +5493,61 @@ struct DYCommentPanel: View {
         .accessibilityIdentifier("douyin.comments.relatedSearch")
     }
 
+    @ViewBuilder
+    private var panelTabs: some View {
+        if allowsAI && !showsCaption {
+            HStack(spacing: 0) {
+                if showsAI {
+                    Button {
+                        usesFocusedComment = false
+                        aiStore.tab = .comments
+                    } label: {
+                        Text("评论")
+                            .frame(minWidth: 48, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("douyin.comments.tab.comments")
+                    .foregroundStyle(.themeTextSecondary)
+                } else {
+                    let count = Text(DYFormat.count(total)).font(.caption)
+                    (total > 0 ? Text("评论 \(count)") : Text("评论"))
+                        .frame(minWidth: 48, minHeight: 44)
+                        .foregroundStyle(.themeTextPrimary)
+                        .accessibilityIdentifier("douyin.comments.title")
+                        .accessibilityAddTraits(.isSelected)
+                }
+                Button {
+                    usesFocusedComment = false
+                    aiStore.tab = .ai
+                } label: {
+                    Text("AI")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("douyin.comments.tab.ai")
+                .accessibilityAddTraits(showsAI ? .isSelected : [])
+                .foregroundStyle(showsAI ? Color.themeTextPrimary : .themeTextSecondary)
+            }
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.plain)
+        } else {
+            commentTitle
+        }
+    }
+
+    private func panelArea<Comments: View>(@ViewBuilder comments: () -> Comments) -> some View {
+        ZStack {
+            comments()
+                .opacity(showsAI ? 0 : 1)
+                .allowsHitTesting(!showsAI)
+                .accessibilityHidden(showsAI)
+            if showsAI, aweme.live == nil, let aiHost {
+                DYAIPanel(bridge: bridge, aweme: aweme, host: aiHost, onClose: onClose, bottomInset: bottomSafeArea)
+                    .padding(.trailing, usesClassicComments ? trailingInset : 0)
+            }
+        }
+    }
+
     private var commentHeading: some View {
         VStack(spacing: 0) {
             Group {
@@ -5433,7 +5558,7 @@ struct DYCommentPanel: View {
                                 .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
                         }
                         HStack(spacing: 0) {
-                            commentTitle
+                            panelTabs
                             Spacer(minLength: 0)
                         }
                         .frame(minHeight: DYCommentHeaderInset.closeTarget)
@@ -5443,7 +5568,7 @@ struct DYCommentPanel: View {
                     .frame(minHeight: DYCommentHeaderInset.closeTarget)
                 } else {
                     ZStack(alignment: .trailing) {
-                        commentTitle.frame(maxWidth: .infinity)
+                        panelTabs.frame(maxWidth: .infinity)
                         closeButton
                     }
                     .frame(minHeight: showsCaption ? 30 : DYCommentHeaderInset.closeTarget)
@@ -5451,7 +5576,7 @@ struct DYCommentPanel: View {
             }
             .padding(.horizontal, 16)
             .padding(.trailing, showsCaption ? trailingInset : headerTrailingInset)
-            if !relatedWords.isEmpty {
+            if !showsAI && !relatedWords.isEmpty {
                 relatedSearch
                     .padding(.horizontal, 16)
                     .padding(.trailing, trailingInset)
@@ -5472,6 +5597,8 @@ struct DYCommentPanel: View {
             if usesClassicComments { classicBody } else { upstreamBody }
         }
         .modifier(DYCommentHeaderInsetMeasure(inset: $commentHeaderInset))
+        .onChange(of: showsAI) { _, _ in inputFocused = false }
+        .onDisappear { inputFocused = false }
         .accessibilityValue(usesClassicComments ? "经典评论" : "上游评论")
         .dyReloginSheet(isPresented: $showRelogin, bridge: bridge) { ok in
             sendErr = ok ? "已核验账号资料；评论权限未确认，草稿已保留，请勿连续重发" : "未完成账号核验；原登录和草稿未自动清理"
@@ -5481,8 +5608,7 @@ struct DYCommentPanel: View {
     private var upstreamBody: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(total > 0 ? "\(DYFormat.count(total)) 条评论" : "评论").font(.subheadline.weight(.semibold))
-                    .accessibilityIdentifier("douyin.comments.title")
+                panelTabs
                 Spacer()
                 closeButton
             }
@@ -5496,6 +5622,36 @@ struct DYCommentPanel: View {
             .accessibilityIdentifier("douyin.comments.header")
             .padding(.top, commentHeaderInset)
             Divider()
+            panelArea { upstreamComments }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.comments.panel")
+        .padding(.trailing, fillsPane ? trailingInset : 0)
+        .background {
+            if fillsPane { Color.ddBackground } else { GlassBackground() }
+        }
+        .modifier(DYRailReservedNudge(disabled: fillsPane))
+        .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
+        .fullScreenCover(item: $relatedQuery) { query in
+            DYRelatedSearchScreen(bridge: bridge, word: query.word)
+        }
+        .onDisappear { saveCommentPosition() }
+        .onReceive(bridge.$signReady) { ok in signDone(ok) }
+    }
+
+    private var commentPagination: some View {
+        ProgressView().frame(maxWidth: .infinity)
+            .onAppear { paginateIfVisible() }
+            .onChange(of: showsAI) { _, _ in paginateIfVisible() }
+    }
+
+    private func paginateIfVisible() {
+        guard !showsAI else { return }
+        Task { await load() }
+    }
+
+    private var upstreamComments: some View {
+        VStack(spacing: 0) {
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -5514,8 +5670,7 @@ struct DYCommentPanel: View {
                         Text(error).font(.caption).foregroundStyle(theme.status.danger.color(for: scheme))
                     }
                     if hasMore {
-                        ProgressView().frame(maxWidth: .infinity)
-                            .onAppear { Task { await load() } }
+                        commentPagination
                     } else if items.isEmpty {
                         Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary).frame(maxWidth: .infinity)
                     }
@@ -5524,7 +5679,7 @@ struct DYCommentPanel: View {
                 .padding(16)
             }
             .accessibilityIdentifier("douyin.comments.list")
-            .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll))
+            .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll || showsAI))
             .onChange(of: pendingRestoreID) { _, id in restoreUpstreamCommentPosition(proxy, to: id) }
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(TapGesture().onEnded { if inputFocused, !replyAutoKeyboard { inputFocused = false } })
@@ -5555,19 +5710,6 @@ struct DYCommentPanel: View {
             Divider()
             inputBar
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("douyin.comments.panel")
-        .padding(.trailing, fillsPane ? trailingInset : 0)
-        .background {
-            if fillsPane { Color.ddBackground } else { GlassBackground() }
-        }
-        .modifier(DYRailReservedNudge(disabled: fillsPane))
-        .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
-        .fullScreenCover(item: $relatedQuery) { query in
-            DYRelatedSearchScreen(bridge: bridge, word: query.word)
-        }
-        .onDisappear { saveCommentPosition() }
-        .onReceive(bridge.$signReady) { ok in signDone(ok) }
     }
 
     private var classicBody: some View {
@@ -5591,6 +5733,12 @@ struct DYCommentPanel: View {
     private var panelContent: some View {
         VStack(spacing: 0) {
             if !showsCaption { commentHeading.padding(.top, commentHeaderInset) }
+            panelArea { classicComments }
+        }
+    }
+
+    private var classicComments: some View {
+        VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -5619,8 +5767,7 @@ struct DYCommentPanel: View {
                                     .frame(maxWidth: .infinity)
                             }
                             if hasMore {
-                                ProgressView().frame(maxWidth: .infinity)
-                                    .onAppear { Task { await load() } }
+                                commentPagination
                             } else if items.isEmpty {
                                 Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary)
                                     .frame(maxWidth: .infinity)
@@ -5637,7 +5784,7 @@ struct DYCommentPanel: View {
                 .modifier(DYScrollTopObserver(atTop: $listAtTop))
                 .modifier(DYPanelDismissGesture(isAtTop: listAtTop, allowsSwipeRight: true, onClose: onClose))
                 .accessibilityIdentifier("douyin.comments.list")
-                .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll))
+                .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll || showsAI))
                 .task(id: pendingRestoreID) {
                     guard !showsCaption, let id = pendingRestoreID else { return }
                     await restoreCommentPosition(proxy, to: id)
@@ -6369,6 +6516,7 @@ struct DYCommentPanel: View {
     }
 
     private func load() async {
+        guard !showsAI, !Task.isCancelled else { return }
         if items.isEmpty, focus == nil, !restoredFromMemory, let m = DYCommentMemory.shared.take(aweme.id) {
             // 关掉再开：直接用上次加载好的评论和楼中楼，不重新拉
             restoredFromMemory = true

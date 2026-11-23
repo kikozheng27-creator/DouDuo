@@ -1355,6 +1355,7 @@ struct DYListPlayer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var preloader = DYPreloader()
     @State private var showComments = false
+    @State private var aiHost = DYAIHost()
     @State private var toast: String?
     @State private var showSettings = false
     @State private var web: DYWebTarget?
@@ -1402,7 +1403,8 @@ struct DYListPlayer: View {
     private var allowsOnlineActions: Bool { !offlineLibrary || !networkIsOffline }
 
     var body: some View {
-        DYCommentPlayerLayout(bridge: bridge, aweme: current, showComments: $showComments, focus: commentFocus,
+        DYCommentPlayerLayout(bridge: bridge, aweme: current, showComments: $showComments,
+                              focus: commentFocus?.awemeID == current?.id ? commentFocus : nil,
                               onBack: { dismiss() }, backIdentifier: offlineLibrary ? "offline.library.close" : "douyin.list.back",
                               allowsComments: allowsOnlineActions, allowsResidentComments: !offlineLibrary) { insets in
             ZStack(alignment: .topLeading) {
@@ -1417,6 +1419,8 @@ struct DYListPlayer: View {
                 }
             }
         }
+        .modifier(DYAIHostLifetime(host: aiHost,
+                                   selection: .init(awemeID: current?.live == nil ? current?.id : nil)))
         // 左缘右滑返回上一层（博主主页 / 我的 / 搜索结果 / 消息里点开的视频）
         .dyEdgeBack(enabled: searchSession == nil) { dismiss() }
         .accessibilityElement(children: .contain)
@@ -2953,6 +2957,7 @@ struct DYFollowFeed: View {
     let onLogin: () -> Void
     let onToast: (String) -> Void
     let onComments: (DYAweme) -> Void
+    var onSelection: ((DYAweme?) -> Void)? = nil
     var onShowRecommendations: (() -> Void)? = nil
     /// 经典模式把列表模型留在不会随频道切换销毁的屏幕上，避免每次进入都重新请求。
     var retainedList: DYPagedModelHolder? = nil
@@ -2975,6 +2980,7 @@ struct DYFollowFeed: View {
 
     var body: some View {
         let m = list.model(bridge)
+        let selected = m.items.first { $0.id == currentID.wrappedValue }
         ZStack {
             if m.items.isEmpty {
                 VStack(spacing: 12) {
@@ -3064,6 +3070,7 @@ struct DYFollowFeed: View {
             preloader.update(m.items, current: i)
             if i >= m.items.count - 4 { Task { await m.loadMore() } }
         }
+        .onChange(of: selected, initial: true) { _, item in onSelection?(item) }
         // 关注页只放关注作品。关注主播开播统一走直播页的「我的关注」。
         .onChange(of: active) { _, a in if !a { preloader.clear() } }
         .onDisappear { preloader.clear() }

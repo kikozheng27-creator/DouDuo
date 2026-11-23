@@ -36,6 +36,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
     /// 布局结果回报给外层（菜单让位、顶栏宽度等）
     var onLayout: (_ resident: Bool, _ bookFold: Bool) -> Void = { _, _ in }
 
+    @Environment(\.dyAIHost) private var aiHost
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     /// 半折叠下半屏：评论 4 秒没人碰 → 触控板
@@ -53,7 +54,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
             ? DYInlineCommentPlacement(geo, aweme: aweme, enabled: stacksLandscapeComments,
                                        showsCaption: showsCaption, usesCompactPanel: stacksLandscapeComments)
             : nil
-        let layout = DYCommentPaneMetrics(geo, isPresented: !showSearch && (showsAuthorPane || (showComments && placement == nil)),
+        let layout = DYCommentPaneMetrics(geo, isPresented: !showSearch && (showsAuthorPane || (!isLive && showComments && placement == nil)),
                                           allowsResident: !showSearch && !isLive,
                                           paneFraction: showsAuthorPane ? 0.5 : nil,
                                           keepsSideBySide: showsAuthorPane && (authorPane?.workOpen ?? false))
@@ -76,7 +77,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                     if showsAuthorPane {
                         author()
                             .padding(.trailing, layout.trailingInset)
-                    } else if let cur = aweme {
+                    } else if !isLive, let cur = aweme, cur.live == nil {
                         DYCommentPanel(bridge: bridge, aweme: cur,
                                        onClose: layout.resident && !showsCaption ? nil : { showComments = false },
                                        fillsPane: true,
@@ -160,11 +161,13 @@ struct DYCommentStage<Feed: View, Author: View>: View {
         .modifier(DYInlineCommentOverlay(placement: placement, bridge: bridge, aweme: aweme,
                                          onClose: { showComments = false }))
         .dyBottomSheet(isPresented: Binding(
-            get: { !showSearch && showComments && placement == nil && !layout.sideBySide && !layout.resident },
+            get: { !isLive && !showSearch && showComments && placement == nil && !layout.sideBySide && !layout.resident },
             set: { if placement == nil && !(authorPane?.supportsSidePanel ?? false) && !layout.resident { showComments = $0 } }
-        ), kind: .comments, hidesStatusBar: hidesCommentStatus) {
-            if let cur = aweme {
+        ), kind: .comments, hidesStatusBar: hidesCommentStatus,
+           onDismiss: { aiHost?.bottomCommentsDidDismiss.send(()) }) {
+            if !isLive, let cur = aweme, cur.live == nil {
                 DYCommentSheet(bridge: bridge, aweme: cur, onClose: { showComments = false })
+                    .environment(\.dyAIBottomCommentSheet, true)
             }
         }
     }
