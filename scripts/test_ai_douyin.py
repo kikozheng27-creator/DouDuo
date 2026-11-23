@@ -596,9 +596,10 @@ def verify_classic_controls():
     assert ".position(x: placement.frame.midX, y: placement.frame.midY)" in overlay
     assert ".onGeometryChange(for: CGRect.self)" in overlay and ".onHingeChange { _, _ in anchors.geometryChanged() }" in overlay
     probe = dock.split("private struct DYAIBubblePositionReader:", 1)[1].split("/// Keep the same avatar footprint", 1)[0]
-    assert all(f"let {role}Frame = visibleFrame(of: {role}, in: window)" in probe
-               for role in ("railEnd", "capsule", "dock"))
-    assert "DYAIBubbleFit.frame(railEnd: railEndFrame, capsule: capsuleFrame, dock: dockFrame," in probe
+    assert "anchors.railEnd.matchingRail(with: anchors.capsule, visibleFrame: measure)" in probe
+    assert "anchors.dock.visible(using: measure).first?.frame" in probe
+    assert "self.visibleFrame(of: marker, in: window)" in probe
+    assert "DYAIBubbleFit.frame(railEnd: pair.railEndFrame, capsule: pair.capsuleFrame, dock: dockFrame," in probe
     assert r"reserved: reserved.filter(\.isActive).map(\.frame)" in probe and "window.reservedRegions(kind: .division)" in probe
     assert "wasVisible: placement != nil" in probe
     assert "Timer" not in probe and "repeats: true" not in probe
@@ -613,13 +614,21 @@ def verify_classic_controls():
     assert "displayLink?.invalidate()" in probe and "view.stopTracking()" in probe
     fit = dock.split("private enum DYAIBubbleFit", 1)[1].split("struct DYAIBubbleOverlay:", 1)[0]
     assert all(value not in fit + probe for value in ("262", "90", "slotHeight", "dockClearance", "availableBelowControls"))
+    marker = dock.split("struct DYAIBubbleAnchor:", 1)[1].split("private enum DYAIBubbleFit", 1)[0]
+    assert "if window == nil { unregister() }" in marker
+    register = marker.split("func register(needsResync:", 1)[1].split("func makeUIView", 1)[0]
+    assert register.index("guard window != nil, let anchors, let role") < register.index("anchors[keyPath: role].insert(self)")
+    assert "anchors[keyPath: role].remove(self)" in marker
+    assert "view.unregister()" in marker.split("static func dismantleUIView", 1)[1]
+    assert "view.register(needsResync: changed)" in marker
     print("PASS on-demand window close button tracking and classic-only AI dock action")
 
 
 def bubble_fit_test():
     dock = (APP / "DYNavigationDock.swift").read_text(encoding="utf-8")
     fit = dock.split("private enum DYAIBubbleFit {", 1)[1].split("\n@available", 1)[0]
-    return "\nprivate enum DYAIBubbleFit {" + fit + r'''
+    candidates = dock.split("struct DYAIBubbleCandidates<", 1)[1].split("\nextension View", 1)[0]
+    return "\nstruct DYAIBubbleCandidates<" + candidates + "\nprivate enum DYAIBubbleFit {" + fit + r'''
 let railEnd = CGRect(x: 240, y: 150, width: 44, height: 50)
 let capsule = CGRect(x: 240, y: 20, width: 44, height: 188)
 let window = CGRect(x: 0, y: 0, width: 300, height: 400)
@@ -640,6 +649,39 @@ precondition(bubble(dock: 330, lastControl: railEnd.offsetBy(dx: 1, dy: 0)) == n
 precondition(bubble(dock: 330, reserved: [CGRect(x: 0, y: 235, width: 300, height: 0)]) == nil)
 precondition(bubble(dock: 330, bounds: CGRect(x: 0, y: 0, width: 270, height: 400)) == nil)
 print("PASS measured AI bubble fit: last rail control, capsule, bottom bar, hinge, window and hysteresis")
+
+final class Marker {
+    let frame: CGRect
+    var visible = true
+    init(_ frame: CGRect) { self.frame = frame }
+}
+
+var railEnds = DYAIBubbleCandidates<Marker>()
+var capsules = DYAIBubbleCandidates<Marker>()
+let previous = Marker(railEnd)
+let current = Marker(railEnd.offsetBy(dx: -60, dy: 0))
+let previousCapsule = Marker(capsule)
+let currentCapsule = Marker(capsule.offsetBy(dx: -60, dy: 0))
+let measure: (Marker) -> CGRect? = { $0.visible ? $0.frame : nil }
+precondition(railEnds.insert(previous) && railEnds.insert(current) && !railEnds.insert(current))
+precondition(capsules.insert(previousCapsule) && capsules.insert(currentCapsule))
+precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === current)
+currentCapsule.visible = false
+precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === previous)
+currentCapsule.visible = true
+precondition(railEnds.remove(current) && !railEnds.remove(current))
+precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === previous)
+previous.visible = false
+precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure) == nil)
+weak var released: Marker?
+do {
+    let transient = Marker(railEnd)
+    released = transient
+    precondition(railEnds.insert(transient))
+}
+precondition(released == nil)
+precondition(railEnds.visible(using: measure).isEmpty)
+print("PASS weak visible rail candidates, capsule pairing and fallback")
 '''
 
 

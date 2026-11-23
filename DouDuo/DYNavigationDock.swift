@@ -433,17 +433,56 @@ extension EnvironmentValues {
 
 @MainActor
 final class DYAIBubbleAnchors {
-    weak var railEnd: DYAIBubbleAnchor.Marker?
-    weak var capsule: DYAIBubbleAnchor.Marker?
-    weak var dock: DYAIBubbleAnchor.Marker?
+    var railEnd = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
+    var capsule = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
+    var dock = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
     fileprivate weak var probe: DYAIBubblePositionReader.Probe?
 
     func geometryChanged() { probe?.resync() }
 }
 
+struct DYAIBubbleCandidates<Marker: AnyObject> {
+    private final class Entry {
+        weak var marker: Marker?
+        init(_ marker: Marker) { self.marker = marker }
+    }
+
+    private var entries: [Entry] = []
+
+    mutating func insert(_ marker: Marker) -> Bool {
+        entries.removeAll { $0.marker == nil }
+        guard !entries.contains(where: { $0.marker === marker }) else { return false }
+        entries.append(Entry(marker))
+        return true
+    }
+
+    mutating func remove(_ marker: Marker) -> Bool {
+        let contained = entries.contains { $0.marker === marker }
+        entries.removeAll { $0.marker == nil || $0.marker === marker }
+        return contained
+    }
+
+    func visible(using measure: (Marker) -> CGRect?) -> [(marker: Marker, frame: CGRect)] {
+        entries.reversed().compactMap { entry in
+            guard let marker = entry.marker, let frame = measure(marker) else { return nil }
+            return (marker, frame)
+        }
+    }
+
+    func matchingRail(with capsules: Self, visibleFrame: (Marker) -> CGRect?)
+        -> (railEnd: Marker, railEndFrame: CGRect, capsuleFrame: CGRect)? {
+        let visibleCapsules = capsules.visible(using: visibleFrame)
+        for railEnd in visible(using: visibleFrame) {
+            guard let capsule = visibleCapsules.first(where: { $0.frame.contains(railEnd.frame) }) else { continue }
+            return (railEnd.marker, railEnd.frame, capsule.frame)
+        }
+        return nil
+    }
+}
+
 extension View {
     func measureAIBubbleAnchor(_ anchors: DYAIBubbleAnchors?,
-                               role: ReferenceWritableKeyPath<DYAIBubbleAnchors, DYAIBubbleAnchor.Marker?>,
+                               role: DYAIBubbleAnchor.Role,
                                boost: DYBoostControl? = nil) -> some View {
         background {
             if let anchors {
@@ -455,20 +494,22 @@ extension View {
 }
 
 struct DYAIBubbleAnchor: UIViewRepresentable {
+    typealias Role = ReferenceWritableKeyPath<DYAIBubbleAnchors, DYAIBubbleCandidates<Marker>>
     let anchors: DYAIBubbleAnchors
-    let role: ReferenceWritableKeyPath<DYAIBubbleAnchors, Marker?>
+    let role: Role
     var boost: DYBoostControl? = nil
 
     final class Marker: UIView {
         weak var boost: DYBoostControl?
         weak var anchors: DYAIBubbleAnchors?
-        var role: ReferenceWritableKeyPath<DYAIBubbleAnchors, Marker?>?
+        var role: Role?
         private var lastFrame: CGRect?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             lastFrame = window.map { convert(bounds, to: $0) }
-            anchors?.geometryChanged()
+            if window == nil { unregister() }
+            else { register(needsResync: true) }
         }
 
         override func layoutSubviews() {
@@ -480,8 +521,15 @@ struct DYAIBubbleAnchor: UIViewRepresentable {
         }
 
         func unregister() {
-            if let anchors, let role, anchors[keyPath: role] === self {
-                anchors[keyPath: role] = nil
+            if let anchors, let role, anchors[keyPath: role].remove(self) {
+                anchors.geometryChanged()
+            }
+        }
+
+        func register(needsResync: Bool) {
+            guard window != nil, let anchors, let role else { return }
+            let changed = anchors[keyPath: role].insert(self)
+            if changed || needsResync {
                 anchors.geometryChanged()
             }
         }
@@ -495,15 +543,18 @@ struct DYAIBubbleAnchor: UIViewRepresentable {
 
     func updateUIView(_ view: Marker, context: Context) {
         if view.anchors !== anchors || view.role != role { view.unregister() }
-        let changed = anchors[keyPath: role] !== view || view.boost !== boost
+        let changed = view.boost !== boost
         view.boost = boost
         view.anchors = anchors
         view.role = role
-        anchors[keyPath: role] = view
-        if changed { anchors.geometryChanged() }
+        view.register(needsResync: changed)
     }
 
-    static func dismantleUIView(_ view: Marker, coordinator: ()) { view.unregister() }
+    static func dismantleUIView(_ view: Marker, coordinator: ()) {
+        view.unregister()
+        view.anchors = nil
+        view.role = nil
+    }
 }
 
 private enum DYAIBubbleFit {
@@ -670,17 +721,17 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         }
 
         private func measure() -> Placement? {
-            guard #available(iOS 27.1, *), let window, !bounds.isEmpty,
-                  let railEnd = anchors?.railEnd, let railEndFrame = visibleFrame(of: railEnd, in: window),
-                  let capsule = anchors?.capsule, let capsuleFrame = visibleFrame(of: capsule, in: window),
-                  let dock = anchors?.dock, let dockFrame = visibleFrame(of: dock, in: window) else { return nil }
+            guard #available(iOS 27.1, *), let window, !bounds.isEmpty, let anchors else { return nil }
+            let measure = { (marker: DYAIBubbleAnchor.Marker) in self.visibleFrame(of: marker, in: window) }
+            guard let pair = anchors.railEnd.matchingRail(with: anchors.capsule, visibleFrame: measure),
+                  let dockFrame = anchors.dock.visible(using: measure).first?.frame else { return nil }
             let reserved = window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion)
-            guard let frame = DYAIBubbleFit.frame(railEnd: railEndFrame, capsule: capsuleFrame, dock: dockFrame,
+            guard let frame = DYAIBubbleFit.frame(railEnd: pair.railEndFrame, capsule: pair.capsuleFrame, dock: dockFrame,
                                                  window: window.bounds, reserved: reserved.filter(\.isActive).map(\.frame),
                                                  wasVisible: placement != nil) else { return nil }
             let localFrame = convert(frame, from: window)
             guard bounds.contains(localFrame) else { return nil }
-            return Placement(frame: localFrame, boost: railEnd.boost)
+            return Placement(frame: localFrame, boost: pair.railEnd.boost)
         }
 
         private func visibleFrame(of view: UIView, in window: UIWindow) -> CGRect? {
