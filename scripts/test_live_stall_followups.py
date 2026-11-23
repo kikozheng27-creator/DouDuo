@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check live interruption rebuilds and post-ready picture recovery."""
+"""Check live interruption rebuilds, picture recovery and PiP preparation."""
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text(encoding="utf-8")
 MODEL = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text(encoding="utf-8")
 ADAPTIVE_POLICY = ROOT / "DouDuo/DYLiveAdaptiveQuality.swift"
+PIP_POLICY = ROOT / "DouDuo/DYLivePiPPolicy.swift"
 
 
 def method(source, signature):
@@ -497,6 +498,105 @@ class PictureWatchdogTests(unittest.TestCase):
             body = method(MODEL, signature)
             self.assertIn("suspendPictureWatchdog()", body)
             self.assertNotIn("policy.rearm(", body)
+
+
+class LivePiPPreparationTests(unittest.TestCase):
+    def test_cellular_deferral_event_sequences(self):
+        scenarios = """
+var deferral = DYLivePiPDeferral()
+deferral.noteReady(at: 100)
+precondition(deferral.permitsPreparation(isCellular: false, roomEntered: false, manual: false, at: 100))
+precondition(!deferral.deferredThisGeneration)
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 101))
+precondition(deferral.deferredThisGeneration)
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: true, at: 105))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 106))
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 107))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 109))
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 110)) // retry
+
+deferral = DYLivePiPDeferral()
+deferral.noteReady(at: 100)
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 100))
+precondition(!deferral.permitsPreparation(isCellular: false, roomEntered: false, manual: false, at: 105))
+precondition(deferral.permitsPreparation(isCellular: false, roomEntered: true, manual: false, at: 106))
+deferral.noteReady(at: 150) // resume in the same generation
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 159))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 160))
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 160))
+
+deferral = DYLivePiPDeferral()
+deferral.noteReady(at: 100)
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 105))
+var attempts = DYLivePiPAttempts()
+precondition(attempts.record(.notLoaded) == DYLivePiPAttempts.retryDelay)
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 107),
+             "a manual-first retry must not prepare in the feed preview")
+precondition(deferral.deferredThisGeneration)
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 108))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "main.swift").write_text(scenarios, encoding="utf-8")
+            subprocess.run(["swiftc", str(PIP_POLICY), "main.swift", "-o", "scenarios"],
+                           cwd=path, check=True, timeout=60)
+            subprocess.run([str(path / "scenarios")], cwd=path, check=True, timeout=5)
+
+    def test_wifi_guards_and_manual_request_match_baseline(self):
+        prepare = method(MODEL, "private func preparePiPHandoffIfNeeded(manual: Bool)")
+        guards = [line.strip() for line in prepare.split("        let input = featuredPiPInput", 1)[0].splitlines()
+                  if line.strip().startswith(("guard ", "if "))]
+        self.assertEqual(guards, [
+            "guard ownedAdaptiveTrial == nil else { return }",
+            'if ProcessInfo.processInfo.environment["DOUDUO_LIVE_NO_PIP_PREP"] == "1" {',
+            "guard pipSession.pictureInPictureController.supported,",
+            "guard !pipRetryPending,",
+        ])
+        self.assertIn("""              let roomID = loadedRoom, roomID == currentID, roomID == roomRef?.id,
+              roomRef?.isAudioOnly != true, !audioInterrupted, !browsing else {""", prepare)
+        self.assertIn("""        let decision = pipHandoffDecision(
+            vlcShowsPicture: ready && vlc.mediaPlayer.hasVideoOut,
+            handoffInProgress: pipSession.phase != .idle,
+            appActive: UIApplication.shared.applicationState == .active,
+            coverHold: DDPlayback.shared.coverHold)
+        guard !pipRetryPending,
+              case .prepare(let quality, let warmsOnItemReady) = decision,
+              liveCanProgress,
+              let listedHLS = playbackHLSURL(for: quality) else {""", prepare)
+        self.assertIn("guard pipAttempts.mayPrepare,\n              pipDeferral.permitsPreparation", prepare)
+        self.assertIn("roomEntered: entered && visible, manual: manual", prepare)
+        self.assertLess(prepare.index("pipDeferral.permitsPreparation"), prepare.index("pipSession.prepareHandoff("))
+        request = method(MODEL, "func requestLivePiP()")
+        self.assertIn("""        if let notice = DYLivePiPPolicy.manualUnavailableMessage(readiness: pipReadiness) {
+            manualPiPNotice = notice
+            preparePiPHandoffIfNeeded(manual: true)
+            return
+        }
+        releaseWarm(reason: "pip-start")
+        if !pipSession.requestManualPiP() {""", request)
+        self.assertEqual(MODEL.count("pipSession.requestManualPiP()"), 1)
+        retry = method(MODEL, "private func handlePiPPrepFailure(")
+        self.assertIn("self.preparePiPHandoffIfNeeded()", retry)
+
+    def test_deferred_polling_preserves_watchdog_and_native_read_guards(self):
+        poll = method(MODEL, "private func checkDeferredPiPPreparation()")
+        self.assertIn("guard pipDeferral.deferredThisGeneration, entered, visible, ready", poll)
+        enter = method(MODEL, "func enterRoom()")
+        self.assertLess(enter.index("entered = true"), enter.index("checkDeferredPiPPreparation()"))
+        sampler = method(MODEL, "private func playbackStatsHandler(")
+        self.assertIn("""        guard watchPicture || applyAdaptive != nil else {
+            checkDeferredPiPPreparation()
+            return nil
+        }""", sampler)
+        recovery = sampler.index("self.tryNextSource(reason: .playback, generation: generation, noPicture: true)")
+        release = sampler.index("self.checkDeferredPiPPreparation()")
+        self.assertLess(recovery, release)
+        self.assertIn("return", sampler[recovery:release])
+        self.assertNotIn("pipDeferral", sampler)
+        self.assertIn("pipDeferral.noteReady(at: ProcessInfo.processInfo.systemUptime)",
+                      method(MODEL, "@Published var ready = false"))
+        for signature in ("@Published var currentID: String?", "private(set) var streamGeneration = UUID()"):
+            self.assertIn("pipDeferral = DYLivePiPDeferral()", method(MODEL, signature))
 
 
 if __name__ == "__main__":

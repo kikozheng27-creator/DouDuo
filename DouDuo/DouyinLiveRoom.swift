@@ -242,6 +242,7 @@ final class DYLiveModel: ObservableObject {
     @Published var currentID: String? {
         didSet {
             if currentID != oldValue {
+                pipDeferral = DYLivePiPDeferral()
                 clearQualityNoticeForVisit()
                 clearAutomaticSourceHistory()
             }
@@ -253,7 +254,9 @@ final class DYLiveModel: ObservableObject {
     private(set) var fetchedAt = Date.distantPast
     @Published var ready = false {
         didSet {
-            if !ready {
+            if ready {
+                pipDeferral.noteReady(at: ProcessInfo.processInfo.systemUptime)
+            } else {
                 suspendPictureWatchdog()
                 resetAdaptiveEvidence()
             }
@@ -399,7 +402,7 @@ final class DYLiveModel: ObservableObject {
         guard !pipSession.manualRequestInProgress, !pipSession.pipActive else { return }
         if let notice = DYLivePiPPolicy.manualUnavailableMessage(readiness: pipReadiness) {
             manualPiPNotice = notice
-            preparePiPHandoffIfNeeded()
+            preparePiPHandoffIfNeeded(manual: true)
             return
         }
         releaseWarm(reason: "pip-start")
@@ -455,6 +458,7 @@ final class DYLiveModel: ObservableObject {
     private var closedPiPResumeObserver: AnyCancellable?
     private var pipSessionChange: AnyCancellable?
     private var adaptivePiPPhaseChange: AnyCancellable?
+    private var pipDeferral = DYLivePiPDeferral()
     /// 预备时限、试播时限和失败后的那一次重试共用这一个任务；取消预备时一起取消。
     private var pipPrepareTask: Task<Void, Never>?
     /// 这一代流里 HLS 预备的失败记账；换源、换房、重连从零开始。
@@ -597,7 +601,12 @@ final class DYLiveModel: ObservableObject {
     private var startupAnchor: TimeInterval?
     private var didExtendStartup = false
     private(set) var streamGeneration = UUID() {
-        didSet { if streamGeneration != oldValue { adaptiveTrial = nil } }
+        didSet {
+            if streamGeneration != oldValue {
+                adaptiveTrial = nil
+                pipDeferral = DYLivePiPDeferral()
+            }
+        }
     }
     private let lifecycleID = UUID()
     private var visible = false
@@ -1862,8 +1871,11 @@ final class DYLiveModel: ObservableObject {
         let watchPicture = pictureWatchdog?.load == load && canWatchVLCPicture
         if !watchPicture, pictureWatchdog != nil { suspendPictureWatchdog() }
         let applyAdaptive = adaptiveQualityStatsHandler(at: time)
-        guard watchPicture || applyAdaptive != nil,
-              let room = loadedRoom, let player = controller.mediaPlayer, let media = player.media else { return nil }
+        guard watchPicture || applyAdaptive != nil else {
+            checkDeferredPiPPreparation()
+            return nil
+        }
+        guard let room = loadedRoom, let player = controller.mediaPlayer, let media = player.media else { return nil }
         let generation = streamGeneration
         let epoch = pictureEpoch
         let wasBuffering = player.state == .buffering
@@ -1893,6 +1905,10 @@ final class DYLiveModel: ObservableObject {
             }
             // Picture recovery owns this tick if both policies could switch sources.
             applyAdaptive?(read)
+            if controller === self.vlc, self.streamGeneration == generation,
+               controller.loadID == load, self.currentID == room {
+                self.checkDeferredPiPPreparation()
+            }
         }
     }
 
@@ -2176,9 +2192,21 @@ final class DYLiveModel: ObservableObject {
         ready = false; playbackError = nil; playbackVideoSize = .zero
     }
 
-    /// VLC 已经出画后才在下面静音预备 HLS；HLS 有可显示的首帧才静音试播，真正播起来才接管，否则一直留在 VLC。
-    /// 冷启动首帧和预热接手都走这里。回到前台或暂时性失败后也可重新准备。
+    // 在采样和进房时复查蜂窝延迟。
+    private func checkDeferredPiPPreparation() {
+        guard pipDeferral.deferredThisGeneration, entered, visible, ready,
+              !pipRetryPending, pipAttempts.mayPrepare, pipSession.phase == .idle,
+              UIApplication.shared.applicationState == .active, !DDPlayback.shared.coverHold else { return }
+        preparePiPHandoffIfNeeded()
+    }
+
     private func preparePiPHandoffIfNeeded() {
+        preparePiPHandoffIfNeeded(manual: false)
+    }
+
+    /// 冷启动和预热接手出画后静音预备同档 HLS，回前台或暂时失败后也可重试。
+    /// 蜂窝延迟只影响预备时机，启动仍由手动画中画入口负责。
+    private func preparePiPHandoffIfNeeded(manual: Bool) {
         guard ownedAdaptiveTrial == nil else { return }
         #if DEBUG
         // Experiment switch: the muted AVPlayer HLS prep shares the cellular link with VLC.
@@ -2225,7 +2253,10 @@ final class DYLiveModel: ObservableObject {
         if input != nil, let lastPreparedHLS, lastPreparedHLS != url, pipAttempts.failures > 0 {
             pipAttempts = DYLivePiPAttempts()
         }
-        guard pipAttempts.mayPrepare else { return }
+        guard pipAttempts.mayPrepare,
+              pipDeferral.permitsPreparation(isCellular: DYNetPath.shared.knownCellular == true,
+                                              roomEntered: entered && visible, manual: manual,
+                                              at: ProcessInfo.processInfo.systemUptime) else { return }
         lastPreparedHLS = url
         let generation = streamGeneration
         let preparedSource = sources.first
@@ -2759,6 +2790,7 @@ final class DYLiveModel: ObservableObject {
     func enterRoom() {
         clearQualityNoticeForVisit()
         entered = true; clean = false
+        checkDeferredPiPPreparation()
         #if DEBUG
         if loadedRoom != nil, loadedRoom == currentID, vlc.mediaPlayer.media != nil || playbackError != nil {
             stallProbe.startSampling()

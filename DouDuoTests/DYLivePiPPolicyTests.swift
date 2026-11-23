@@ -39,6 +39,65 @@ struct DYLivePiPPreparationTests {
         #expect(decision(vlcPlaysFLV: false, vlcQuality: "FULL_HD1", hlsQualities: ["HD1"]) == .skip(.hlsMissingAtQuality))
         #expect(decision(vlcQuality: nil) == .skip(.hlsMissingAtQuality))
     }
+
+    @Test func reentryUsesTheOriginalReadyDeadline() {
+        var deferral = DYLivePiPDeferral()
+        deferral.noteReady(at: 100)
+        let beforeEntering = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 100)
+        #expect(beforeEntering == false)
+        #expect(deferral.deferredThisGeneration)
+        deferral.noteReady(at: 150)
+        let beforeDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 159.99)
+        #expect(beforeDeadline == false)
+        let outsideAtDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 160)
+        #expect(outsideAtDeadline == false)
+        let insideAtDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 160)
+        #expect(insideAtDeadline)
+    }
+
+    @Test func wifiReleasesDeferredPreparationOnlyInTheRoom() {
+        var deferral = DYLivePiPDeferral()
+        deferral.noteReady(at: 100)
+        let initialWiFi = deferral.permitsPreparation(isCellular: false, roomEntered: false, manual: false, at: 100)
+        #expect(initialWiFi)
+        #expect(deferral.deferredThisGeneration == false)
+        let onCellular = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 105)
+        #expect(onCellular == false)
+        let wifiOutside = deferral.permitsPreparation(isCellular: false, roomEntered: false, manual: false, at: 110)
+        #expect(wifiOutside == false)
+        let wifiInside = deferral.permitsPreparation(isCellular: false, roomEntered: true, manual: false, at: 110)
+        #expect(wifiInside)
+    }
+
+    @Test func manualPreparationInTheRoomBypassesTheDeadlineForItsRetry() {
+        var deferral = DYLivePiPDeferral()
+        deferral.noteReady(at: 100)
+        let manualOutside = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: true, at: 100)
+        #expect(manualOutside == false)
+        let automaticBeforeTap = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 101)
+        #expect(automaticBeforeTap == false)
+        let manualInside = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 110)
+        #expect(manualInside)
+        let retryOutside = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 112)
+        #expect(retryOutside == false)
+        let retryInside = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 112)
+        #expect(retryInside)
+    }
+
+    @Test func firstManualPreparationKeepsItsRetryInsideTheRoom() {
+        var deferral = DYLivePiPDeferral()
+        var attempts = DYLivePiPAttempts()
+        deferral.noteReady(at: 100)
+        let firstPrepare = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 105)
+        #expect(firstPrepare)
+        #expect(deferral.deferredThisGeneration)
+        let retryDelay = attempts.record(.notLoaded)
+        #expect(retryDelay == DYLivePiPAttempts.retryDelay)
+        let retryInPreview = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 107)
+        #expect(retryInPreview == false)
+        let retryAfterReentry = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 108)
+        #expect(retryAfterReentry)
+    }
 }
 
 @Suite("直播画中画就绪")

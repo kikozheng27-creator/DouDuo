@@ -101,6 +101,26 @@ enum DYLivePiPIndicator: String, Equatable {
     case failed = "FAILED"
 }
 
+struct DYLivePiPDeferral {
+    private var readyAt: TimeInterval?
+    private var manualBypass = false
+    private(set) var deferredThisGeneration = false
+
+    mutating func noteReady(at time: TimeInterval) {
+        if readyAt == nil { readyAt = time }
+    }
+
+    mutating func permitsPreparation(isCellular: Bool, roomEntered: Bool, manual: Bool, at now: TimeInterval) -> Bool {
+        let withinCellularWindow = isCellular && readyAt.map { now < $0 + 60 } == true
+        if withinCellularWindow { deferredThisGeneration = true }
+        guard !deferredThisGeneration || roomEntered else { return false }
+        guard withinCellularWindow, !manualBypass else { return true }
+        guard manual else { return false }
+        manualBypass = true
+        return true
+    }
+}
+
 enum DYLivePiPPolicy {
     static let liveHandoffPrepareLimit: Duration = .seconds(10)
 
