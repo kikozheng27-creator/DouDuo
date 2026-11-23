@@ -277,6 +277,7 @@ console.log('PASS aiStreamJS chunking, collapse, parameters, suggestions, errors
 
 SWIFT_TEST = r'''
 import Foundation
+import CoreGraphics
 
 typealias Parser = DYAIAssistParse
 typealias Block = Parser.Block
@@ -499,16 +500,160 @@ def verify_integration():
     print("PASS source integration for signer lifecycle, privacy, account boundaries, live guards and scoped seek")
 
 
+def verify_classic_controls():
+    feed = (APP / "DouyinFeedView.swift").read_text(encoding="utf-8")
+    dock = (APP / "DYNavigationDock.swift").read_text(encoding="utf-8")
+    close = feed.split("private struct DYHorizontalCommentCloseButton:", 1)[1].split("struct DYCommentPanel:", 1)[0]
+    panel = feed.split("struct DYCommentPanel:", 1)[1].split("struct DYCommentMedia:", 1)[0]
+    header = panel.split("private var commentHeading:", 1)[1].split("var body:", 1)[0]
+    assert "if horizontalStatus && !showsCaption" in header
+    assert "DYHorizontalCommentCloseButton(" in header
+    geometry, representable = close.split("private struct DYWindowCommentCloseButton:", 1)
+    assert "DYCommentHeaderInset.closeTarget" in geometry
+    assert "DYWindowCommentCloseButton(tint: tint, onClose: onClose, globalFrame: globalFrame)" in geometry
+    assert ".onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { globalFrame = $0 }" in geometry
+    assert "anchor.resync(globalFrame: globalFrame)" in representable.split("func updateUIView", 1)[1]
+    assert 'button.accessibilityIdentifier = "douyin.comments.close"' in close
+    assert "window.addSubview(button)" in close
+    assert "weak var anchor: Anchor?" in close
+    assert "func sample() { anchor?.sampleFrame() }" in close
+    move = close.split("override func didMoveToWindow()", 1)[1].split("deinit", 1)[0]
+    assert "CADisplayLink(" not in move and move.index("stopSampling()") < move.index("resync()")
+    layout = close.split("override func layoutSubviews()", 1)[1].split("func resync(", 1)[0]
+    assert "resync()" in layout
+    resync = close.split("func resync(", 1)[1].split("func sampleFrame()", 1)[0]
+    assert "positionButton()" in resync and "globalFrame != lastGlobalFrame" in resync
+    assert "modelFrame != lastModelFrame" in resync
+    assert resync.index("guard let window, onClose != nil") < resync.index("guard geometryChanged || positionChanged")
+    assert resync.index("guard geometryChanged || positionChanged") < resync.index("lastChange = CACurrentMediaTime()")
+    assert resync.index("guard displayLink == nil") < resync.index("CADisplayLink(") and close.count("CADisplayLink(") == 1
+    assert "#selector(FrameObserver.sample)" in resync and "link.add(to: .main, forMode: .common)" in resync
+    assert "link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)" in resync
+    sample = close.split("func sampleFrame()", 1)[1].split("func positionButton()", 1)[0]
+    assert "if positionButton() {\n                lastChange = now" in sample
+    assert "else if now - lastChange >= 0.3 {\n                stopSampling()" in sample
+    position = close.split("func positionButton()", 1)[1].split("func stopSampling()", 1)[0]
+    assert "guard let window, onClose != nil else {\n                button.removeFromSuperview()" in position
+    assert "presentation.convert(presentation.bounds, to: windowLayer)" in position
+    assert "convert(bounds, to: window)" in position and "guard button.frame != frame else { return false }" in position
+    assert "anchor.stopTracking()" in close.split("static func dismantleUIView", 1)[1]
+    stop = close.split("func stopSampling()", 1)[1].split("func stopTracking()", 1)[0]
+    assert "displayLink?.invalidate()" in stop and "displayLink = nil" in stop
+    assert "stopSampling()" in close.split("func stopTracking()", 1)[1].split("func makeUIView", 1)[0]
+
+    classic = feed.split("struct DYClassicFeedScreen:", 1)[1].split("private extension Double", 1)[0]
+    assert re.search(r"chromeModeRaw == DDChromeMode\.duoClassic\.rawValue\s*\{\s*DYClassicFeedScreen\(", feed)
+    assert feed.count("DYAIBubbleOverlay(anchors: aiBubbleAnchors, onOpenAI: openAIAction)") == 1
+    assert "if !hidesVideoChrome, !cleanScreen, let openAIAction" in classic
+    assert "DYClassicBottomBarHost(tab: mainTab" in classic
+    bottom_bar = dock.split("struct DYClassicBottomBarHost", 1)[1]
+    assert r".measureAIBubbleAnchor(bubbleAnchors, role: \.dock)" in bottom_bar
+    assert "onDockResolved" not in classic and "onDockResolved" not in dock
+    standalone = (APP / "DouyinDuoLayout.swift").read_text(encoding="utf-8")
+    assert all(name not in standalone for name in ("DYAIBubbleOverlay", "bubbleAnchors:", "measureAIBubbleAnchor"))
+    assert feed.count("bubbleAnchors: currentBubbleAnchors") == 1 and "bubbleAnchors: currentBubbleAnchors" in classic
+    assert "!hidesVideoChrome && !cleanScreen && aiEntryWork != nil ? aiBubbleAnchors : nil" in classic
+    assert feed.count(r".environment(\.dyAIBubbleAnchors,") == 1
+    assert r".environment(\.dyAIBubbleAnchors, channel == tab ? currentBubbleAnchors : nil)" in classic
+    entry = classic.split("private var aiEntryWork:", 1)[1].split("private var moreExtrasMenu:", 1)[0]
+    assert "guard mainTab == .home, !feed.offlinePlayback," in entry
+    assert "let item = selectedCommentWork, item.live == nil else { return nil }" in entry
+    assert "case .live: nil" in classic.split("private var selectedCommentWork:", 1)[1].split("private var commentAweme:", 1)[0]
+    assert all(check in entry for check in ("guard let itemID = aiEntryWork?.id", "guard aiEntryWork?.id == itemID",
+        "authorTarget = nil", "captionItem = nil", "DYAIStore.shared.tab = .ai", "showComments = true"))
+    assert "DYAIMenuButton(action: openAIAction)" in classic.split("private var moreExtrasMenu:", 1)[1]
+
+    classic_page = feed.split("struct DYClassicVideoPage:", 1)[1].split("private struct DYHorizontalCommentCloseButton:", 1)[0]
+    assert re.search(r"let rail = actionCapsule\(fg, anchors: systemBars && isCurrent \? bubbleAnchors : nil\)"
+                     r"\s*\.modifier\(DYRailReservedNudge\(\)\)", classic_page)
+    capsule = classic_page.split("private func actionCapsule(", 1)[1].split("private func toolbarActions", 1)[0]
+    assert r".measureAIBubbleAnchor(anchors, role: \.capsule)" in capsule
+    assert capsule.index(".ddMediaGlassCapsule()") < capsule.index(".measureAIBubbleAnchor")
+    actions = classic_page.split("private func actions(_ fg: Color, anchors:", 1)[1].split("private func guardedAuthor", 1)[0]
+    assert re.search(r'"douyin.share"\) \{ showShare = true \}\s*\.measureAIBubbleAnchor\(anchors, role: \\.railEnd', actions)
+    native = dock.split("struct DYNativeVideoActions:", 1)[1].split("extension EnvironmentValues", 1)[0]
+    assert "private var railHeight: CGFloat { 262 }" in native
+    assert "private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }" in native
+    slot = native.split("private var slotHeight: CGFloat {", 1)[1].split("private var cleanButton:", 1)[0]
+    assert slot.strip() == """let minimum = railHeight + standaloneBottomClearance
+        guard !anchorFrame.isEmpty else { return minimum }
+        let preferred = (availableBelowControls - 112 + standaloneBottomClearance).rounded(.down)
+        let dockClearance: CGFloat = onBack == nil ? 90 : 66
+        return max(minimum, min(preferred, availableBelowControls - dockClearance))
+    }"""
+    assert r'ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar)' in native
+    assert ".frame(height: slotHeight, alignment: .bottom)" in native
+    assert "DYAIBubbleOverlay" not in native and "aiButton" not in native and "onOpenAI" not in native
+    assert "measureAIBubbleAnchor" not in native
+    marker_modifier = dock.split("func measureAIBubbleAnchor(", 1)[1].split("struct DYAIBubbleAnchor:", 1)[0]
+    assert re.search(r"some View \{\s*background \{\s*if let anchors \{\s*DYAIBubbleAnchor\([^)]+\)\s*\}\s*\}"
+                     r"\s*\.onGeometryChange\(for: CGRect.self\) \{ \$0.frame\(in: \.global\) \}"
+                     r" action: \{ _ in anchors\?\.geometryChanged\(\) \}\s*\}\s*\}\s*$", marker_modifier)
+    assert "if let bubbleAnchors" not in native and "if let bubbleAnchors" not in classic_page
+
+    overlay = dock.split("struct DYAIBubbleOverlay:", 1)[1].split("private struct DYAIBubblePositionReader:", 1)[0]
+    assert '.accessibilityIdentifier("douyin.ai.bubble")' in overlay and "onOpenAI()" in overlay
+    assert ".position(x: placement.frame.midX, y: placement.frame.midY)" in overlay
+    assert ".onGeometryChange(for: CGRect.self)" in overlay and ".onHingeChange { _, _ in anchors.geometryChanged() }" in overlay
+    probe = dock.split("private struct DYAIBubblePositionReader:", 1)[1].split("/// Keep the same avatar footprint", 1)[0]
+    assert all(f"let {role}Frame = visibleFrame(of: {role}, in: window)" in probe
+               for role in ("railEnd", "capsule", "dock"))
+    assert "DYAIBubbleFit.frame(railEnd: railEndFrame, capsule: capsuleFrame, dock: dockFrame," in probe
+    assert r"reserved: reserved.filter(\.isActive).map(\.frame)" in probe and "window.reservedRegions(kind: .division)" in probe
+    assert "wasVisible: placement != nil" in probe
+    assert "Timer" not in probe and "repeats: true" not in probe
+    assert "if view.anchors !== anchors { view.attach(to: anchors) }" in probe
+    resample = probe.split("func resync()", 1)[1].split("private func sample()", 1)[0]
+    first_trigger = "if displayLink == nil { sampleStartedAt = now }"
+    extend = "sampleUntil = min(now + 0.4, sampleStartedAt + 0.6)"
+    assert resample.index(first_trigger) < resample.index(extend) < resample.index("guard displayLink == nil") < resample.index("CADisplayLink(")
+    assert "CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)" in resample
+    sample_bubble = probe.split("private func sample()", 1)[1].split("private func stopSampling()", 1)[0]
+    assert re.fullmatch(r"\s*\{\s*if CACurrentMediaTime\(\) >= sampleUntil \{ stopSampling\(\) \}\s*refresh\(\)\s*\}\s*", sample_bubble)
+    assert "displayLink?.invalidate()" in probe and "view.stopTracking()" in probe
+    fit = dock.split("private enum DYAIBubbleFit", 1)[1].split("struct DYAIBubbleOverlay:", 1)[0]
+    assert all(value not in fit + probe for value in ("262", "90", "slotHeight", "dockClearance", "availableBelowControls"))
+    print("PASS on-demand window close button tracking and classic-only AI dock action")
+
+
+def bubble_fit_test():
+    dock = (APP / "DYNavigationDock.swift").read_text(encoding="utf-8")
+    fit = dock.split("private enum DYAIBubbleFit {", 1)[1].split("\n@available", 1)[0]
+    return "\nprivate enum DYAIBubbleFit {" + fit + r'''
+let railEnd = CGRect(x: 240, y: 150, width: 44, height: 50)
+let capsule = CGRect(x: 240, y: 20, width: 44, height: 188)
+let window = CGRect(x: 0, y: 0, width: 300, height: 400)
+let candidate = CGRect(x: 240, y: 212, width: 44, height: 44)
+func bubble(dock: CGFloat, visible: Bool = false, reserved: [CGRect] = [],
+            bounds: CGRect = window, lastControl: CGRect = railEnd) -> CGRect? {
+    DYAIBubbleFit.frame(railEnd: lastControl, capsule: capsule,
+                       dock: CGRect(x: 0, y: dock, width: 300, height: 50),
+                       window: bounds, reserved: reserved, wasVisible: visible)
+}
+precondition(bubble(dock: 330) == candidate)
+precondition(bubble(dock: 268) == candidate)
+precondition(bubble(dock: 267) == nil)
+precondition(bubble(dock: 260, visible: true) == candidate)
+precondition(bubble(dock: 259, visible: true) == nil)
+precondition(bubble(dock: 255) == nil)
+precondition(bubble(dock: 330, lastControl: railEnd.offsetBy(dx: 1, dy: 0)) == nil)
+precondition(bubble(dock: 330, reserved: [CGRect(x: 0, y: 235, width: 300, height: 0)]) == nil)
+precondition(bubble(dock: 330, bounds: CGRect(x: 0, y: 0, width: 270, height: 400)) == nil)
+print("PASS measured AI bubble fit: last rail control, capsule, bottom bar, hinge, window and hysteresis")
+'''
+
+
 def main():
     bridge = APP / "DouyinBridge+AI.swift"
     subprocess.run(["node", "-e", NODE_TEST, str(bridge)], check=True)
     with tempfile.TemporaryDirectory(prefix="ai-douyin-") as directory:
         harness = Path(directory) / "main.swift"
-        harness.write_text(SWIFT_TEST, encoding="utf-8")
+        harness.write_text(SWIFT_TEST + bubble_fit_test(), encoding="utf-8")
         executable = harness.with_name("verify")
         subprocess.run(["swiftc", str(APP / "DYAIAssistParse.swift"), str(harness), "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
     verify_integration()
+    verify_classic_controls()
 
 
 if __name__ == "__main__":

@@ -3439,6 +3439,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @State private var measuredSidePanel = false
     @State private var residentComments = false
     @State private var bookFoldComments = false
+    @State private var aiBubbleAnchors = DYAIBubbleAnchors()
+    private var currentBubbleAnchors: DYAIBubbleAnchors? {
+        !hidesVideoChrome && !cleanScreen && aiEntryWork != nil ? aiBubbleAnchors : nil
+    }
     private var liveRoomOpen: Bool { tab == .live && live.entered }
     private var sidePanelOpen: Bool {
         !showSearch && (residentComments || (supportsSidePanel && (authorTarget != nil || (showComments && !presentsLandscapeComments))))
@@ -3809,7 +3813,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                                    onImmersive: {
                                        if mainTab != .home { mainTab = .home }
                                        cleanScreen.toggle()
-                                   }) { moreExtrasMenu }
+                                   }, bubbleAnchors: currentBubbleAnchors) { moreExtrasMenu }
             }
         }
         // Only the tab selector inherits this accent. Every tab restores the
@@ -3818,6 +3822,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .toolbarColorScheme(mainTab == .home ? .dark : nil, for: .tabBar)
         // The tab container owns the system status bar when the toolbar axis changes.
         .dyCommentStatusVisibility(hidden: mainTab == .home && hidesCommentStatus)
+        .overlay {
+            if !hidesVideoChrome, !cleanScreen, let openAIAction {
+                DYAIBubbleOverlay(anchors: aiBubbleAnchors, onOpenAI: openAIAction)
+            }
+        }
         .onChange(of: mainTab) { old, selected in
             saveSession()
             if selected != .home { DDPlayback.shared.pauseAll(reason: .cover) }
@@ -4025,6 +4034,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 ZStack(alignment: .topLeading) {
                     ForEach(shownChannels, id: \.self) { channel in
                         channelPage(channel)
+                            .environment(\.dyAIBubbleAnchors, channel == tab ? currentBubbleAnchors : nil)
                             .frame(width: width, height: geo.size.height)
                             .offset(x: channelOffset(channel, width: width))
                             .allowsHitTesting(channel == tab && !channelSettling)
@@ -4260,17 +4270,28 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
     }
 
+    private var aiEntryWork: DYAweme? {
+        guard mainTab == .home, !feed.offlinePlayback,
+              let item = selectedCommentWork, item.live == nil else { return nil }
+        return item
+    }
+
+    private var openAIAction: (() -> Void)? {
+        guard let itemID = aiEntryWork?.id else { return nil }
+        return {
+            guard aiEntryWork?.id == itemID else { return }
+            authorTarget = nil
+            captionItem = nil
+            DYAIStore.shared.tab = .ai
+            showComments = true
+        }
+    }
+
     /// 经典顶栏「更多」：铺满宽度 / 静音 / 听书 / 自动连播在表层，其余全在设置页（刷新推荐 / 弹幕 / 界面不在这里重复）。
     @ViewBuilder
     private var moreExtrasMenu: some View {
-        if let item = selectedCommentWork, item.live == nil, !feed.offlinePlayback {
-            DYAIMenuButton {
-                guard selectedCommentWork?.id == item.id else { return }
-                authorTarget = nil
-                captionItem = nil
-                DYAIStore.shared.tab = .ai
-                showComments = true
-            }
+        if let openAIAction {
+            DYAIMenuButton(action: openAIAction)
         }
         Section {
             if DYVideoFit.showsLabeledControl(on: .classicMore) {
@@ -4816,6 +4837,7 @@ private extension View {
 
 @available(iOS 27.1, *)
 struct DYClassicVideoPage: View {
+    @Environment(\.dyAIBubbleAnchors) private var bubbleAnchors
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
     @Environment(\.duoCleanScreen) private var cleanScreen
@@ -5019,7 +5041,7 @@ struct DYClassicVideoPage: View {
         }
         .overlay(alignment: .trailing) {
             if !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
-                let rail = actionCapsule(fg)
+                let rail = actionCapsule(fg, anchors: systemBars && isCurrent ? bubbleAnchors : nil)
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
                 if lowersActionRail {
@@ -5157,11 +5179,12 @@ struct DYClassicVideoPage: View {
         } catch { onToast?("关注失败：" + error.localizedDescription) }
     }
 
-    private func actionCapsule(_ foreground: Color) -> some View {
-        actions(foreground)
+    private func actionCapsule(_ foreground: Color, anchors: DYAIBubbleAnchors?) -> some View {
+        actions(foreground, anchors: anchors)
             .padding(.vertical, 8)
             .frame(width: DYRailCapsule.width)
             .ddMediaGlassCapsule()
+            .measureAIBubbleAnchor(anchors, role: \.capsule)
             .frame(width: DYRailCapsule.columnWidth)
             .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
     }
@@ -5196,7 +5219,7 @@ struct DYClassicVideoPage: View {
 
     /// One set of actions for the current work. Home hosts it above the native
     /// tab selector; standalone work players retain their per-page controls.
-    private func actions(_ fg: Color) -> some View {
+    private func actions(_ fg: Color, anchors: DYAIBubbleAnchors? = nil) -> some View {
         VStack(spacing: theme.media.actionItemSpacing) {
             authorButton
             railItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
@@ -5205,6 +5228,7 @@ struct DYClassicVideoPage: View {
             railItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                      tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)
             railItem("arrowshape.turn.up.right", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }
+                .measureAIBubbleAnchor(anchors, role: \.railEnd, boost: item.images.isEmpty ? boost : nil)
         }
         .foregroundStyle(fg)
         .accessibilityElement(children: .contain)
@@ -5272,13 +5296,39 @@ enum DYFormat {
 
 // MARK: - 评论
 
-private struct DYHorizontalCommentCloseButton: UIViewRepresentable {
+private struct DYHorizontalCommentCloseButton: View {
     let tint: UIColor
     let onClose: () -> Void
+    @State private var globalFrame = CGRect.zero
+
+    var body: some View {
+        DYWindowCommentCloseButton(tint: tint, onClose: onClose, globalFrame: globalFrame)
+            .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { globalFrame = $0 }
+    }
+}
+
+private struct DYWindowCommentCloseButton: UIViewRepresentable {
+    let tint: UIColor
+    let onClose: () -> Void
+    let globalFrame: CGRect
 
     final class Anchor: UIView {
         let button = UIButton(type: .system)
         var onClose: (() -> Void)?
+        private var lastGlobalFrame: CGRect?
+        private var lastModelFrame: CGRect?
+        private var lastChange: CFTimeInterval = 0
+        private var displayLink: CADisplayLink?
+        private lazy var observer = FrameObserver(anchor: self)
+
+        private final class FrameObserver {
+            weak var anchor: Anchor?
+
+            init(anchor: Anchor) { self.anchor = anchor }
+
+            @objc func sample() { anchor?.sampleFrame() }
+        }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -5295,23 +5345,80 @@ private struct DYHorizontalCommentCloseButton: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            positionButton()
+            stopSampling()
+            lastModelFrame = nil
+            resync()
         }
+
+        deinit { displayLink?.invalidate() }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            positionButton()
+            resync()
         }
 
-        func positionButton() {
-            guard let window else {
-                button.removeFromSuperview()
+        func resync(globalFrame: CGRect? = nil) {
+            let positionChanged = positionButton()
+            guard let window, onClose != nil else {
+                stopSampling()
                 return
+            }
+            // The global frame catches ancestor movement without a UIKit layout callback.
+            // Compare the model frame too so unchanged layouts don't extend sampling.
+            let modelFrame = convert(bounds, to: window)
+            let geometryChanged = modelFrame != lastModelFrame || (globalFrame != nil && globalFrame != lastGlobalFrame)
+            lastModelFrame = modelFrame
+            if let globalFrame { lastGlobalFrame = globalFrame }
+            guard geometryChanged || positionChanged else { return }
+            lastChange = CACurrentMediaTime()
+            guard displayLink == nil else { return }
+            let link = CADisplayLink(target: observer, selector: #selector(FrameObserver.sample))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        private func sampleFrame() {
+            guard window != nil, onClose != nil else {
+                stopTracking()
+                return
+            }
+            let now = CACurrentMediaTime()
+            if positionButton() {
+                lastChange = now
+            } else if now - lastChange >= 0.3 {
+                stopSampling()
+            }
+        }
+
+        private func positionButton() -> Bool {
+            guard let window, onClose != nil else {
+                button.removeFromSuperview()
+                return false
+            }
+            let frame: CGRect
+            if let presentation = layer.presentation(), let windowLayer = window.layer.presentation() {
+                frame = presentation.convert(presentation.bounds, to: windowLayer)
+            } else {
+                frame = convert(bounds, to: window)
             }
             // The split panel can draw above its host's tappable bounds.
             // Keep the visual anchor in the header and receive touches at window level.
             if button.superview !== window { window.addSubview(button) }
-            button.frame = convert(bounds, to: window)
+            guard button.frame != frame else { return false }
+            button.frame = frame
+            return true
+        }
+
+        private func stopSampling() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        func stopTracking() {
+            stopSampling()
+            onClose = nil
+            button.removeFromSuperview()
         }
     }
 
@@ -5322,11 +5429,11 @@ private struct DYHorizontalCommentCloseButton: UIViewRepresentable {
     func updateUIView(_ anchor: Anchor, context: Context) {
         anchor.onClose = onClose
         anchor.button.tintColor = tint
-        anchor.positionButton()
+        anchor.resync(globalFrame: globalFrame)
     }
 
     static func dismantleUIView(_ anchor: Anchor, coordinator: ()) {
-        anchor.button.removeFromSuperview()
+        anchor.stopTracking()
     }
 }
 
@@ -5555,7 +5662,6 @@ struct DYCommentPanel: View {
                     HStack(spacing: 4) {
                         if let onClose {
                             DYHorizontalCommentCloseButton(tint: UIColor(Color.themeTextPrimary), onClose: onClose)
-                                .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
                         }
                         HStack(spacing: 0) {
                             panelTabs

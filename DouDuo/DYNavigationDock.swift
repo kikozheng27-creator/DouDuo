@@ -427,6 +427,277 @@ struct DYNativeVideoActions: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var dyAIBubbleAnchors: DYAIBubbleAnchors? = nil
+}
+
+@MainActor
+final class DYAIBubbleAnchors {
+    weak var railEnd: DYAIBubbleAnchor.Marker?
+    weak var capsule: DYAIBubbleAnchor.Marker?
+    weak var dock: DYAIBubbleAnchor.Marker?
+    fileprivate weak var probe: DYAIBubblePositionReader.Probe?
+
+    func geometryChanged() { probe?.resync() }
+}
+
+extension View {
+    func measureAIBubbleAnchor(_ anchors: DYAIBubbleAnchors?,
+                               role: ReferenceWritableKeyPath<DYAIBubbleAnchors, DYAIBubbleAnchor.Marker?>,
+                               boost: DYBoostControl? = nil) -> some View {
+        background {
+            if let anchors {
+                DYAIBubbleAnchor(anchors: anchors, role: role, boost: boost)
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { _ in anchors?.geometryChanged() }
+    }
+}
+
+struct DYAIBubbleAnchor: UIViewRepresentable {
+    let anchors: DYAIBubbleAnchors
+    let role: ReferenceWritableKeyPath<DYAIBubbleAnchors, Marker?>
+    var boost: DYBoostControl? = nil
+
+    final class Marker: UIView {
+        weak var boost: DYBoostControl?
+        weak var anchors: DYAIBubbleAnchors?
+        var role: ReferenceWritableKeyPath<DYAIBubbleAnchors, Marker?>?
+        private var lastFrame: CGRect?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            lastFrame = window.map { convert(bounds, to: $0) }
+            anchors?.geometryChanged()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let frame = window.map { convert(bounds, to: $0) }
+            guard frame != lastFrame else { return }
+            lastFrame = frame
+            anchors?.geometryChanged()
+        }
+
+        func unregister() {
+            if let anchors, let role, anchors[keyPath: role] === self {
+                anchors[keyPath: role] = nil
+                anchors.geometryChanged()
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Marker {
+        let view = Marker()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Marker, context: Context) {
+        if view.anchors !== anchors || view.role != role { view.unregister() }
+        let changed = anchors[keyPath: role] !== view || view.boost !== boost
+        view.boost = boost
+        view.anchors = anchors
+        view.role = role
+        anchors[keyPath: role] = view
+        if changed { anchors.geometryChanged() }
+    }
+
+    static func dismantleUIView(_ view: Marker, coordinator: ()) { view.unregister() }
+}
+
+private enum DYAIBubbleFit {
+    static let side: CGFloat = 44
+    private static let gap: CGFloat = 4
+    private static let showBuffer: CGFloat = 8
+
+    static func frame(railEnd: CGRect, capsule: CGRect, dock: CGRect, window: CGRect,
+                      reserved: [CGRect], wasVisible: Bool) -> CGRect? {
+        guard capsule.contains(railEnd) else { return nil }
+        // Anchor to Share, the last control. Include the surrounding glass in its clearance.
+        let candidate = CGRect(x: railEnd.midX - side / 2, y: capsule.maxY + gap, width: side, height: side)
+        let requiredGap = gap + (wasVisible ? 0 : showBuffer)
+        guard dock.minY - candidate.maxY >= requiredGap,
+              window.contains(candidate), !candidate.intersects(capsule), !candidate.intersects(dock),
+              !reserved.contains(where: candidate.intersects) else { return nil }
+        return candidate
+    }
+}
+
+@available(iOS 27.1, *)
+struct DYAIBubbleOverlay: View {
+    let anchors: DYAIBubbleAnchors
+    let onOpenAI: () -> Void
+    @State private var placement: DYAIBubblePositionReader.Placement?
+
+    var body: some View {
+        GeometryReader { _ in
+            Color.clear.background {
+                DYAIBubblePositionReader(anchors: anchors) { placement = $0 }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            if let placement {
+                Button(action: { if placement.boost?.blocksTap != true { onOpenAI() } }) {
+                    Image(systemName: "sparkles")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: DYAIBubbleFit.side, height: DYAIBubbleFit.side)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: .circle)
+                .accessibilityLabel("AI 抖音")
+                .accessibilityIdentifier("douyin.ai.bubble")
+                .modifier(DYHoldBoostArea(control: placement.boost))
+                .position(x: placement.frame.midX, y: placement.frame.midY)
+            }
+        }
+        .ignoresSafeArea()
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { _ in anchors.geometryChanged() }
+        .onHingeChange { _, _ in anchors.geometryChanged() }
+    }
+}
+
+private struct DYAIBubblePositionReader: UIViewRepresentable {
+    struct Placement: Equatable {
+        let frame: CGRect
+        let boost: DYBoostControl?
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.frame == rhs.frame && lhs.boost === rhs.boost }
+    }
+
+    let anchors: DYAIBubbleAnchors
+    let onChange: (Placement?) -> Void
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {
+        view.onChange = onChange
+        if view.anchors !== anchors { view.attach(to: anchors) }
+    }
+
+    static func dismantleUIView(_ view: Probe, coordinator: ()) { view.stopTracking() }
+
+    final class Probe: UIView {
+        private(set) weak var anchors: DYAIBubbleAnchors?
+        var onChange: ((Placement?) -> Void)?
+        private var placement: Placement?
+        private var lastFrame: CGRect?
+        private var displayLink: CADisplayLink?
+        private var sampleStartedAt: CFTimeInterval = 0
+        private var sampleUntil: CFTimeInterval = 0
+        private lazy var sampleTarget = SampleTarget(probe: self)
+
+        private final class SampleTarget {
+            weak var probe: Probe?
+            init(probe: Probe) { self.probe = probe }
+            @objc func tick() { probe?.sample() }
+        }
+
+        func attach(to anchors: DYAIBubbleAnchors) {
+            if self.anchors?.probe === self { self.anchors?.probe = nil }
+            self.anchors = anchors
+            anchors.probe = self
+            resync()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            stopSampling()
+            lastFrame = window.map { convert(bounds, to: $0) }
+            resync()
+        }
+
+        deinit { displayLink?.invalidate() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let frame = window.map { convert(bounds, to: $0) }
+            guard frame != lastFrame else { return }
+            lastFrame = frame
+            resync()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            resync()
+        }
+
+        func resync() {
+            refresh()
+            guard window != nil, anchors != nil else { return }
+            let now = CACurrentMediaTime()
+            if displayLink == nil { sampleStartedAt = now }
+            // Follow late geometry events without letting one burst run indefinitely.
+            sampleUntil = min(now + 0.4, sampleStartedAt + 0.6)
+            guard displayLink == nil else { return }
+            let link = CADisplayLink(target: sampleTarget, selector: #selector(SampleTarget.tick))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        private func sample() {
+            if CACurrentMediaTime() >= sampleUntil { stopSampling() }
+            refresh()
+        }
+
+        private func stopSampling() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        func stopTracking() {
+            stopSampling()
+            if anchors?.probe === self { anchors?.probe = nil }
+            anchors = nil
+            onChange = nil
+        }
+
+        private func refresh() {
+            let next = measure()
+            guard next != placement else { return }
+            placement = next
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.placement == next else { return }
+                self.onChange?(next)
+            }
+        }
+
+        private func measure() -> Placement? {
+            guard #available(iOS 27.1, *), let window, !bounds.isEmpty,
+                  let railEnd = anchors?.railEnd, let railEndFrame = visibleFrame(of: railEnd, in: window),
+                  let capsule = anchors?.capsule, let capsuleFrame = visibleFrame(of: capsule, in: window),
+                  let dock = anchors?.dock, let dockFrame = visibleFrame(of: dock, in: window) else { return nil }
+            let reserved = window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion)
+            guard let frame = DYAIBubbleFit.frame(railEnd: railEndFrame, capsule: capsuleFrame, dock: dockFrame,
+                                                 window: window.bounds, reserved: reserved.filter(\.isActive).map(\.frame),
+                                                 wasVisible: placement != nil) else { return nil }
+            let localFrame = convert(frame, from: window)
+            guard bounds.contains(localFrame) else { return nil }
+            return Placement(frame: localFrame, boost: railEnd.boost)
+        }
+
+        private func visibleFrame(of view: UIView, in window: UIWindow) -> CGRect? {
+            guard view.window === window,
+                  !sequence(first: view, next: \.superview).contains(where: { $0.isHidden || $0.alpha < 0.01 }) else { return nil }
+            let frame: CGRect
+            if let presentation = view.layer.presentation(), let windowLayer = window.layer.presentation() {
+                frame = presentation.convert(presentation.bounds, to: windowLayer)
+            } else {
+                frame = view.convert(view.bounds, to: window)
+            }
+            let visible = frame.intersection(window.bounds)
+            return visible.isEmpty ? nil : visible
+        }
+    }
+}
+
 /// Keep the same avatar footprint before and after following, so changing
 /// relationship state cannot resize the native toolbar or its collapsed tabs.
 struct DYAuthorAvatarControl: View {
@@ -544,6 +815,7 @@ struct DYClassicBottomBarHost<More: View>: View {
     let immersive: Bool
     let onSelect: (DYMainTab) -> Void
     let onImmersive: () -> Void
+    var bubbleAnchors: DYAIBubbleAnchors? = nil
     @ViewBuilder let more: () -> More
     var body: some View {
         GeometryReader { g in
@@ -555,6 +827,7 @@ struct DYClassicBottomBarHost<More: View>: View {
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .frame(height: DYClassicBottomBarHeight)
+        .measureAIBubbleAnchor(bubbleAnchors, role: \.dock)
         .padding(.bottom, 4)
         .ignoresSafeArea(.container, edges: .bottom)
     }
