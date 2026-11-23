@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the interruption rebuild, stop, and foreground handoff wiring."""
+"""Check live interruption rebuilds and post-ready picture recovery."""
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = (ROOT / "DouDuo/VLCPlayerBridge.swift").read_text(encoding="utf-8")
 MODEL = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text(encoding="utf-8")
+ADAPTIVE_POLICY = ROOT / "DouDuo/DYLiveAdaptiveQuality.swift"
 
 
 def method(source, signature):
@@ -324,6 +325,178 @@ class InterruptionRebuildTests(unittest.TestCase):
                                   r'ddWrite\("DDLIVE_TRACE PLAYER-REBUILD-FALLBACK"\)')
         can_replace = method(BRIDGE, "var canReplaceWithFreshPlayer: Bool")
         self.assertIn("releasesInFlight < 3", can_replace)
+
+
+SWIFT_PICTURE_SCENARIOS = r'''
+@main struct PictureScenarios {
+    private static func tick(_ policy: inout DYLivePictureWatchdog, at time: Int, pictures: Int32? = 1,
+                             output: Bool = true, buffering: Bool = false, eligible: Bool = true) -> Bool {
+        policy.sample(at: Double(time), displayedPictures: pictures, hasVideoOut: output,
+                      buffering: buffering, eligible: eligible)
+    }
+
+    static func main() {
+        var steady = DYLivePictureWatchdog(assignedAt: 0)
+        for time in 0...30 {
+            precondition(!tick(&steady, at: time, pictures: Int32(time + 1)))
+        }
+
+        var flapping = DYLivePictureWatchdog(assignedAt: 0)
+        var trial = DYLiveAdaptiveTrialOutcome(tier: "HD1")
+        var history = DYLiveAutomaticSources()
+        for time in 0...25 {
+            let pictures: Int32? = time % 3 == 0 ? nil : 0
+            let recovered = tick(&flapping, at: time, pictures: pictures, output: time % 2 == 0)
+            precondition(recovered == (time == 20))
+            if recovered {
+                precondition(trial.finishFailure(at: Double(time), history: &history))
+                precondition(!trial.finishFailure(at: Double(time), history: &history))
+            }
+        }
+        precondition(history.isBlocked(tier: "HD1", at: 619))
+        precondition(!history.isBlocked(tier: "HD1", at: 620))
+
+        var seenAtReady = DYLivePictureWatchdog(assignedAt: 0)
+        seenAtReady.noteVideoOutput()
+        for time in 0...39 {
+            precondition(!tick(&seenAtReady, at: time, pictures: nil, output: false))
+        }
+        precondition(!tick(&seenAtReady, at: 40, pictures: 0, output: false))
+        for time in 41...51 {
+            precondition(tick(&seenAtReady, at: time, pictures: nil, output: false) == (time == 50))
+        }
+
+        var busy = DYLivePictureWatchdog(assignedAt: 0)
+        precondition(!busy.sample(at: 18.2, displayedPictures: 0, hasVideoOut: true, buffering: false, eligible: true))
+        // Busy ticks at 20 and 21 deliver nothing. Apply the read that completed at 20.4 after both.
+        precondition(!busy.sample(at: 20.4, displayedPictures: 0, hasVideoOut: true, buffering: false, eligible: true))
+        precondition(!tick(&busy, at: 20, pictures: 1), "An older sample cannot reset progress")
+        for time in 22...30 {
+            precondition(tick(&busy, at: time, pictures: 0) == (time == 30), "The 2.2-second interval earns one second")
+        }
+
+        var alternating = DYLivePictureWatchdog(assignedAt: 0)
+        precondition(!tick(&alternating, at: 10, pictures: 0))
+        for completedAt in stride(from: 12, through: 32, by: 2) {
+            // No watchdog sample is delivered for the intervening busy tick.
+            precondition(tick(&alternating, at: completedAt, pictures: 0) == (completedAt == 30),
+                         "Alternating busy ticks and zero reads still accrue one second per completion")
+        }
+
+        for leavePlayback in [false, true] {
+            var paused = DYLivePictureWatchdog(assignedAt: 0)
+            for time in 10...16 {
+                precondition(!tick(&paused, at: time))
+            }
+            if leavePlayback {
+                for time in 17...29 {
+                    precondition(!tick(&paused, at: time, eligible: false))
+                }
+            }
+            let due = leavePlayback ? 37 : 34
+            for time in 30...(due + 2) {
+                precondition(tick(&paused, at: time) == (time == due), "Pause time without discarding it")
+            }
+        }
+
+        var buffering = DYLivePictureWatchdog(assignedAt: 1)
+        var adaptive = DYLiveAdaptiveQuality()
+        for time in 0...35 {
+            let pictures: Int32 = time == 0 ? 0 : 1
+            precondition(tick(&buffering, at: time, pictures: pictures, buffering: time == 12) == (time == 31))
+            if time <= 19 {
+                precondition(adaptive.sample(at: Double(time), displayedPictures: pictures, eligible: true)
+                    == (time == 19 ? .downgrade(.continuous) : .none))
+            }
+        }
+
+        var resetOnProgress = DYLivePictureWatchdog(assignedAt: 0)
+        for time in 10...28 {
+            precondition(tick(&resetOnProgress, at: time, pictures: time < 18 ? 1 : 2, buffering: time == 12)
+                == (time == 28), "Real progress clears the elapsed time and buffering budget")
+        }
+
+        for (output, buffering) in [(false, false), (true, true)] {
+            var advancing = DYLivePictureWatchdog(assignedAt: 0)
+            advancing.noteVideoOutput()
+            for time in 10...45 {
+                precondition(!tick(&advancing, at: time, pictures: Int32(time), output: output, buffering: buffering))
+            }
+        }
+
+        var intermittentStats = DYLivePictureWatchdog(assignedAt: 0)
+        for time in 10...45 {
+            let pictures: Int32? = time.isMultiple(of: 2) ? 100 + Int32((time - 10) / 2) : nil
+            precondition(!tick(&intermittentStats, at: time, pictures: pictures))
+        }
+
+        var audioOnly = DYLivePictureWatchdog(assignedAt: 0)
+        for time in 0...40 {
+            precondition(!tick(&audioOnly, at: time, pictures: 0, output: false, buffering: time > 20))
+        }
+
+        var rearmed = DYLivePictureWatchdog(assignedAt: 0)
+        for time in 10...35 {
+            let recovery = tick(&rearmed, at: time)
+            precondition(recovery == (time == 20 || time == 33))
+            if time == 20 { rearmed.rearm(at: Double(time)) }
+        }
+    }
+}
+'''
+
+
+class PictureWatchdogTests(unittest.TestCase):
+    def test_swift_picture_sequences(self):
+        policy = "private struct DYLivePictureWatchdog" + MODEL.split(
+            "private struct DYLivePictureWatchdog", 1)[1].split("\nstruct DYLivePlaybackGate", 1)[0]
+        continuity = next(line for line in MODEL.splitlines() if "static let continuityWindow:" in line)
+        source = "import Foundation\nstruct DYLivePlaybackGate {\n" + continuity + "\n}\n" + policy
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "PictureScenarios.swift").write_text(source + SWIFT_PICTURE_SCENARIOS, encoding="utf-8")
+            subprocess.run(["swiftc", "-parse-as-library", "PictureScenarios.swift", str(ADAPTIVE_POLICY),
+                            "-o", "scenarios"], cwd=path, check=True, timeout=60)
+            subprocess.run([str(path / "scenarios")], cwd=path, check=True, timeout=5)
+
+    def test_live_watchdog_samples_manual_loads_and_owns_the_recovery_tick(self):
+        start = method(MODEL, "private func startPlaybackSampling()")
+        self.assertNotIn("quality", start)
+        self.assertIn("DYLiveMediaStatsSampler.sample(media", start)
+        self.assertIn("apply(nil)", start)
+        assignment = MODEL.split("controller.onMediaAssigned =", 1)[1].split("\n            }", 1)[0]
+        self.assertIn("self.pictureWatchdog = (controller.loadID, DYLivePictureWatchdog(assignedAt: assignedAt))", assignment)
+        adopt = method(MODEL, "private func adoptWarm(")
+        self.assertIn("pictureWatchdog = (w.controller.loadID, DYLivePictureWatchdog(assignedAt: w.assignedAt))", adopt)
+        self.assertIn("pictureWatchdog?.policy.noteVideoOutput()", adopt)
+        handler = method(MODEL, "private func playbackStatsHandler(")
+        recovery = handler.index("self.tryNextSource(reason: .playback, generation: generation, noPicture: true)")
+        gate = handler[:recovery]
+        for check in ("controller === self.vlc", "self.loadedRoom == room", "self.currentID == room",
+                      "self.roomRef?.id == room", "self.streamGeneration == generation", "controller.loadID == load", "ObjectIdentifier(currentPlayer) == playerID",
+                      "ObjectIdentifier(currentMedia) == mediaID", "self.pictureEpoch == epoch",
+                      "if let read, watchPicture", "let eligible = self.canWatchVLCPicture", "eligible: eligible",
+                      "sample(at: read.completedAt"):
+            self.assertIn(check, gate)
+        self.assertIn("let wasBuffering = player.state == .buffering", handler)
+        self.assertIn("buffering: wasBuffering || currentPlayer.state == .buffering", gate)
+        after_recovery = handler[recovery:handler.index("applyAdaptive?(read)")]
+        self.assertIn("if self.streamGeneration == generation, self.vlc.loadID == load", after_recovery)
+        self.assertRegex(after_recovery, r"\.policy\.rearm\(.*\)\s+\}\s+return")
+        self.assertLess(recovery, handler.index("applyAdaptive?(read)"))
+
+    def test_hidden_or_paused_vlc_has_no_picture_evidence(self):
+        watcher_gate = method(MODEL, "private var canWatchVLCPicture: Bool")
+        for check in ("canObserveVLCPicture", "pipIdleForVLCPicture", "returnToVLCObserver == nil",
+                      "closedPiPResumeObserver == nil", "vlc.isPlaying", "state != .paused"):
+            self.assertIn(check, watcher_gate)
+        self.assertNotIn("hasVideoOut", watcher_gate)
+        self.assertRegex(watcher_gate, r"#if DEBUG\s+if stallProbe\.blocksPictureWatchdog \{ return false \}\s+#endif")
+        for signature in ("private func suspendForBackground()", "private func resumeFromBackground()",
+                          "private func restoreVLCFromPiP()", "private func handleAudioInterruption("):
+            body = method(MODEL, signature)
+            self.assertIn("suspendPictureWatchdog()", body)
+            self.assertNotIn("policy.rearm(", body)
 
 
 if __name__ == "__main__":

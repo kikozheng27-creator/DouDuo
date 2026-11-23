@@ -252,7 +252,12 @@ final class DYLiveModel: ObservableObject {
     @Published var loading = false
     private(set) var fetchedAt = Date.distantPast
     @Published var ready = false {
-        didSet { if !ready { resetAdaptiveEvidence() } }
+        didSet {
+            if !ready {
+                suspendPictureWatchdog()
+                resetAdaptiveEvidence()
+            }
+        }
     }
     @Published private var pausedPiPReturn = DYLivePausedReturn()
     var isPausedAfterPiPReturn: Bool {
@@ -282,7 +287,12 @@ final class DYLiveModel: ObservableObject {
     }
     /// 「发现更多」面板展开（在挑直播间）：不播任何直播，免得后台挂着一个还在出声
     var browsing = false {
-        didSet { if browsing { resetAdaptiveEvidence() } }
+        didSet {
+            if browsing {
+                suspendPictureWatchdog()
+                resetAdaptiveEvidence()
+            }
+        }
     }
     /// 手动选的清晰度（nil = 自动，按网络类型选择起播档）；全局记住，换直播间也沿用
     @Published var quality: String? = DYLiveModel.loadSavedQuality() {
@@ -397,7 +407,10 @@ final class DYLiveModel: ObservableObject {
             manualPiPNotice = "暂时无法开启画中画，请稍后重试。"
             updateWarmNext()
         }
-        if pipSession.manualRequestInProgress || pipSession.pipActive { resetAdaptiveEvidence() }
+        if pipSession.manualRequestInProgress || pipSession.pipActive {
+            suspendPictureWatchdog()
+            resetAdaptiveEvidence()
+        }
         #if DEBUG
         if pipSession.manualRequestInProgress || pipSession.pipActive { stallProbe.startingPiP() }
         #endif
@@ -481,7 +494,6 @@ final class DYLiveModel: ObservableObject {
         changingStallObservationQuality = true
         quality = snapshot.quality
         changingStallObservationQuality = false
-        if quality != nil { stopAdaptiveSampling() }
     }
 
     var stallEligibility: DYLiveStallEligibility {
@@ -567,7 +579,9 @@ final class DYLiveModel: ObservableObject {
     private var adaptivePolicy = DYLiveAdaptiveQuality()
     private var adaptiveEpoch = UUID()
     private var adaptiveLoadID: Int?
-    private var adaptiveSamplingTask: Task<Void, Never>?
+    private var playbackSamplingTask: Task<Void, Never>?
+    private var pictureWatchdog: (load: Int, policy: DYLivePictureWatchdog)?
+    private var pictureEpoch = UUID()
     #if DEBUG
     private var lastAdaptiveBlock: String?
     private static let adaptiveUpgradeSeconds: TimeInterval = {
@@ -702,7 +716,10 @@ final class DYLiveModel: ObservableObject {
             self?.objectWillChange.send()
         }
         adaptivePiPPhaseChange = pipSession.$phase.dropFirst().sink { [weak self] phase in
-            if phase == .takenOver { self?.resetAdaptiveEvidence() }
+            if phase == .takenOver {
+                self?.suspendPictureWatchdog()
+                self?.resetAdaptiveEvidence()
+            }
         }
         #if DEBUG
         DYLiveStallProbe.startRun()
@@ -751,6 +768,9 @@ final class DYLiveModel: ObservableObject {
             }
             guard self.liveCanProgress,
                   self.vlc.mediaPlayer.hasVideoOut else { return }
+            if self.pictureWatchdog?.load == self.vlc.loadID {
+                self.pictureWatchdog?.policy.noteVideoOutput()
+            }
             self.ready = true
             self.retryTask?.cancel()
             let elapsed = String(format: "%.3f", ProcessInfo.processInfo.systemUptime - self.startedAt)
@@ -1149,7 +1169,7 @@ final class DYLiveModel: ObservableObject {
         applyQualityPolicy(policy)
         sources = [w.source] + sources.filter { $0.url != w.source.url }
         if quality == nil, loadedRoom == currentID { automaticSources.accept(tier: w.source.quality) }
-        startAdaptiveSampling()
+        startPlaybackSampling()
         startedAt = ProcessInfo.processInfo.systemUptime
         playbackError = nil
         playbackVideoSize = vlc.videoSize
@@ -1159,6 +1179,8 @@ final class DYLiveModel: ObservableObject {
         vlc.mediaPlayer.audio?.isMuted = mute
         vlc.mediaPlayer.audio?.volume = mute ? 0 : 100
         let hasFrame = vlc.mediaPlayer.hasVideoOut && vlc.current > 0
+        pictureWatchdog = (w.controller.loadID, DYLivePictureWatchdog(assignedAt: w.assignedAt))
+        if hasFrame { pictureWatchdog?.policy.noteVideoOutput() }
         ready = hasFrame
         #if DEBUG
         if stallEligibility.sameRoom {
@@ -1439,6 +1461,7 @@ final class DYLiveModel: ObservableObject {
     private func suspendForBackground() {
         releaseWarm(reason: "background")
         adaptiveNotice = nil
+        suspendPictureWatchdog()
         resetAdaptiveEvidence()
         let reason = DDPlayback.shared.pauseReason
         dismissQualityNotice()
@@ -1600,6 +1623,7 @@ final class DYLiveModel: ObservableObject {
         case .ignore:
             break
         case .continueExisting:
+            suspendPictureWatchdog()
             let reopen = sessionReleased
             _ = activatePlaybackSession()
             applyForegroundAudio(reopenTrack: reopen)
@@ -1685,6 +1709,7 @@ final class DYLiveModel: ObservableObject {
             objectWillChange.send()
             audioInterrupted = true
             adaptiveNotice = nil
+            suspendPictureWatchdog()
             resetAdaptiveEvidence()
             sessionReleased = true
             // 系统已经拿走音频。只静音的话，VLC 仍可能把播放会话抢回来。
@@ -1756,19 +1781,22 @@ final class DYLiveModel: ObservableObject {
     private func resetAdaptivePreference() {
         clearAutomaticSourceHistory()
         savedFeed?.automaticSources = DYLiveAutomaticSources()
-        if quality != nil { stopAdaptiveSampling() }
     }
 
-    private var canObserveAdaptivePicture: Bool {
-        quality == nil && ready && playbackError == nil && entered && visible && !browsing
+    private var canObserveVLCPicture: Bool {
+        ready && playbackError == nil && visible && !browsing
             && loadedRoom != nil && loadedRoom == currentID && roomRef?.id == currentID
             && UIApplication.shared.applicationState == .active && !DDPlayback.shared.coverHold
             && !suspended && !audioInterrupted && !isPausedAfterPiPReturn
-            && !pipSession.hasTakenOver && !pipSession.isAudibleOwner && vlc.mediaPlayer?.hasVideoOut == true
             && !vlc.stallSwitching && !vlc.hasPendingStart && vlc.acceptsReplacement
     }
 
-    private var adaptivePiPIdle: Bool {
+    private var canObserveAdaptivePicture: Bool {
+        quality == nil && entered && canObserveVLCPicture && !pipSession.hasTakenOver && !pipSession.isAudibleOwner
+            && vlc.mediaPlayer?.hasVideoOut == true
+    }
+
+    private var pipIdleForVLCPicture: Bool {
         !pipSession.hasTakenOver && !pipSession.isAudibleOwner && !pipSession.manualRequestInProgress
             && !pipSession.startupPending && !pipSession.pipActive && !pipSession.pictureInPictureController.starting
             && !pipSession.pictureInPictureController.ending
@@ -1780,37 +1808,95 @@ final class DYLiveModel: ObservableObject {
         if stallProbe.blocksAdaptation { return "autotest" }
         #endif
         // Preparation and its retry are cancelled by the normal source-start path.
-        guard adaptivePiPIdle else { return "pip" }
+        guard pipIdleForVLCPicture else { return "pip" }
         guard returnToVLCObserver == nil, closedPiPResumeObserver == nil,
               retryTask == nil || retryTask?.isCancelled == true else { return "recovery" }
         guard canObserveAdaptivePicture, vlc.isPlaying, sources.first != nil else { return "playback" }
         return vlc.canReplaceWithFreshPlayer ? nil : "replacement-busy"
     }
 
-    private func startAdaptiveSampling() {
-        guard quality == nil, adaptiveSamplingTask == nil else { return }
-        adaptiveSamplingTask = Task { @MainActor [weak self] in
+    private var canWatchVLCPicture: Bool {
+        #if DEBUG
+        if stallProbe.blocksPictureWatchdog { return false }
+        #endif
+        return canObserveVLCPicture && pipIdleForVLCPicture && !pipSession.preparing
+            && returnToVLCObserver == nil && closedPiPResumeObserver == nil
+            && vlc.isPlaying && vlc.mediaPlayer?.state != .paused && !sources.isEmpty
+    }
+
+    private func suspendPictureWatchdog() {
+        pictureEpoch = UUID()
+        pictureWatchdog?.policy.suspend()
+    }
+
+    private func startPlaybackSampling() {
+        guard playbackSamplingTask == nil else { return }
+        playbackSamplingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .seconds(DYLivePictureWatchdog.samplingInterval)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 #if DEBUG
                 // A running probe delivers this same tick's native result.
                 if self.stallProbe.isSampling { continue }
                 #endif
                 let now = ProcessInfo.processInfo.systemUptime
-                guard let apply = self.adaptiveStatsHandler(at: now),
+                guard let apply = self.playbackStatsHandler(at: now),
                       let media = self.vlc.mediaPlayer?.media else { continue }
-                if !DYLiveMediaStatsSampler.sample(media, apply: { apply($0) }) { apply(nil) }
+                if !DYLiveMediaStatsSampler.sample(media, apply: { apply($0) }) {
+                    apply(nil)
+                }
             }
         }
     }
 
-    private func stopAdaptiveSampling() {
-        adaptiveSamplingTask?.cancel()
-        adaptiveSamplingTask = nil
+    #if DEBUG
+    // Share the probe's native read when DEBUG diagnostics are running.
+    func adaptiveStatsHandler(at time: TimeInterval) -> (@MainActor (DYLiveMediaStatsRead?) -> Void)? {
+        playbackStatsHandler(at: time)
+    }
+    #endif
+
+    private func playbackStatsHandler(at time: TimeInterval) -> (@MainActor (DYLiveMediaStatsRead?) -> Void)? {
+        let controller = vlc
+        let load = controller.loadID
+        let watchPicture = pictureWatchdog?.load == load && canWatchVLCPicture
+        if !watchPicture, pictureWatchdog != nil { suspendPictureWatchdog() }
+        let applyAdaptive = adaptiveQualityStatsHandler(at: time)
+        guard watchPicture || applyAdaptive != nil,
+              let room = loadedRoom, let player = controller.mediaPlayer, let media = player.media else { return nil }
+        let generation = streamGeneration
+        let epoch = pictureEpoch
+        let wasBuffering = player.state == .buffering
+        let playerID = ObjectIdentifier(player)
+        let mediaID = ObjectIdentifier(media)
+        return { [weak self, weak controller] read in
+            guard let self, let controller, controller === self.vlc,
+                  self.loadedRoom == room, self.currentID == room, self.roomRef?.id == room,
+                  self.streamGeneration == generation, controller.loadID == load,
+                  let currentPlayer = controller.mediaPlayer, ObjectIdentifier(currentPlayer) == playerID,
+                  let currentMedia = currentPlayer.media, ObjectIdentifier(currentMedia) == mediaID else { return }
+            if let read, watchPicture, self.pictureEpoch == epoch, self.pictureWatchdog?.load == load {
+                let eligible = self.canWatchVLCPicture
+                if self.pictureWatchdog?.policy.sample(at: read.completedAt, displayedPictures: read.stats?.displayedPictures,
+                    hasVideoOut: currentPlayer.hasVideoOut,
+                    buffering: wasBuffering || currentPlayer.state == .buffering, eligible: eligible) == true {
+                    #if DEBUG
+                    self.stallProbe.event("picture-stall")
+                    #endif
+                    self.tryNextSource(reason: .playback, generation: generation, noPicture: true)
+                    if self.streamGeneration == generation, self.vlc.loadID == load,
+                       self.pictureWatchdog?.load == load {
+                        self.pictureWatchdog?.policy.rearm(at: ProcessInfo.processInfo.systemUptime)
+                    }
+                    return
+                }
+            }
+            // Picture recovery owns this tick if both policies could switch sources.
+            applyAdaptive?(read)
+        }
     }
 
-    func adaptiveStatsHandler(at time: TimeInterval) -> (@MainActor (DYLiveMediaStatsRead?) -> Void)? {
+    private func adaptiveQualityStatsHandler(at time: TimeInterval) -> (@MainActor (DYLiveMediaStatsRead?) -> Void)? {
         if adaptiveTrial?.mediaOwner != nil, ownedAdaptiveTrial == nil { adaptiveTrial = nil }
         guard quality == nil else { return nil }
         observeCellular(at: time)
@@ -1827,26 +1913,19 @@ final class DYLiveModel: ObservableObject {
             resetAdaptiveEvidence()
         }
         let generation = streamGeneration
-        let controller = vlc
-        let load = controller.loadID
+        let load = vlc.loadID
         if let notice = adaptiveNotice, notice.generation != generation || notice.load != load {
             adaptiveNotice = nil
         }
         let needsNotice = adaptiveNotice != nil && canObserveAdaptivePicture
-        guard block == nil || needsNotice || trialActive,
-              let room = loadedRoom, let media = controller.mediaPlayer?.media else { return nil }
+        guard block == nil || needsNotice || trialActive else { return nil }
         if adaptiveLoadID != load {
             resetAdaptiveEvidence()
             adaptiveLoadID = load
         }
         let epoch = adaptiveEpoch
-        let mediaID = ObjectIdentifier(media)
-        return { [weak self, weak controller] read in
-            guard let self, let controller, controller === self.vlc,
-                  self.loadedRoom == room, self.currentID == room, self.roomRef?.id == room,
-                  self.streamGeneration == generation, self.vlc.loadID == load,
-                  let currentMedia = self.vlc.mediaPlayer?.media,
-                  ObjectIdentifier(currentMedia) == mediaID else { return }
+        return { [weak self] read in
+            guard let self else { return }
             let stats = read?.stats
             if !trialActive, self.canObserveAdaptivePicture, (stats?.displayedPictures ?? 0) > 0 {
                 self.networkCap = nil
@@ -1873,9 +1952,7 @@ final class DYLiveModel: ObservableObject {
                 }
             }
             if trialActive {
-                let eligible = (block == nil || block == "replacement-busy")
-                    && (currentBlock == nil || currentBlock == "replacement-busy") && sameEpoch
-                self.observeAdaptiveTrialPicture(displayedPictures: stats?.displayedPictures, eligible: eligible)
+                self.observeAdaptiveTrialPicture(displayedPictures: stats?.displayedPictures)
                 guard self.adaptiveTrial == nil, self.streamGeneration == generation else { return }
             }
             guard let decision = stallDecision, currentBlock == nil,
@@ -2001,14 +2078,9 @@ final class DYLiveModel: ObservableObject {
             })
     }
 
-    private func observeAdaptiveTrialPicture(displayedPictures: Int32?, eligible: Bool) {
+    private func observeAdaptiveTrialPicture(displayedPictures: Int32?) {
         guard let trial = ownedAdaptiveTrial, let source = sources.first, source.quality == trial.tier, ready else { return }
-        guard DYLiveAdaptiveTrialOutcome.canConfirm(ready: ready, displayedPictures: displayedPictures) else {
-            if adaptiveTrial?.outcome.shouldFail(displayedPictures: displayedPictures, eligible: eligible) == true {
-                tryNextSource(reason: .playback, generation: trial.generation, noPicture: true)
-            }
-            return
-        }
+        guard DYLiveAdaptiveTrialOutcome.canConfirm(ready: ready, displayedPictures: displayedPictures) else { return }
         let room = roomRef.flatMap { $0.id == trial.room.id ? $0 : nil } ?? trial.room
         let sameTierURLs = room.liveStreams(for: trial.tier).map(\.url)
         automaticSources.confirmUpgrade(to: trial.tier, urls: [source.url] + sameTierURLs)
@@ -2041,6 +2113,7 @@ final class DYLiveModel: ObservableObject {
     }
 
     private func beginLiveStream(generation: UUID = UUID()) {
+        pictureWatchdog = nil
         adaptiveNotice = nil
         networkCap = nil
         resetAdaptiveEvidence()
@@ -2340,6 +2413,7 @@ final class DYLiveModel: ObservableObject {
             return
         }
         returnToVLCObserver = nil
+        suspendPictureWatchdog()
         let hadTakenOver = pipSession.hasTakenOver
         let returnAction = DYLivePiPPolicy.returnAction(
             hadTakenOver: hadTakenOver, wasPlaying: pipSession.playAfterReturn)
@@ -2443,6 +2517,7 @@ final class DYLiveModel: ObservableObject {
             adaptiveNotice = nil
             resetAdaptiveEvidence()
             upgradeGate = DYLiveUpgradeGate()
+            pictureWatchdog = nil
             startedAt = ProcessInfo.processInfo.systemUptime
             startupAnchor = nil
             didExtendStartup = false
@@ -2472,9 +2547,11 @@ final class DYLiveModel: ObservableObject {
                 self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv)
                 DYLiveTrace.mark("vlc-media-assigned", gen: generation)
                 #endif
-                if self.adaptiveTrial?.generation == generation, self.adaptiveTrial?.mediaOwner == nil,
-                   let player = controller.mediaPlayer, let media = player.media {
-                    self.adaptiveTrial?.mediaOwner = (controller.loadID, ObjectIdentifier(player), ObjectIdentifier(media))
+                if let player = controller.mediaPlayer, let media = player.media {
+                    self.pictureWatchdog = (controller.loadID, DYLivePictureWatchdog(assignedAt: assignedAt))
+                    if self.adaptiveTrial?.generation == generation, self.adaptiveTrial?.mediaOwner == nil {
+                        self.adaptiveTrial?.mediaOwner = (controller.loadID, ObjectIdentifier(player), ObjectIdentifier(media))
+                    }
                 }
                 self.armSourceTimeout(generation: generation, room: roomID, startedAt: attemptStartedAt,
                                       assignedAt: assignedAt, flv: flv, controller: controller)
@@ -2502,7 +2579,7 @@ final class DYLiveModel: ObservableObject {
             if onAccepted == nil { adaptiveTrial = nil }
             return false
         }
-        startAdaptiveSampling()
+        startPlaybackSampling()
         Self.log("DDLIVEPLAY protocol=\(source.isFLV ? "FLV" : "HLS") q=\(source.quality) cache=\(source.cacheMS) drawable=\(vlc.mediaPlayer.drawable != nil) session=\(sessionOK ? 1 : 0)")
         return true
     }
@@ -2761,7 +2838,9 @@ final class DYLiveModel: ObservableObject {
     }
 
     func stop() {
-        stopAdaptiveSampling()
+        playbackSamplingTask?.cancel()
+        playbackSamplingTask = nil
+        pictureWatchdog = nil
         adaptiveNotice = nil
         resetAdaptiveEvidence()
         dismissQualityNotice()
@@ -2976,6 +3055,79 @@ enum DYLiveMediaReplacement: Equatable {
 /// 「后台直播声音」。默认关闭。和直播间里的静音开关不是同一个偏好。
 enum DYLiveBackgroundSound {
     static let storageKey = "douyin_live_background_sound_v1"
+}
+
+/// Accumulates eligible time without picture progress on the current ready VLC load.
+private struct DYLivePictureWatchdog {
+    static let samplingInterval: TimeInterval = 1
+    static let maximumSampleGap: TimeInterval = 2.5
+
+    private var graceEnds: TimeInterval
+    private var needsResumeGrace = false
+    private var hasSeenVideoOutput = false
+    private var lastSampleTime: TimeInterval?
+    private var lastEligibleTime: TimeInterval?
+    private var previousPictures: Int32?
+    private var noProgressTime: TimeInterval = 0
+    private var sawBuffering = false
+    private var recovered = false
+
+    init(assignedAt: TimeInterval) {
+        graceEnds = assignedAt + 10
+    }
+
+    mutating func noteVideoOutput() {
+        hasSeenVideoOutput = true
+    }
+
+    mutating func suspend() {
+        needsResumeGrace = true
+        lastEligibleTime = nil
+    }
+
+    mutating func rearm(at time: TimeInterval) {
+        recovered = false
+        graceEnds = time + DYLivePlaybackGate.continuityWindow
+        lastEligibleTime = nil
+        noProgressTime = 0
+        sawBuffering = false
+    }
+
+    mutating func sample(at time: TimeInterval, displayedPictures: Int32?, hasVideoOut: Bool,
+                         buffering: Bool, eligible: Bool) -> Bool {
+        guard !recovered, lastSampleTime.map({ time > $0 }) ?? true else { return false }
+        lastSampleTime = time
+        guard eligible else {
+            suspend()
+            return false
+        }
+        if needsResumeGrace {
+            graceEnds = max(graceEnds, time + DYLivePlaybackGate.continuityWindow)
+            needsResumeGrace = false
+        }
+        let priorTime = lastEligibleTime
+        lastEligibleTime = time
+        hasSeenVideoOutput = hasSeenVideoOutput || hasVideoOut
+
+        let priorPictures = previousPictures
+        if let pictures = displayedPictures, pictures >= 0 {
+            previousPictures = pictures
+            if let priorPictures, pictures > priorPictures {
+                noProgressTime = 0
+                sawBuffering = false
+                return false
+            }
+        }
+
+        guard hasSeenVideoOutput, priorPictures != nil else { return false }
+        sawBuffering = sawBuffering || buffering
+        if let priorTime, time - priorTime <= Self.maximumSampleGap {
+            let eligibleTime = max(0, time - max(priorTime, graceEnds))
+            noProgressTime += min(eligibleTime, Self.samplingInterval)
+        }
+        recovered = noProgressTime >= (sawBuffering ? 20 : 10)
+        return recovered
+    }
 }
 
 /// 直播前后台和房间遮挡的纯判断。播放器实例仍只有一个。

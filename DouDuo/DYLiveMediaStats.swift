@@ -66,6 +66,7 @@ struct DYLiveMediaStats: Sendable {
 struct DYLiveMediaStatsRead: Sendable {
     let stats: DYLiveMediaStats?
     let cost: UInt64
+    let completedAt = ProcessInfo.processInfo.systemUptime
 
     #if DEBUG
     var fields: String {
@@ -95,7 +96,7 @@ private enum DYLiveMediaStatsReader {
     }()
 
     static func read(_ media: VLCMedia) -> DYLiveMediaStatsRead {
-        let unavailable = DYLiveMediaStatsRead(stats: nil, cost: 0)
+        var unavailable: DYLiveMediaStatsRead { DYLiveMediaStatsRead(stats: nil, cost: 0) }
         guard let getStats, media.responds(to: descriptorSelector) else { return unavailable }
         let implementation: IMP? = media.method(for: descriptorSelector)
         guard let implementation else { return unavailable }

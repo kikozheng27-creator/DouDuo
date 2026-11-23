@@ -172,7 +172,6 @@ struct DYLiveUpgradeGate {
 
 struct DYLiveAdaptiveTrialOutcome {
     let tier: String
-    private var zeroPictureTicks = 0
     private var settled = false
 
     init(tier: String) {
@@ -181,16 +180,6 @@ struct DYLiveAdaptiveTrialOutcome {
 
     static func canConfirm(ready: Bool, displayedPictures: Int32?) -> Bool {
         ready && (displayedPictures ?? 0) > 0
-    }
-
-    mutating func shouldFail(displayedPictures: Int32?, eligible: Bool) -> Bool {
-        guard eligible else { return false }
-        guard displayedPictures == 0 else {
-            zeroPictureTicks = 0
-            return false
-        }
-        zeroPictureTicks += 1
-        return zeroPictureTicks >= 10
     }
 
     mutating func finishFailure(at now: TimeInterval, history: inout DYLiveAutomaticSources) -> Bool {

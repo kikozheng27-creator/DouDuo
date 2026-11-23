@@ -371,33 +371,6 @@ struct DYLiveAdaptiveTrialOutcomeTests {
         #expect(DYLiveAdaptiveTrialOutcome.canConfirm(ready: true, displayedPictures: 1))
     }
 
-    @Test func tenConsecutiveEligibleZeroPictureTicksFailEvenAcrossIneligibleTicks() {
-        var trial = DYLiveAdaptiveTrialOutcome(tier: "HD1")
-        for _ in 0..<9 {
-            let failure = trial.shouldFail(displayedPictures: 0, eligible: true)
-            #expect(failure == false)
-        }
-        for sample: Int32? in [0, nil, 1] {
-            let failure = trial.shouldFail(displayedPictures: sample, eligible: false)
-            #expect(failure == false)
-        }
-        let failure = trial.shouldFail(displayedPictures: 0, eligible: true)
-        #expect(failure)
-    }
-
-    @Test(arguments: [nil, 1] as [Int32?])
-    func anEligibleSampleOtherThanZeroBreaksTheStreak(pictures: Int32?) {
-        var trial = DYLiveAdaptiveTrialOutcome(tier: "HD1")
-        for _ in 0..<9 {
-            let failure = trial.shouldFail(displayedPictures: 0, eligible: true)
-            #expect(failure == false)
-        }
-        let nonzeroOrMissing = trial.shouldFail(displayedPictures: pictures, eligible: true)
-        let nextZero = trial.shouldFail(displayedPictures: 0, eligible: true)
-        #expect(nonzeroOrMissing == false)
-        #expect(nextZero == false)
-    }
-
     @Test func singleTargetFailureChargesOnceAndLeavesTheOtherURLForALaterTrial() {
         let flv = URL(filePath: "/target.flv")
         let hls = URL(filePath: "/target.m3u8")

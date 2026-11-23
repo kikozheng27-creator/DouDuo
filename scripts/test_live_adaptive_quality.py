@@ -28,8 +28,8 @@ def baseline_source(filename):
 class AdaptiveQualityIntegrationTests(unittest.TestCase):
     def test_only_automatic_foreground_vlc_can_downgrade(self):
         model = swift("DouyinLiveRoom.swift")
-        gate = model.split("private var canObserveAdaptivePicture: Bool {", 1)[1].split(
-            "private func startAdaptiveSampling()", 1)[0]
+        gate = model.split("private var canObserveVLCPicture: Bool {", 1)[1].split(
+            "private func startPlaybackSampling()", 1)[0]
         for condition in (
             "quality == nil", "ready", "playbackError == nil", "entered", "visible", "!browsing",
             "loadedRoom != nil", "loadedRoom == currentID", "roomRef?.id == currentID",
@@ -130,8 +130,7 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
 
     def test_native_sampling_gate_and_notice_load_identity(self):
         model = swift("DouyinLiveRoom.swift")
-        self.assertIn("guard quality == nil, adaptiveSamplingTask == nil", model)
-        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("private func downgradeAdaptiveQuality", 1)[0]
+        handler = model.split("func adaptiveQualityStatsHandler(", 1)[1].split("private func downgradeAdaptiveQuality", 1)[0]
         self.assertIn("guard quality == nil else { return nil }", handler)
         self.assertIn("guard block == nil || needsNotice", handler)
         self.assertIn("notice.generation != generation || notice.load != load", handler)
@@ -140,8 +139,7 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         for marker in ("private func suspendForBackground()", "private func startVLCSources(", "func stop()"):
             self.assertIn("adaptiveNotice = nil", model.split(marker, 1)[1].split("\n    }", 1)[0])
         probe = swift("DYLiveStallProbe.swift")
-        # The DEBUG probe keeps reading stats for every tier (diagnostics); it only feeds the policy when the
-        # model hands out a handler, and the whole probe is compiled out of Release.
+        # The DEBUG probe shares its native read with playback and adaptive quality.
         self.assertTrue(probe.startswith("#if DEBUG"))
         self.assertIn("let applyAdaptiveSample = model?.adaptiveStatsHandler(at: time)", probe)
         self.assertIn("applyAdaptiveSample?(read)", probe)
@@ -189,26 +187,25 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertLess(advance.index("automaticSources.recordFailure(failed.url)"), advance.index("finishFailure("))
         self.assertLess(advance.index("finishFailure("), advance.index("startCurrentSource()"))
         self.assertIn("adaptiveTrial = nil", advance)
-        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        handler = model.split("func adaptiveQualityStatsHandler(", 1)[1].split("\n    }", 1)[0]
         self.assertIn(".first(where: { $0.quality == tier })", handler)
         self.assertIn("self.beginAdaptiveTrial(candidate: candidate", handler)
         end = model.split("c.onEnd =", 1)[1].split("\n        }", 1)[0]
         self.assertLess(end.index("self.liveCanProgress else { return }"), end.index("if self.ownedAdaptiveTrial != nil"))
         self.assertLess(end.index("self.tryNextSource(reason: .playback"), end.index("self.playbackError ="))
 
-    def test_ready_trial_with_zero_pictures_fails_through_normal_fallback(self):
+    def test_trial_picture_observation_only_confirms_the_upgrade(self):
         model = swift("DouyinLiveRoom.swift")
-        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
-        self.assertIn("let sameEpoch = self.adaptiveEpoch == epoch", handler)
-        self.assertIn("self.observeAdaptiveTrialPicture(displayedPictures: stats?.displayedPictures, eligible: eligible)", handler)
+        handler = model.split("func adaptiveQualityStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("self.observeAdaptiveTrialPicture(displayedPictures: stats?.displayedPictures)", handler)
         observe = model.split("private func observeAdaptiveTrialPicture(", 1)[1].split("\n    }", 1)[0]
-        self.assertLess(observe.index(", ready else { return }"), observe.index(".shouldFail("))
-        self.assertLess(observe.index(".shouldFail("), observe.index(
-            "tryNextSource(reason: .playback, generation: trial.generation, noPicture: true)"))
+        self.assertIn("DYLiveAdaptiveTrialOutcome.canConfirm", observe)
+        self.assertNotIn("shouldFail", observe)
+        self.assertNotIn("tryNextSource(", observe)
 
     def test_trial_feeds_the_ordinary_stall_detector_before_confirmation(self):
         model = swift("DouyinLiveRoom.swift")
-        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        handler = model.split("func adaptiveQualityStatsHandler(", 1)[1].split("\n    }", 1)[0]
         sample = handler.index("self.adaptivePolicy.sample(")
         trial = handler.index("if trialActive {")
         observe = handler.index("self.observeAdaptiveTrialPicture(")
@@ -230,7 +227,7 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
 
     def test_stall_wins_the_tick_before_a_due_network_cap(self):
         model = swift("DouyinLiveRoom.swift")
-        handler = model.split("func adaptiveStatsHandler(", 1)[1].split("\n    }", 1)[0]
+        handler = model.split("func adaptiveQualityStatsHandler(", 1)[1].split("\n    }", 1)[0]
         stall = "if case .downgrade(let reason) = decision,\n               self.downgradeAdaptiveQuality(reason: reason, at: time) { return }"
         cap = "if self.downgradeAdaptiveQuality(reason: .network, at: time) { return }"
         self.assertLess(handler.index(stall), handler.index(cap))

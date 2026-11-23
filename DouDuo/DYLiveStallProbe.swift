@@ -240,6 +240,12 @@ final class DYLiveStallProbe {
         return Self.launchTarget?.owner == ObjectIdentifier(model)
     }
 
+    var blocksPictureWatchdog: Bool {
+        if test != nil || deferredRestore != nil { return true }
+        guard let model else { return false }
+        return Self.launchTarget?.owner == ObjectIdentifier(model)
+    }
+
     static func startRun() { _ = DYLiveStallLog.shared }
 
     static func logDidStop() {
@@ -586,7 +592,7 @@ final class DYLiveStallProbe {
     }
 
     private func sampleStats(media: VLCMedia?, generation: UUID, at time: TimeInterval, fields: String) {
-        // DEBUG diagnostics read stats for every tier; only the adaptive policy is gated (Release reads only when it applies).
+        // DEBUG diagnostics share their reads with the model. Release samples for the watchdog and adaptive quality.
         let applyAdaptiveSample = model?.adaptiveStatsHandler(at: time)
         guard let media else {
             DYLiveStallLog.shared.append(t: time, "\(fields) \(DYLiveMediaStatsRead.missing())")
