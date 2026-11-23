@@ -179,6 +179,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     /// 闹钟打断后的这一只 VLC 已无法再启动。先只停这一只；旧实例离开渲染层并在后台释放之后，才接上唯一的新实例。
     var onInterruptionPlayerReady: (() -> Void)?
     var onInterruptionRebuildFailed: (() -> Void)?
+    var onDrawableHandoffComplete: (() -> Void)?
+    private var prefersFreshPlayerAfterInterruption = false
     private var interruptionRebuild = false
     private var handoffInFlight = false
     private var handoffID = 0
@@ -187,7 +189,9 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     func rebuildPlayerAfterInterruption() {
         guard !interruptionRebuild, !handoffInFlight else { return }
         interruptionRebuild = true
+        prefersFreshPlayerAfterInterruption = true
         callbackEpoch.bump()
+        let epoch = callbackEpoch.current
         replacementToken += 1
         stopWait?.cancel()
         stopWait = nil
@@ -205,26 +209,31 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         ddWrite("DDLIVE_TRACE PLAYER-REBUILD epoch=\(callbackEpoch.current)")
         #endif
         if mediaPlayer.media == nil || mediaPlayer.state == .stopped {
-            Task { @MainActor in self.installFreshPlayer() }
+            Task { @MainActor in self.installFreshPlayer(epoch: epoch) }
             return
         }
         stopInFlight = true
         mediaPlayer.stop()
-        let epoch = callbackEpoch.current
         let limit = DYLivePlaybackGate.stopCompletionLimit
         stopWait = Task { @MainActor in
             try? await Task.sleep(for: .seconds(limit))
-            guard interruptionRebuild, epoch == callbackEpoch.current else { return }
-            interruptionRebuild = false
-            stopInFlight = false
-            #if DEBUG
-            ddWrite("DDLIVE_TRACE PLAYER-REBUILD-FAILED")
-            #endif
-            let failed = onInterruptionRebuildFailed
-            onInterruptionPlayerReady = nil
-            onInterruptionRebuildFailed = nil
-            failed?()
+            guard !Task.isCancelled, interruptionRebuild, epoch == callbackEpoch.current else { return }
+            failInterruptionRebuild()
         }
+    }
+
+    private func failInterruptionRebuild() {
+        interruptionRebuild = false
+        stopInFlight = false
+        stopWait?.cancel()
+        stopWait = nil
+        #if DEBUG
+        ddWrite("DDLIVE_TRACE PLAYER-REBUILD-FAILED")
+        #endif
+        let failed = onInterruptionRebuildFailed
+        onInterruptionPlayerReady = nil
+        onInterruptionRebuildFailed = nil
+        failed?()
     }
 
     func cancelInterruptionRebuild() {
@@ -237,8 +246,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
 
     /// 旧播放器先离开 drawable 和 delegate。
     /// 后台释放可以一直不返回；画面和播放不在等它。
-    private func installFreshPlayer() {
-        guard interruptionRebuild, !handoffInFlight else { return }
+    private func installFreshPlayer(epoch: Int) {
+        guard epoch == callbackEpoch.current, interruptionRebuild, !handoffInFlight else { return }
         interruptionRebuild = false
         handoffInFlight = true
         stopWait?.cancel()
@@ -252,6 +261,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         release.detach()
         let player = Self.makePlayer()
         mediaPlayer = player
+        prefersFreshPlayerAfterInterruption = false
         activePlayer.adopt(player, armStaleLog: true)
         player.delegate = self
         player.scaleFactor = 0
@@ -278,11 +288,15 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #if DEBUG
         ddWrite("DDLIVE_TRACE PLAYER-NEW drawable=\(player.drawable == nil ? 0 : 1) epoch=\(callbackEpoch.current)")
         #endif
-        let ready = onInterruptionPlayerReady
+        let epoch = callbackEpoch.current
+        // A deferred start can replace the interruption-ready callback: play restarts because the new player has no media.
+        let ready = onDrawableHandoffComplete ?? onInterruptionPlayerReady
+        onDrawableHandoffComplete = nil
         onInterruptionPlayerReady = nil
         onInterruptionRebuildFailed = nil
         Task { @MainActor in
-            guard self.handoffID == id, self.mediaPlayer === player, !self.handoffInFlight, !self.interruptionRebuild else { return }
+            guard epoch == self.callbackEpoch.current, self.handoffID == id, self.mediaPlayer === player,
+                  !self.handoffInFlight, !self.interruptionRebuild else { return }
             ready?()
         }
     }
@@ -448,7 +462,8 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     }
 
     var canReplaceWithFreshPlayer: Bool {
-        acceptsReplacement && mediaPlayer?.media != nil && UIApplication.shared.applicationState == .active
+        acceptsReplacement && (mediaPlayer?.media != nil || prefersFreshPlayerAfterInterruption)
+            && UIApplication.shared.applicationState == .active
             && !forceLegacyReplacement && releasesInFlight < 3 && VLCPlayerCensus.releaseBacklog < 3
     }
 
@@ -470,6 +485,9 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
             return true
         }
         #if DEBUG
+        if prefersFreshPlayerAfterInterruption {
+            ddWrite("DDLIVE_TRACE PLAYER-REBUILD-FALLBACK")
+        }
         if mediaPlayer.media != nil {
             let active = UIApplication.shared.applicationState == .active
             let mode = !active ? "legacy-background" : (forceLegacyReplacement ? "legacy" : "legacy-cap")
@@ -538,6 +556,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         let makeMs = Int((ProcessInfo.processInfo.systemUptime - makeStarted) * 1000)
         #endif
         mediaPlayer = player
+        prefersFreshPlayerAfterInterruption = false
         activePlayer.adopt(player, armStaleLog: true)
         player.delegate = self
         player.scaleFactor = 0
@@ -832,6 +851,13 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     func stop() {
         replacementToken += 1
         replacement = nil
+        // Stop owns playback cancellation. An installed player still needs its drawable handoff.
+        interruptionRebuild = false
+        onInterruptionPlayerReady = nil
+        onInterruptionRebuildFailed = nil
+        onDrawableHandoffComplete = nil
+        stopWait?.cancel()
+        stopWait = nil
         beginStop()
     }
 
@@ -918,7 +944,9 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
                 onEnd?()
             case .error:
                 isPlaying = false
-                if stopInFlight || replacement != nil {
+                if interruptionRebuild {
+                    failInterruptionRebuild()
+                } else if stopInFlight || replacement != nil {
                     finishStopAndReplace()
                 } else if pendingStartEpoch != nil {
                     break
@@ -930,7 +958,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
             case .stopped:
                 isPlaying = false
                 if interruptionRebuild {
-                    Task { @MainActor in installFreshPlayer() }
+                    Task { @MainActor in installFreshPlayer(epoch: epoch) }
                 } else if stopInFlight || replacement != nil {
                     finishStopAndReplace()
                 } else if pendingStartEpoch != nil {

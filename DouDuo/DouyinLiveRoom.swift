@@ -856,7 +856,11 @@ final class DYLiveModel: ObservableObject {
         let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && !vlc.hasPendingStart && DYLivePlaybackGate.shouldRestartSameRoom(
             state: playbackState(), ready: ready, hasMedia: vlc.mediaPlayer.media != nil))
         let applicationActive = UIApplication.shared.applicationState == .active
-        if DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), restart {
+        let canStart = DYLivePlaybackGate.acceptsRoomChange(
+            playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible)
+        if canStart, restart {
+            // Leave the room start and reconnect marker untouched until the bridge can accept playback.
+            if !browsing, deferInterruptionStart(roomID: room.id, start: { model, room in model.play(room) }) { return }
             suspended = false
             suspendedAt = nil
             // 前台正常起播已经重开了流，之前留下的「回前台再重连一次」作废。
@@ -864,7 +868,7 @@ final class DYLiveModel: ObservableObject {
             closedPiPResumeObserver = nil
             audioInterrupted = false
         }
-        guard !browsing, DYLivePlaybackGate.acceptsRoomChange(playbackRegisteredActive: DDPlayback.shared.appIsActive, applicationActive: applicationActive, visible: visible), !suspended else {
+        guard !browsing, canStart, !suspended else {
             if loadedRoom != room.id {
                 ready = false
                 playbackError = nil
@@ -1557,6 +1561,10 @@ final class DYLiveModel: ObservableObject {
             let action = DYLivePlaybackGate.silenceResume(
                 // 待重连期间已换到别的房间：不重开旧房，新房由页面自己 play。
                 visible: visible, hasRoom: roomRef != nil && roomRef?.id == currentID, coverHold: false, pending: true)
+            if action == .reconnect, let roomID = currentID,
+               deferInterruptionStart(roomID: roomID, start: { model, _ in
+                   if model.stoppedForBackground { model.resumeFromBackground() }
+               }) { return }
             stoppedForBackground = false
             suspended = false
             suspendedAt = nil
@@ -1633,6 +1641,24 @@ final class DYLiveModel: ObservableObject {
             loadedRoom = nil
             play(room)
         }
+    }
+
+    private func deferInterruptionStart(roomID: String, start: @escaping (DYLiveModel, DYLiveRoom) -> Void) -> Bool {
+        let controller = vlc
+        let handoffInFlight = controller.blocksSurfaceAttachment
+        // The rebuild's own ready callback will use the latest roomRef.
+        if !handoffInFlight, !controller.acceptsReplacement { return true }
+        guard handoffInFlight else { return false }
+        let generation = streamGeneration
+        controller.onDrawableHandoffComplete = { [weak self, weak controller] in
+            guard let self, let controller, self.vlc === controller,
+                  self.streamGeneration == generation, self.visible, !self.browsing,
+                  self.currentID == roomID, let room = self.roomRef, room.id == roomID,
+                  !DDPlayback.shared.coverHold,
+                  DDPlayback.shared.appIsActive || UIApplication.shared.applicationState == .active else { return }
+            start(self, room)
+        }
+        return true
     }
 
     /// 回到前台时只恢复进房静音。会话被释放过且用户没静音时，重开音轨，不换媒体。

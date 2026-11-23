@@ -319,8 +319,8 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn("func rebuildPlayerAfterInterruption()", bridge)
         self.assertIn("player?.delegate = nil", bridge)
         self.assertIn("activePlayer.accepts", bridge)
-        self.assertIn("func installFreshPlayer()", bridge)
-        install = bridge.split("func installFreshPlayer()", 1)[1].split("func completeHandoff", 1)[0]
+        self.assertIn("func installFreshPlayer(epoch: Int)", bridge)
+        install = bridge.split("func installFreshPlayer(epoch: Int)", 1)[1].split("func completeHandoff", 1)[0]
         self.assertNotIn(".stop()", install)
         self.assertIn("release.detach()", install)
         self.assertIn("player.delegate = self", install)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Source checks for adaptive quality ownership and DEBUG/Release boundaries."""
+import re
 import subprocess
 import unittest
 
@@ -269,12 +270,35 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertEqual(warmed.count("armSourceTimeout("), 1)
         self.assertEqual(model.count("armSourceTimeout("), 3)
 
-    def test_bridge_only_adds_the_fresh_acceptance_callback(self):
+    def test_bridge_keeps_the_baseline_outside_acceptance_and_interruption_lifecycle(self):
         bridge = swift("VLCPlayerBridge.swift")
         baseline = baseline_source("VLCPlayerBridge.swift")
         normalize = bridge.replace(", onAccepted: (() -> Void)? = nil", "", 1).replace(
             "            // Set the trial queue and watchdog callback before synchronous media assignment.\n"
             "            onAccepted?()\n", "", 1)
+        # The interruption lifecycle changes have their own checks in test_live_stall_followups.py.
+        normalize = normalize.replace("    var onDrawableHandoffComplete: (() -> Void)?\n", "", 1)
+        normalize = normalize.replace("    private var prefersFreshPlayerAfterInterruption = false\n", "", 1)
+        normalize = normalize.replace("        prefersFreshPlayerAfterInterruption = false\n", "", 2)
+        normalize = normalize.replace("(mediaPlayer?.media != nil || prefersFreshPlayerAfterInterruption)\n           ",
+                                      "mediaPlayer?.media != nil", 1)
+        normalize = normalize.replace("        if prefersFreshPlayerAfterInterruption {\n"
+                                      '            ddWrite("DDLIVE_TRACE PLAYER-REBUILD-FALLBACK")\n'
+                                      "        }\n", "", 1)
+        normalize = normalize.replace("                if interruptionRebuild {\n"
+                                      "                    failInterruptionRebuild()\n"
+                                      "                } else if stopInFlight || replacement != nil {",
+                                      "                if stopInFlight || replacement != nil {", 1)
+        normalize = normalize.replace("Task { @MainActor in installFreshPlayer(epoch: epoch) }",
+                                      "Task { @MainActor in installFreshPlayer() }", 1)
+        normalize, count = re.subn(r"(?m)^    private func failInterruptionRebuild\(\) \{\n[\s\S]*?^    \}\n\n",
+                                   "", normalize)
+        self.assertEqual(count, 1)
+        for name in ("rebuildPlayerAfterInterruption", "installFreshPlayer", "completeHandoff", "stop"):
+            pattern = rf"(?m)^    (?:private )?func {name}\([^\n]*\n[\s\S]*?^    \}}\n"
+            normalize, actual_count = re.subn(pattern, "", normalize)
+            baseline, baseline_count = re.subn(pattern, "", baseline)
+            self.assertEqual((actual_count, baseline_count), (1, 1), name)
         self.assertEqual(normalize, baseline)
         replace = bridge.split("func replace(url:", 1)[1].split("private func replaceWithFreshPlayer", 1)[0]
         self.assertLess(replace.index("guard !requireFreshPlayer || useFreshPlayer"), replace.index("onAccepted?()"))
