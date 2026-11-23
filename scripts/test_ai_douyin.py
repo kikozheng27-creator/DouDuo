@@ -640,6 +640,10 @@ func bubble(dock: CGFloat, visible: Bool = false, reserved: [CGRect] = [],
                        window: bounds, reserved: reserved, wasVisible: visible)
 }
 precondition(bubble(dock: 330) == candidate)
+// The glass capsule extends below the button content. Keep the gap even if the button is short and wide.
+let shorterControl = CGRect(x: 240, y: 174, width: 44, height: 26)
+precondition(bubble(dock: 330, lastControl: shorterControl) == candidate)
+precondition(candidate.minY - capsule.maxY == 4)
 precondition(bubble(dock: 268) == candidate)
 precondition(bubble(dock: 267) == nil)
 precondition(bubble(dock: 260, visible: true) == candidate)
