@@ -4979,7 +4979,8 @@ private struct DYLiveRoomPage: View {
         defer { followBusy = false }
         let failure: String?
         do { failure = try await bridge.followVideoAuthor(author) } catch { failure = "关注失败：" + error.localizedDescription }
-        DYLiveModel.log("DDLIVE_FOLLOW room=\(room.id) ok=\(failure == nil)")
+        // Release log: no room id (knowledge-map invariant: logs never carry room numbers).
+        DYLiveModel.log("DDLIVE_FOLLOW ok=\(failure == nil)")
         followMsg = failure
         guard failure != nil else { return }
         try? await Task.sleep(for: .seconds(3))

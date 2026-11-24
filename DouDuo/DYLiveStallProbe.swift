@@ -939,9 +939,19 @@ final class DYVLCLogCounter: NSObject, VLCLogging {
     private static var templates: Set<String> = []
     private static let enabled = ProcessInfo.processInfo.environment["DOUDUO_LIVE_STALL_AUTOTEST"] == "1"
 
+    private static var attachedLibrary: ObjectIdentifier?
+
+    /// All players share one libVLC instance (upstream v1.7.2), so install the logger once per library.
+    /// Re-setting `loggers` while another player is logging can deadlock VLCKit's logger lock.
     static func attach(to player: VLCMediaPlayer) {
         guard enabled else { return }
-        player.libraryInstance.loggers = [DYVLCLogCounter()]
+        let library = player.libraryInstance
+        lock.lock()
+        let isNew = attachedLibrary != ObjectIdentifier(library)
+        if isNew { attachedLibrary = ObjectIdentifier(library) }
+        lock.unlock()
+        guard isNew else { return }
+        library.loggers = [DYVLCLogCounter()]
     }
 
     static var fields: String {
