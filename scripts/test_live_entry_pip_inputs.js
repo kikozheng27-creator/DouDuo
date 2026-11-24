@@ -80,7 +80,10 @@ async function main() {
     try {
         const swift = path.join(tmp, "main.swift");
         const binary = path.join(tmp, "check");
-        const definitions = slice(feed, "struct DYLiveRoom:", "private struct DYLiveResp")
+        // DYLiveRoom.ownerAuthor (upstream v1.7.2) returns the production DYAweme.Author.
+        const author = slice(feed, "    struct Author: Codable", "\n");
+        const definitions = "enum DYAweme {\n" + author + "\n}\n"
+            + slice(feed, "struct DYLiveRoom:", "private struct DYLiveResp")
             + slice(live, "struct DYLiveStream:", "enum DDLogWriter");
         fs.writeFileSync(swift, 'import Foundation\n' + definitions + '\n' + String.raw`
 struct Input: Equatable {

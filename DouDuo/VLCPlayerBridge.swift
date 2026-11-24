@@ -568,6 +568,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
 
     private func releaseReplacedPlayer(_ release: VLCPlayerRelease) {
         releasesInFlight += 1
+        // 换档/换台退下来的旧播放器也算进上游 v1.7.2 的释放计数：卡住的释放要能挡住直播预热（DYFeedLiveWarm.allowed）。
         VLCPlayerCensus.releaseStarted()
         DDAudioSessionGuard.beginRetiredRelease()
         #if DEBUG

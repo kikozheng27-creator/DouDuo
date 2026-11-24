@@ -14,7 +14,8 @@ assert len(re.findall(r"VLCMediaPlayer\(options:", src)) == 0, "不许再用 VLC
 assert src.count("VLCMediaPlayer(") == src.count("VLCMediaPlayer(library: VLCPlayerCensus.library("), "VLC 播放器必须走共享实例"
 assert "if let shared { return shared }" in VLC
 # 2) 每次后台释放都记账，完成后销账
-assert VLC.count("VLCPlayerCensus.releaseStarted()") == 2 and VLC.count("VLCPlayerCensus.releaseFinished()") == 2
+# deinit, installFreshPlayer, and the personal-layer releaseReplacedPlayer (quality/source switch)
+assert VLC.count("VLCPlayerCensus.releaseStarted()") == 3 and VLC.count("VLCPlayerCensus.releaseFinished()") == 3
 for start, end in [(m.start(), VLC.index("}", VLC.index("releaseFinished()", m.start()))) for m in re.finditer(r"VLCPlayerCensus\.releaseStarted\(\)", VLC)]:
     block = VLC[start:end]
     assert "release.player = nil" in block and block.index("release.player = nil") < block.index("releaseFinished()"), "析构完成后才销账"

@@ -274,6 +274,8 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
             "            // Set the trial queue and watchdog callback before synchronous media assignment.\n"
             "            onAccepted?()\n", "", 1)
         # The interruption lifecycle changes have their own checks in test_live_stall_followups.py.
+        # The rebased baseline already counts the retired-player release.
+        normalize = normalize.replace("        // 换档/换台退下来的旧播放器也算进上游 v1.7.2 的释放计数：卡住的释放要能挡住直播预热（DYFeedLiveWarm.allowed）。\n", "", 1)
         normalize = normalize.replace("    var onDrawableHandoffComplete: (() -> Void)?\n", "", 1)
         normalize = normalize.replace("    private var prefersFreshPlayerAfterInterruption = false\n", "", 1)
         normalize = normalize.replace("        prefersFreshPlayerAfterInterruption = false\n", "", 2)
