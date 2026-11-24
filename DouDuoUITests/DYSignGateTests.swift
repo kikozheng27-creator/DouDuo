@@ -8,8 +8,7 @@ final class DYSignGateTests: XCTestCase {
         app.launchEnvironment["DOUDUO_CHROME_MODE"] = "rail"
         app.launchEnvironment["DOUDUO_HASHTAG_FIXTURE"] = "1"
         app.launchEnvironment["DOUDUO_SIGN_DELAY"] = "25"
-        app.launchArguments += ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO",
-                                "-douduo_dismissed_update_v1", "9.9.9", "-duoduomain_tab_v1", "首页"]
+        try DYPersonalLaunch.apply(to: app)
         app.launch()
         let cur = app.staticTexts["douyin.currentID"].firstMatch
         XCTAssertTrue(cur.waitForExistence(timeout: 20))
