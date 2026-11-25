@@ -7,7 +7,7 @@ final class DYSignGateTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["DOUDUO_CHROME_MODE"] = "rail"
         app.launchEnvironment["DOUDUO_HASHTAG_FIXTURE"] = "1"
-        app.launchEnvironment["DOUDUO_SIGN_DELAY"] = "25"
+        app.launchEnvironment["DOUDUO_SIGN_DELAY"] = "40"
         try DYPersonalLaunch.apply(to: app)
         app.launch()
         let cur = app.staticTexts["douyin.currentID"].firstMatch
