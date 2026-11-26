@@ -3466,7 +3466,7 @@ struct DYLiveModuleAnchorKey: PreferenceKey {
 }
 
 
-private struct DYLivePiPStatusBadge: View {
+struct DYLivePiPStatusBadge: View {
     let status: DYLivePiPIndicator?
 
     var body: some View {
@@ -3572,7 +3572,6 @@ struct DYLiveFeed: View {
     private struct QualityDialog {
         let roomID: String
         let options: [String]
-        var landscape = false
     }
 
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
@@ -3601,7 +3600,6 @@ struct DYLiveFeed: View {
     }
 
     private var liveLandscapeDialog: DYLiveLandscapeDialog? {
-        if qualityDialog?.landscape == true { return .quality }
         return model.manualPiPNotice != nil && landscapeFullscreen ? .pictureInPicture : nil
     }
 
@@ -3657,16 +3655,11 @@ struct DYLiveFeed: View {
                     ? model.playbackVideoSize.width / model.playbackVideoSize.height : 0,
                 fills: fillWidth, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosedRoot)
             let controlsInsets = landscapeInsets ?? screenInsets
-            let pipBadgePane = landscapeFullscreen
-                ? videoFrame.inset(by: UIEdgeInsets(top: controlsInsets.top,
-                    left: layoutDirection == .rightToLeft ? controlsInsets.trailing : controlsInsets.leading,
-                    bottom: controlsInsets.bottom,
-                    right: layoutDirection == .rightToLeft ? controlsInsets.leading : controlsInsets.trailing))
-                : shown.layout == .existing ? videoFrame : shown.interaction
-            let pipBadgeTop = DYLivePiPBadgePlacement.topInset(
+            let pipBadgePane = shown.layout == .existing ? videoFrame : shown.interaction
+            let pipBadgeTop = landscapeFullscreen ? nil : DYLivePiPBadgePlacement.topInset(
                 video: pipBadgePane,
                 header: pipHeaderBounds.offsetBy(dx: -viewport.minX, dy: -viewport.minY),
-                preferredTop: !landscapeFullscreen && shown.layout == .existing ? 110 : 12)
+                preferredTop: shown.layout == .existing ? 110 : 12)
             ZStack {
                 if model.usesAVPlayerSurface { Color.black }
                 if model.mountsPiPLayer {
@@ -3693,25 +3686,20 @@ struct DYLiveFeed: View {
                     .position(x: videoCenterX, y: videoFrame.midY)
                     .allowsHitTesting(false)
                     .opacity(model.usesAVPlayerSurface || currentRoom?.isAudioOnly == true ? 0 : 1)
-                Group {
-                    if active && model.entered {
-                        DYLivePiPStatusBadge(status: model.manualPiPIndicator)
+                if !landscapeFullscreen {
+                    Group {
+                        if active && model.entered {
+                            DYLivePiPStatusBadge(status: model.manualPiPIndicator)
+                        }
                     }
+                    .padding(.top, pipBadgeTop ?? 0).padding(.leading, 8)
+                    .opacity(pipBadgeTop == nil ? 0 : 1)
+                    .accessibilityHidden(pipBadgeTop == nil)
+                    .frame(width: pipBadgePane.width, height: pipBadgePane.height, alignment: .topLeading)
+                    .position(x: pipBadgePane.midX, y: pipBadgePane.midY)
+                    .allowsHitTesting(false)
+                    .zIndex(1)
                 }
-                .padding(.top, pipBadgeTop ?? 0).padding(.leading, 8)
-                .opacity(pipBadgeTop == nil ? 0 : 1)
-                .accessibilityHidden(pipBadgeTop == nil)
-                .frame(width: pipBadgePane.width, height: pipBadgePane.height, alignment: .topLeading)
-                .position(x: pipBadgePane.midX, y: pipBadgePane.midY)
-                .allowsHitTesting(false)
-                .zIndex(1)
-                #if DEBUG
-                .onChange(of: model.manualPiPIndicator, initial: true) { _, status in
-                    guard active, model.entered else { return }
-                    DYLiveTrace.mark("ready-indicator", gen: model.streamGeneration,
-                                     "status=\(status?.rawValue ?? "hidden") layout=\(shown.layout) fits=\(pipBadgeTop != nil)")
-                }
-                #endif
                 if model.rooms.isEmpty { emptyState }
                 else {
                     pages(video: shown.video, interaction: shown.interaction,
@@ -3789,6 +3777,18 @@ struct DYLiveFeed: View {
                 }.font(.caption2).opacity(0.01).allowsHitTesting(false)
                 #endif
             }
+            #if DEBUG
+            .onChange(of: model.manualPiPIndicator, initial: true) { _, status in
+                guard active, model.entered else { return }
+                if landscapeFullscreen {
+                    DYLiveTrace.mark("ready-indicator", gen: model.streamGeneration,
+                                     "status=\(status?.rawValue ?? "hidden") layout=landscape-fullscreen placement=overlay")
+                } else {
+                    DYLiveTrace.mark("ready-indicator", gen: model.streamGeneration,
+                                     "status=\(status?.rawValue ?? "hidden") layout=\(shown.layout) fits=\(pipBadgeTop != nil)")
+                }
+            }
+            #endif
             .preference(key: DYLiveModuleAnchorKey.self, value: liveModuleAnchor(in: geo, shown: shown))
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -3799,13 +3799,13 @@ struct DYLiveFeed: View {
                 set: { if $0 != nil || shown.layout == .existing { qualityDialog = $0 } }),
                 titleVisibility: .visible) { request in
                 ForEach(request.options, id: \.self) { quality in
-                    Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID, landscape: request.landscape) }
+                    Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID) }
                 }
-                Button(model.automaticQualityTitle) { applyQuality(nil, in: request.roomID, landscape: request.landscape) }
+                Button(model.automaticQualityTitle) { applyQuality(nil, in: request.roomID) }
                 Button("取消", role: .cancel) {}
             }
             .onChange(of: model.canChangeFailedQuality) { _, can in
-                if !can, qualityDialog?.landscape != true { qualityDialog = nil }
+                if !can { qualityDialog = nil }
             }
             .background {
                 if landscapeFullscreen {
@@ -3868,7 +3868,6 @@ struct DYLiveFeed: View {
                 pinCurrentPage()
                 landscapeKeyboardOverlap = keyboardOverlap
             } else {
-                if qualityDialog?.landscape == true { qualityDialog = nil }
                 keyboardScreenFrame = nil
                 landscapeKeyboardOverlap = 0
                 landscapeInsets = nil
@@ -4471,16 +4470,14 @@ struct DYLiveFeed: View {
                                    showsCleanRestore: showsCleanRestore,
                                    landscapeInsets: landscapeInsets,
                                    exitLandscape: token.map { token in { exitLandscape(token: token, roomID: room.id) } },
-                                   landscapeInput: { onInteraction in AnyView(commentInput(onInteraction: onInteraction)) },
-                                   landscapeDialogOpen: qualityDialog?.roomID == room.id,
+                                   landscapeInput: { onInteraction in AnyView(commentInput(compact: true, onInteraction: onInteraction)) },
+                                   landscapePiPStatus: token != nil && active && model.entered ? model.manualPiPIndicator : nil,
                                    inputFocused: inputFocused || emojiOpen,
                                    changeQuality: {
-                                       guard model.currentID == room.id else { return }
-                                       let landscape = token != nil
-                                       guard landscape ? model.canChooseLandscapeQuality : model.canChangeFailedQuality else { return }
-                                       qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions,
-                                                                     landscape: landscape)
-                                   })
+                                       guard model.currentID == room.id, model.canChangeFailedQuality else { return }
+                                       qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions)
+                                   },
+                                   selectLandscapeQuality: { applyQuality($0, in: room.id, landscape: true) })
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
                         .accessibilityHidden(model.currentID != room.id)
@@ -4685,18 +4682,30 @@ struct DYLiveFeed: View {
         withTransaction(transaction) { scrollID = id }
     }
 
-    private func commentInput(onInteraction: @escaping () -> Void = {}) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let sendError { Text(sendError).font(.caption).foregroundStyle(theme.status.warning.color(for: scheme)) }
+    private func commentInput(compact: Bool = false, onInteraction: @escaping () -> Void = {}) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+            if let sendError {
+                Text(sendError).font(compact ? .caption2 : .caption)
+                    .foregroundStyle(theme.status.warning.color(for: scheme))
+            }
             if emojiOpen { DYLiveEmojiPanel { draft += $0 } }
-            HStack(spacing: 8) {
-                // 官方同款：表情按钮在输入框里面右侧
-                HStack(spacing: 4) {
-                    TextField(chat.composerReady ? "说点什么…" : "评论区连接中…", text: $draft)
-                        .font(.subheadline).foregroundStyle(.primary).focused($inputFocused)
-                        .submitLabel(.send).onSubmit { sendComment(onInteraction: onInteraction) }
-                        .accessibilityIdentifier("live.chat.input")
-                        .onChange(of: inputFocused) { _, focused in if focused { emojiOpen = false } }
+            HStack(spacing: compact ? 4 : 8) {
+                let field = TextField(chat.composerReady ? "说点什么…" : "评论区连接中…", text: $draft)
+                    .font(compact ? .footnote : .subheadline).foregroundStyle(.primary).focused($inputFocused)
+                    .submitLabel(.send).onSubmit { sendComment(onInteraction: onInteraction) }
+                    .accessibilityIdentifier("live.chat.input")
+                    .onChange(of: inputFocused) { _, focused in if focused { emojiOpen = false } }
+                let controls = HStack(spacing: 4) {
+                    if compact {
+                        field
+                            .frame(height: 44)
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(TapGesture().onEnded {
+                                if !inputFocused { inputFocused = true }
+                            })
+                    } else {
+                        field
+                    }
                     Button {
                         onInteraction()
                         inputFocused = false
@@ -4709,11 +4718,38 @@ struct DYLiveFeed: View {
                     .accessibilityLabel(emojiOpen ? "收起表情" : "表情")
                     .accessibilityIdentifier("live.chat.emoji")
                 }
-                .padding(.leading, 14).padding(.trailing, 4).frame(height: 44).ddMediaGlassCapsule()
+                .padding(.leading, compact ? 12 : 14)
+                .padding(.trailing, 4)
+                if compact {
+                    controls.frame(height: 44)
+                        .background {
+                            Color.clear.frame(height: 36).ddMediaGlassCapsule()
+                                .allowsHitTesting(false)
+                        }
+                        .environment(\.colorScheme, .dark)
+                } else {
+                    controls.frame(height: 44).ddMediaGlassCapsule()
+                }
                 if !draft.isEmpty {
                     Button { sendComment(onInteraction: onInteraction) } label: {
-                        if sending { ProgressView() } else { Text(chat.composerReady ? "发送" : "连接中").font(.subheadline.weight(.semibold)) }
-                    }.disabled(sending || !chat.composerReady).accessibilityIdentifier("live.chat.send")
+                        let label = Group {
+                            if sending {
+                                if compact { ProgressView().controlSize(.small) }
+                                else { ProgressView() }
+                            } else {
+                                Text(chat.composerReady ? "发送" : "连接中")
+                                    .font((compact ? Font.footnote : Font.subheadline).weight(.semibold))
+                            }
+                        }
+                        if compact {
+                            label.frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        } else {
+                            label
+                        }
+                    }
+                    .disabled(sending || !chat.composerReady)
+                    .accessibilityIdentifier("live.chat.send")
                 }
             }
         }
@@ -4798,9 +4834,10 @@ private struct DYLiveRoomPage: View {
     var landscapeInsets: EdgeInsets
     var exitLandscape: (() -> Void)?
     var landscapeInput: (_ onInteraction: @escaping () -> Void) -> AnyView
-    var landscapeDialogOpen: Bool
+    var landscapePiPStatus: DYLivePiPIndicator?
     var inputFocused: Bool
     let changeQuality: () -> Void
+    let selectLandscapeQuality: (String?) -> Void
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
     private var ownerFollowed: Bool {
         guard let author = room.ownerAuthor else { return false }
@@ -4880,10 +4917,12 @@ private struct DYLiveRoomPage: View {
                 if fullscreen, let exitLandscape {
                     DYLiveLandscapeOverlay(model: model, owner: room.owner, messages: messages,
                                            safeInsets: landscapeInsets, keyboardOverlap: keyboardOverlap,
-                                           input: landscapeInput, inputFocused: inputFocused, dialogOpen: landscapeDialogOpen,
-                                           headerObstacle: pipBadgeObstacle,
-                                           playbackState: { playbackState(fullscreen: true, onInteraction: $0) },
-                                           exit: exitLandscape, changeQuality: changeQuality)
+                                           input: landscapeInput, inputFocused: inputFocused, pipStatus: landscapePiPStatus,
+                                           playbackState: { onInteraction, openQuality in
+                                               playbackState(fullscreen: true, onInteraction: onInteraction,
+                                                             openLandscapeQuality: openQuality)
+                                           },
+                                           exit: exitLandscape, selectQuality: selectLandscapeQuality)
                 } else if !isCurrent || (model.clean && !showsCleanRestore) {
                     Color.clear.allowsHitTesting(false)
                 } else if model.clean {
@@ -5067,7 +5106,8 @@ private struct DYLiveRoomPage: View {
         .accessibilityIdentifier("live.room.restore")
     }
 
-    private func playbackState(fullscreen: Bool, onInteraction: @escaping () -> Void = {}) -> some View {
+    private func playbackState(fullscreen: Bool, onInteraction: @escaping () -> Void = {},
+                               openLandscapeQuality: (() -> Void)? = nil) -> some View {
         VStack(spacing: 10) {
             if model.playbackOverlay == .paused {
                 Image(systemName: "pause.circle").font(.title)
@@ -5090,7 +5130,8 @@ private struct DYLiveRoomPage: View {
                     if fullscreen ? model.canChooseLandscapeQuality : model.canChangeFailedQuality {
                         Button("换清晰度") {
                             onInteraction()
-                            changeQuality()
+                            if let openLandscapeQuality { openLandscapeQuality() }
+                            else { changeQuality() }
                         }
                     }
                 }

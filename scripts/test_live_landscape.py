@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise live fullscreen ownership and check its application wiring."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -369,30 +370,32 @@ _ = request(submitted[0], targeting: .portrait)
 precondition(!fallback.armed)
 precondition(presentation([], &fallback) == [.none])
 
-let quality = UUID()
+let pipNotice = UUID()
 var localDialog = enteredLandscape()
-precondition(presentation([quality], dialog: .quality, &localDialog) == [.none])
+precondition(presentation([pipNotice], dialog: .pictureInPicture, &localDialog) == [.none])
 precondition(!localDialog.shouldSample(mode: .experiment, live: registration, presented: true))
-precondition(presentation([quality], &localDialog) == [.none], "binding clears before the same instance dismisses")
+precondition(presentation([pipNotice], &localDialog) == [.none], "binding clears before the same instance dismisses")
 precondition(presentation([], &localDialog) == [.none] && showsBackButton(localDialog))
 precondition(localDialog.shouldSample(mode: .experiment, live: registration, presented: false))
-precondition(presentation([quality], dialog: .pictureInPicture, &localDialog) == [.none])
-_ = request(presentation([quality, alert], dialog: .pictureInPicture, &localDialog)[0], targeting: .portrait)
+precondition(presentation([pipNotice], dialog: .pictureInPicture, &localDialog) == [.none])
+_ = request(presentation([pipNotice, alert], dialog: .pictureInPicture, &localDialog)[0], targeting: .portrait)
 
 var replacedDialog = enteredLandscape()
-precondition(presentation([quality], dialog: .quality, &replacedDialog) == [.none])
-_ = request(presentation([alert], dialog: .quality, &replacedDialog)[0], targeting: .portrait)
+precondition(presentation([pipNotice], dialog: .pictureInPicture, &replacedDialog) == [.none])
+_ = request(presentation([alert], dialog: .pictureInPicture, &replacedDialog)[0], targeting: .portrait)
 
 var chat = DYLiveDanmakuBaseline()
-precondition(chat.receive([Int](), id: { $0 }).isEmpty)
-precondition(chat.receive(Array(1...40), id: { $0 }).isEmpty, "first poll is only a baseline")
-precondition(chat.receive([39, 40, 41, 42], id: { $0 }) == [41, 42])
-precondition(chat.receive([40, 41, 42], id: { $0 }).isEmpty)
+precondition(chat.receive([String](), id: { $0 }).isEmpty)
+precondition(chat.receive(["im:949", "dom:32"], id: { $0 }).isEmpty, "first poll is only a baseline")
+precondition(chat.receive(["dom:32", "im:21", "dom:3"], id: { $0 }) == ["im:21", "dom:3"])
+precondition(chat.receive(["im:21", "dom:3"], id: { $0 }).isEmpty)
+precondition(chat.receive(["dom:4", "im:8"], id: { $0 }) == ["dom:4", "im:8"])
+chat.reset(to: "last")
+precondition(chat.receive(["earlier", "last", "next"], id: { $0 }) == ["next"])
+precondition(chat.receive([String](), id: { $0 }).isEmpty)
+precondition(chat.receive(["fresh-room-history"], id: { $0 }).isEmpty, "an empty feed clears the baseline")
 chat.reset(to: nil)
-precondition(chat.receive([50, 51], id: { $0 }).isEmpty, "resume with an empty baseline also skips history")
-precondition(chat.receive([51, 52], id: { $0 }) == [52])
-chat.reset(to: 60)
-precondition(chat.receive([59, 60, 61], id: { $0 }) == [61])
+precondition(chat.receive(["resume"], id: { $0 }).isEmpty, "resume skips history")
 
 precondition(DYLivePlaybackGate.mask(isCurrent: true, ready: false, failed: false, usesAVPlayerSurface: true) == .showVideo)
 precondition(DYLivePlaybackGate.mask(isCurrent: true, ready: false, failed: true, usesAVPlayerSurface: true) == .showVideo)
@@ -493,6 +496,97 @@ final class LandscapeAdapterFixture {
     )
 
 
+def verify_landscape_ui(feed, page, overlay):
+    controls = swift_block(overlay, "if controlsVisible {")
+    # Header and composer share the same safe-area leading edge.
+    assert ".padding(.leading, safeInsets.leading + 12)" in controls
+    assert "header" in swift_block(controls, "if showHeader {")
+    bottom = swift_block(controls, "HStack(alignment: .bottom, spacing: 12)")
+    input_width = re.search(
+        r"input\(noteInteraction\)\.frame\(maxWidth: editing \? (\d+) : (\d+), alignment: \.leading\)", bottom
+    )
+    assert input_width and 260 < int(input_width[1]) <= 420 and int(input_width[2]) <= 260
+    assert bottom.index("input(noteInteraction)") < bottom.index("Spacer(") < bottom.index('Image(systemName: "ellipsis")')
+    assert ".frame(width: 36, height: 36)" in bottom and ".frame(width: 44, height: 44)" in bottom
+    assert '.accessibilityIdentifier("live.landscape.more")' in bottom
+    assert ".padding(.bottom, keyboardOverlap > 1 ? keyboardOverlap + 4 : safeInsets.bottom + 8)" in controls
+
+    assert "input: AnyView(commentInput())" in feed
+    assert "landscapeInput: { onInteraction in AnyView(commentInput(compact: true, onInteraction: onInteraction)) }" in feed
+    composer_source = feed[feed.index("private func commentInput(compact: Bool = false"):]
+    composer = swift_block(composer_source, "-> some View {")
+    assert "controls.frame(height: 44).ddMediaGlassCapsule()" in composer
+    capsule = re.search(r"Color\.clear\.frame\(height: (\d+)\)\.ddMediaGlassCapsule\(\)", composer)
+    assert capsule and 34 <= int(capsule[1]) <= 36
+    hit_target = re.search(r"\.frame\(height: (\d+)\)\s+\.background", composer)
+    assert hit_target and int(hit_target[1]) >= 44 and ".contentShape(Rectangle())" in composer
+
+    header = swift_block(overlay, "private var header:")
+    assert "HStack(alignment: .center" in header
+    assert header.index('Label("返回"') < header.index("Text(owner)") < header.index("DYLivePiPStatusBadge(status: pipStatus)")
+    assert "landscapePiPStatus: token != nil && active && model.entered ? model.manualPiPIndicator : nil" in feed
+    assert "pipStatus: landscapePiPStatus" in swift_block(page, "if fullscreen, let exitLandscape")
+    video_badge = "DYLivePiPStatusBadge(status: model.manualPiPIndicator)"
+    assert feed.count(video_badge) == 1 and video_badge in swift_block(feed, "if !landscapeFullscreen {")
+
+    drawer_layer = swift_block(overlay, ".overlay(alignment: .trailing)")
+    assert "settingsDrawer" in swift_block(drawer_layer, "if menuOpen && !editing")
+    playback_controls = swift_block(overlay, "if !editing, !model.usesAVPlayerSurface, model.playbackOverlay != .none")
+    assert ".allowsHitTesting(!menuOpen)" in controls, "drawer must block the header and composer"
+    assert ".allowsHitTesting(!menuOpen)" in playback_controls, "drawer must block playback controls"
+    assert ".keyboardShortcut(menuOpen ? .cancelAction : nil)" in overlay
+    assert ".transition(reduceMotion ? .opacity : .move(edge: .trailing))" in drawer_layer
+    assert ".animation(" in drawer_layer and "value: menuOpen && !editing" in drawer_layer
+    drawer = swift_block(overlay, "private var settingsDrawer:")
+    assert ".frame(width: 236 + safeInsets.trailing)" in drawer and ".frame(maxHeight: .infinity" in drawer
+    assert ".padding(.trailing, safeInsets.trailing)" in drawer
+    assert ".padding(.top, safeInsets.top + 12)" in drawer and ".padding(.bottom, safeInsets.bottom + 12)" in drawer
+    assert 'Text("播放设置")' in drawer and '.accessibilityIdentifier("live.landscape.drawer")' in drawer
+    assert '.accessibilityAction(.escape) { closeSettings() }' in drawer
+    assert ".onTapGesture {}" in drawer, "taps inside the drawer background must not reach the video"
+    assert "closeSettings()" in swift_block(overlay, "private func toggleControls()")
+    assert "if editing { menuOpen = false }" in swift_block(overlay, ".onChange(of: editing)")
+
+    tiles = swift_block(drawer, "HStack(alignment: .top, spacing:")
+    assert 'Toggle("静音", isOn: renewing($model.muted))' in tiles
+    assert 'Toggle("弹幕", isOn: renewing($danmakuOn))' in tiles
+    assert "model.requestLivePiP()" in tiles and ".disabled(pipStarting || pipActive)" in tiles
+    assert 'pipStarting ? "启动中…" : "画中画"' in tiles
+    for tile in ("mute", "danmaku", "pip"):
+        assert f'.accessibilityIdentifier("live.landscape.tile.{tile}")' in tiles
+    tile_view = swift_block(overlay, "private struct DYLiveLandscapeTile<")
+    assert ".frame(width: 62, height: 62)" in tile_view and "cornerRadius: 14" in tile_view
+    tile_toggle = swift_block(overlay, "private struct DYLiveLandscapeTileToggleStyle")
+    assert ".accessibilityRepresentation" in tile_toggle and "Toggle(isOn: configuration.$isOn)" in tile_toggle
+
+    grid = swift_block(drawer, "LazyVGrid(")
+    assert 'Text("清晰度")' in drawer and "count: 3)" in drawer
+    assert r'ForEach(model.qualityDialogOptions, id: \.self)' in grid
+    assert "selected: quality == model.quality" in grid
+    assert "qualityChip(model.automaticQualityTitle, quality: nil, selected: model.quality == nil)" in grid
+    assert ".disabled(!model.canChooseLandscapeQuality)" in drawer
+    chip = swift_block(overlay, "private func qualityChip(")
+    assert "Color.accentColor" in chip
+    chip_action = swift_block(chip, "Button {")
+    assert len(re.findall(r"\bselectQuality\s*\(", chip)) == 1, "each chip must switch quality at most once"
+    selected_guard = "guard quality != model.quality else { return }"
+    assert chip_action.index("closeSettings()") < chip_action.index(selected_guard) < chip_action.index("selectQuality(quality)")
+    assert "selectQuality: selectLandscapeQuality" in swift_block(page, "if fullscreen, let exitLandscape")
+    pages = swift_block(feed, "private func pages(")
+    assert "model.canChangeFailedQuality" in swift_block(pages, "changeQuality: {")
+    assert "selectLandscapeQuality: { applyQuality($0, in: room.id, landscape: true) }" in pages
+    portrait_quality_dialog = swift_block(feed, "titleVisibility: .visible) { request in")
+    assert "applyQuality(quality, in: request.roomID)" in portrait_quality_dialog
+    quality_switch = swift_block(feed, "private func applyQuality(")
+    assert "landscapeFullscreen && model.canChooseLandscapeQuality" in quality_switch
+    room_guard = "guard active, model.currentID == roomID else { return }"
+    assert room_guard in quality_switch, "the shared quality switch must check the active room"
+    assert quality_switch.index(room_guard) < quality_switch.index("model.setQuality(quality)")
+    assert "model.setQuality(quality)" in quality_switch and "model.setQuality" not in overlay
+    assert "qualityDialog =" not in overlay and "moreOptions" not in overlay
+    assert "qualityDialog?.landscape" not in feed and "landscapeDialogOpen" not in page
+
+
 def verify_sources():
     controller = read("DYLandscapeFullscreen")
     debug_controller = (SOURCES / "DYLandscapeFullscreen.swift").read_text()
@@ -576,6 +670,13 @@ def verify_sources():
     for marker in ("func beginSettingsCover", "func endSettingsCover", "private func pauseAll", "func releaseCover"):
         assert "notifyCoverChange(" in swift_block(playback, marker)
     room = read("DouyinLiveRoom")
+    debug_room = (SOURCES / "DouyinLiveRoom.swift").read_text()
+    debug_badge = swift_block(debug_room, "if !landscapeFullscreen {")
+    assert 'DYLiveTrace.mark("ready-indicator"' not in debug_badge
+    trace = swift_block(debug_room, ".onChange(of: model.manualPiPIndicator, initial: true)")
+    assert 'DYLiveTrace.mark("ready-indicator"' in swift_block(trace, "if landscapeFullscreen")
+    assert 'placement=overlay' in trace and 'fits=' in trace
+    assert 'DYLiveTrace.mark("ready-indicator"' not in room
     context = swift_block(room, "func landscapeContext(")
     assert "loadedRoom == currentID && roomRef?.id == currentID" in context
     assert "ready: ready && playbackError == nil" in context
@@ -593,7 +694,7 @@ def verify_sources():
     assert "displaysLiveFullscreen(token: landscapeToken, roomID: model.currentID)" in feed
     assert "liveDialog: liveLandscapeDialog" in feed
     dialog = swift_block(feed, "private var liveLandscapeDialog")
-    assert ".quality" in dialog and ".pictureInPicture" in dialog
+    assert "model.manualPiPNotice != nil && landscapeFullscreen ? .pictureInPicture : nil" in dialog
     assert ".onChange(of: landscapeContext) { syncLandscapeContext() }" in feed
     sync_context = swift_block(feed, "private func syncLandscapeContext")
     assert "guard landscapeHostVisible, landscapeSelected else" in sync_context
@@ -631,7 +732,7 @@ def verify_sources():
     overlay = read("DYLiveLandscapeOverlay")
     assert "let fullscreen = isCurrent && exitLandscape != nil" in page
     assert "if fullscreen, let exitLandscape" in page and "DYLiveLandscapeOverlay(model: model" in page
-    assert "headerObstacle: pipBadgeObstacle" in page
+    verify_landscape_ui(feed, page, overlay)
     assert "fullscreen ? landscapePlaybackError(error) : error" in page
     assert ".replacingOccurrences(of: \"或上滑换台\", with: \"\")" in page
     assert "继续播放" in page and "model.resumePausedPiP" in page
@@ -639,11 +740,13 @@ def verify_sources():
     for forbidden in ("vlc.", "VLCPlayerSurface", ".onTapGesture(count:", "model.pause(", "model.leaveRoom"):
         assert forbidden not in overlay
     assert '.preference(key: DYLiveSystemBarsKey.self, value: controlsVisible)' in overlay
-    assert "editing || menuOpen || dialogOpen || model.manualPiPNotice != nil" in overlay
+    assert "editing || menuOpen || model.manualPiPNotice != nil" in overlay
     assert "Task.sleep(for: .seconds(3))" in swift_block(overlay, ".task(id: autoHideRevision)")
     assert "controlRevision &+= 1" in swift_block(overlay, "func noteInteraction")
-    for action in ("model.resumePausedPiP()", "model.reconnect()", "changeQuality()"):
+    for action in ("model.resumePausedPiP()", "model.reconnect()", "changeQuality()", "openLandscapeQuality()"):
         assert f"onInteraction()\n" in page[page.rindex("Button(", 0, page.index(action)):page.index(action)]
+    assert "playbackState(noteInteraction) { menuOpen = true }" in overlay
+    assert "openLandscapeQuality: openQuality" in swift_block(page, "if fullscreen, let exitLandscape")
     assert "input(noteInteraction)" in overlay
     assert "onInteraction()" in swift_block(feed, "private func sendComment")
     composer = feed.split("private func commentInput(", 1)[1].split("private func sendComment(", 1)[0]
@@ -652,6 +755,7 @@ def verify_sources():
     assert "inputFocused: inputFocused || emojiOpen" in feed
     assert "usesAVPlayerSurface: model.usesAVPlayerSurface) == .coverPrevious" in page
     assert '"douyin_danmaku_v1"' in overlay and "if danmakuOn" in overlay
+    assert "messages: [DYLiveIMEvent]" in overlay and "$0.kind == .chat" in overlay
     assert "clock: .live" in overlay and "let offset = DYDanmakuClock.liveTime()" in overlay
     assert "baseline.receive(current.messages, id:" in overlay and "baseline.reset(to: current.messages.last?.id)" in overlay
     assert "if liveChat { pruneLiveHistory(at: t) }" in read("DYDanmakuEngine")

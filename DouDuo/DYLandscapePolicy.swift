@@ -197,7 +197,7 @@ struct DYLandscapeRotation: Equatable {
 }
 
 enum DYLiveLandscapeDialog: Equatable {
-    case quality, pictureInPicture
+    case pictureInPicture
 }
 
 // A feed lends its scene the current room and load, without lending its model.
@@ -567,16 +567,16 @@ private struct DYLandscapePresentations: Equatable {
 }
 
 struct DYLiveDanmakuBaseline {
-    private var receivedID: Int?
+    private var receivedID: String?
 
-    mutating func reset(to id: Int?) { receivedID = id }
+    mutating func reset(to id: String?) { receivedID = id }
 
-    mutating func receive<Message>(_ messages: [Message], id: (Message) -> Int) -> [Message] {
-        guard let latest = messages.last.map(id) else { return [] }
+    mutating func receive<Message>(_ messages: [Message], id: (Message) -> String) -> [Message] {
         let previous = receivedID
-        guard previous.map({ latest > $0 }) ?? true else { return [] }
-        receivedID = latest
-        guard let previous else { return [] }
-        return messages.filter { id($0) > previous }
+        receivedID = messages.last.map(id)
+        guard let previous, previous != receivedID else { return [] }
+        // The chat feed keeps the most recent messages in arrival order. IDs are opaque.
+        guard let previousIndex = messages.lastIndex(where: { id($0) == previous }) else { return messages }
+        return Array(messages.dropFirst(previousIndex + 1))
     }
 }

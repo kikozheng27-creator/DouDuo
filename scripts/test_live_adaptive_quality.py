@@ -106,7 +106,10 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         self.assertIn("currentID == saved.currentID ? automaticSources : saved.automaticSources", model)
         self.assertIn("automaticSources = restoredSources", model)
         self.assertIn("savedFeed?.automaticSources = DYLiveAutomaticSources()", model)
+        # Three existing room controls and one landscape drawer chip share the Auto title.
         self.assertEqual(model.count("model.automaticQualityTitle"), 3)
+        overlay = swift("DYLiveLandscapeOverlay.swift")
+        self.assertEqual(overlay.count("model.automaticQualityTitle"), 1)
 
     def test_failure_history_and_restart_use_only_the_owned_room_queue(self):
         model = swift("DouyinLiveRoom.swift")
