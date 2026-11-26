@@ -2363,7 +2363,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }
         .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
                                 isHostActive: { !overlayOpen && !showSearch && !showSettings && !showMessages && web == nil }))
-        .dyLandscapeSheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .dyLandscapeCoverSignal(showAppLogin)
         .dyLandscapeFullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover(); messagesStartOnMine = false }) {
             // 信息 + 我的融合：点右侧栏「我的」在信息页里原地切换，返回键回到信息（不再跳到另一个全屏页）
             DYMessagesScreen(bridge: bridge, onClose: { showMessages = false },
@@ -3731,7 +3732,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         }
         .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
                                 isHostActive: { mainTab == .home && !overlayOpen && !showSearch && !showSettings && web == nil }))
-        .dyLandscapeSheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .dyLandscapeCoverSignal(showAppLogin)
         .modifier(DYSessionLostAlert { showAppLogin = true })
         .onChange(of: bridge.followSession) { _, _ in
             followList.resetModel()

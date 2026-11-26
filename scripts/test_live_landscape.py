@@ -469,7 +469,8 @@ def verify_sources():
     assert hosts.count(".onPreferenceChange(DYLiveSystemBarsKey.self)") == 2
     assert "landscapeSelected: interactive && mainTab == .home" in hosts
     assert ".dyLandscapeFullScreenCover(isPresented: $showMessages" in hosts
-    assert hosts.count(".dyLandscapeSheet(isPresented: $showAppLogin") == 2
+    login_sheet = ".sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }"
+    assert hosts.count(login_sheet + "\n        .dyLandscapeCoverSignal(showAppLogin)") == 2
     assert hosts.count(".dyLandscapeSheet(isPresented: $showSettings") == 2
     assert hosts.count(".dyLandscapeFullScreenCover(item: $web") == 2
     assert hosts.count(".modifier(DDReleaseNotesModifier())") == 2
