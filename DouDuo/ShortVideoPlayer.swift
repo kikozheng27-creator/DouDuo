@@ -570,6 +570,17 @@ struct PlayerPage: View {
     @State private var playbackID = UUID()
     /// 页面是否还挂着：延后执行的建播放器要先看它（页面被回收后不能再领预热池的播放器）
     @State private var pageLife = PageLife()
+    #if DEBUG
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+
+    private func traceLandscapePage(_ phase: String) {
+        guard DYLandscapeTrace.isEnabled else { return }
+        let seq = DYLandscapeTrace.number(for: pageLife)
+        let item = DYLandscapeTrace.number(for: player?.currentItem)
+        let time = player?.currentTime().seconds ?? vlc?.current ?? -1
+        ddWrite("DDLAND page scene=\(landscapeSession?.number ?? 0) gen=\(landscapeSession?.requestGeneration ?? 0) phase=\(phase) seq=\(seq) active=\(isActive) item=\(item) time=\(time)")
+    }
+    #endif
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @State private var videoScale: CGFloat = 1
     @Environment(\.dyUsesClassicVideoLayout) private var usesClassicVideoLayout
@@ -778,7 +789,16 @@ struct PlayerPage: View {
             offlineBadgeVisible = false
         }
         .sensoryFeedback(.impact(weight: .light), trigger: rateBoost) { old, new in !old && new }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: DYLandscapeTrace.rotationNotification)) { note in
+            guard isActive, let phase = DYLandscapeTrace.phase(of: note, in: landscapeSession) else { return }
+            traceLandscapePage(phase)
+        }
+        #endif
         .onAppear {
+            #if DEBUG
+            traceLandscapePage("appear")
+            #endif
             let life = pageLife
             life.alive = true
             life.generation += 1
@@ -830,6 +850,9 @@ struct PlayerPage: View {
         .onDisappear {
             releaseTouchpad()
             DYPlaybackVisibility.shared.report(playbackID, active: false, userPaused: false)
+            #if DEBUG
+            traceLandscapePage("disappear")
+            #endif
             if playbackIsActive { DYLiveModel.log("DDB13 disappear \(id.suffix(6)) at=\(String(format: "%.2f", DDNowPlaying.time))") }
             DDNowPlaying.release(playbackID, whilePlaying: playbackIsActive)
             playbackIsActive = false
@@ -2615,8 +2638,23 @@ struct VideoSurface: UIViewRepresentable {
         v.playerLayer.videoGravity = .resizeAspect
         v.watchSize()
         configurePictureInPicture(v)
+        #if DEBUG
+        if DYLandscapeTrace.isEnabled {
+            ddWrite("DDLAND av-surface make seq=\(DYLandscapeTrace.number(for: v)) item=\(DYLandscapeTrace.number(for: player.currentItem))")
+        }
+        #endif
         return v
     }
+
+    #if DEBUG
+    static func dismantleUIView(_ uiView: PlayerUIView, coordinator: ()) {
+        if DYLandscapeTrace.isEnabled {
+            let item = uiView.playerLayer.player?.currentItem ?? uiView.detached?.currentItem
+            ddWrite("DDLAND av-surface dismantle seq=\(DYLandscapeTrace.number(for: uiView)) item=\(DYLandscapeTrace.number(for: item))")
+        }
+    }
+    #endif
+
     func updateUIView(_ uiView: PlayerUIView, context: Context) {
         if uiView.detached == nil, uiView.playerLayer.player !== player { uiView.playerLayer.player = player; uiView.watchSize() }
         uiView.fillWidth = fillWidth

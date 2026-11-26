@@ -634,3 +634,26 @@ enum DYFeedOrientation {
         return DYVideoFit.feedPlaysLandscape(window: geo.size, halfFolded: DYDuoMetrics.foldIsActive(geo))
     }
 }
+#if DEBUG
+
+extension DYRecommendFeedHost {
+    func reconcileWideAfterThaw(_ note: Notification, session: DYLandscapeSession?, wide: Bool, wideToken: Binding<UUID>) {
+        guard let session, note.object as? DYLandscapeSession === session,
+              !session.freezeWide, feed.screenWide != wide else { return }
+        let token = UUID()
+        let freezeToken = session.freezeToken
+        wideToken.wrappedValue = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard !session.freezeWide, session.freezeToken == freezeToken,
+                  wideToken.wrappedValue == token, feed.screenWide != wide else { return }
+            if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: wide, session: session) }
+            feed.screenWide = wide
+            remixUpcoming()
+        }
+    }
+
+    func traceLandscapeFeedRemix(wide: Bool, session: DYLandscapeSession?) {
+        ddWrite("DDLAND feed-remix scene=\(session?.number ?? 0) wide=\(wide)")
+    }
+}
+#endif

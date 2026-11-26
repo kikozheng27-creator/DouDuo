@@ -76,6 +76,38 @@ final class DYPagingSpeedHost: UIView {
     var jumpToken: Int?
     var didSettle: (String) -> Void = { _ in }
     private var proxy: DYPagingDelegate?
+    #if DEBUG
+    private var traceIDs: [String: Int] = [:]
+
+    static func traceRotation(_ phase: String, in session: DYLandscapeSession) {
+        guard let scene = session.scene else { return }
+        // Find the mounted pager only at experiment rotation events, including system paging.
+        var pending: [UIView] = scene.windows.filter { !$0.isHidden }
+        while let view = pending.popLast() {
+            guard !view.isHidden else { continue }
+            if let host = view as? DYPagingSpeedHost {
+                host.traceLandscapePage(phase, in: session)
+            }
+            pending.append(contentsOf: view.subviews)
+        }
+    }
+
+    private func traceLandscapePage(_ phase: String, in session: DYLandscapeSession) {
+        var ancestor = superview
+        while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+        guard let scroll = ancestor as? UIScrollView, scroll.bounds.height > 0 else { return }
+        let current = currentID.map { id in
+            if let number = traceIDs[id] { return number }
+            let number = DYLandscapeTrace.nextNumber()
+            traceIDs[id] = number
+            return number
+        } ?? 0
+        let bounds = scroll.bounds
+        let page = ((bounds.minY + scroll.adjustedContentInset.top) / bounds.height).rounded()
+        let visible = page.isFinite && page >= 0 && page < CGFloat(ids.count) ? Int(page) : -1
+        ddWrite("DDLAND pager scene=\(session.number) gen=\(session.requestGeneration) phase=\(phase) current=\(current) visible=\(visible) offset=\(scroll.contentOffset) size=\(bounds.size)")
+    }
+    #endif
     /// 手指抬起、已知落到哪一页：提前切当前页起播，不等收尾动画
     override func didMoveToWindow() {
         super.didMoveToWindow()

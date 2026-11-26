@@ -83,6 +83,10 @@ struct DYSettingsScreen: View {
                     Text("自动：用这条视频最清晰的一档。选固定清晰度时，没有这一档就用比它低的最近一档。")
                 }
 
+                #if DEBUG
+                DYLandscapeExperimentSection()
+                #endif
+
                 Section {
                     DDSettingRow(icon: "sun.max.fill", tint: .orange, title: "环境光", subtitle: "视频没铺满时四周跟随画面颜色") {
                         Toggle("环境光", isOn: ambientOn).labelsHidden().tint(accent)
@@ -334,3 +338,57 @@ extension EnvironmentValues {
     @Entry var dyOpenSettings: (() -> Void)? = nil
 }
 
+#if DEBUG
+private struct DYLandscapeExperimentSection: View {
+    @ObservedObject private var controller = DYOrientationController.shared
+    @Environment(\.dyLandscapeSession) private var session
+
+    var body: some View {
+        Section("外屏横屏实验") {
+            DDSettingRow(icon: "rectangle.landscape.rotate", tint: .purple, title: "方向模式") {
+                Picker("方向模式", selection: Binding(get: { controller.mode }, set: { controller.setMode($0) })) {
+                    Text("原行为").tag(DYLandscapeMode.off)
+                    Text("竖屏锁").tag(DYLandscapeMode.portraitLock)
+                    Text("实验").tag(DYLandscapeMode.experiment)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+            if let session {
+                if controller.mode == .experiment {
+                    HStack {
+                        Button("左横") { controller.manual(.left, in: session) }
+                        Button("右横") { controller.manual(.right, in: session) }
+                        Button("竖") { controller.manual(nil, in: session) }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                DYLandscapeReadouts(session: session)
+            }
+        }
+    }
+}
+
+private struct DYLandscapeReadouts: View {
+    @ObservedObject var session: DYLandscapeSession
+
+    var body: some View {
+        let mask = DYOrientationController.shared.mask(for: session.scene?.keyWindow)
+        LabeledContent("方向 mask", value: String(mask.rawValue))
+        LabeledContent("实际界面方向", value: effectiveTitle)
+        LabeledContent("重力姿态", value: session.attitude.rawValue)
+        LabeledContent("运动样本数", value: String(session.motionSamples))
+        LabeledContent("authorizationStatus", value: DYOrientationController.motionAuthorization)
+    }
+
+    private var effectiveTitle: String {
+        switch session.effective {
+        case .portrait: "竖屏"
+        case .portraitUpsideDown: "倒置竖屏"
+        case .landscapeLeft: "左横"
+        case .landscapeRight: "右横"
+        default: "未知"
+        }
+    }
+}
+#endif

@@ -2007,6 +2007,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @AppStorage("douyin_playback_rate_v1") private var playbackRate = 1.0
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
+    #if DEBUG
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    #endif
 
     private var immersiveOn: Bool {
         DYImmersiveState.shared.on && tab != .live && !(tab == .recommend && current?.live != nil)
@@ -2422,16 +2425,38 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 .onAppear { topNudge = nudge; topBarWidth = barW }
                 .onChange(of: nudge) { _, n in topNudge = n }
                 .onChange(of: barW) { _, v in withAnimation(.snappy) { topBarWidth = v } }
+                #if DEBUG
+                .onAppear {
+                    guard landscapeSession?.freezeWide != true else { return }
+                    feed.screenWide = wide
+                }
+                #else
                 .onAppear { feed.screenWide = wide }
+                #endif
                 .onChange(of: wide) { _, w in
+                    #if DEBUG
+                    guard landscapeSession?.freezeWide != true else { return }
+                    let freezeToken = landscapeSession?.freezeToken
+                    #endif
                     // 转屏过程中尺寸会抖几下，稳定 0.4 秒再重排
                     let token = UUID(); wideToken = token
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        #if DEBUG
+                        guard landscapeSession?.freezeWide != true, landscapeSession?.freezeToken == freezeToken else { return }
+                        #endif
                         guard wideToken == token, feed.screenWide != w else { return }
+                        #if DEBUG
+                        if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: w, session: landscapeSession) }
+                        #endif
                         feed.screenWide = w
                         remixUpcoming()
                     }
                 }
+                #if DEBUG
+                .onReceive(DYLandscapeTrace.feedThawed) { note in
+                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide, wideToken: $wideToken)
+                }
+                #endif
         }
     }
 
@@ -3431,6 +3456,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @AppStorage("douyin_playback_rate_v1") private var playbackRate = 1.0
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
+    #if DEBUG
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    #endif
     @State private var topChrome = CGRect.zero
     /// Duo 横置（合屏外屏或完全展开内屏；半折不算）。
     @State private var duoLandscape = false
@@ -3846,7 +3874,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         GeometryReader { geo in
             let wide = DYFeedOrientation.playAreaIsWide(geo)
             flatArrangement(geo)
+                #if DEBUG
+                .onAppear {
+                    guard landscapeSession?.freezeWide != true else { return }
+                    feed.screenWide = wide
+                }
+                #else
                 .onAppear { feed.screenWide = wide }
+                #endif
                 .onChange(of: geo.safeAreaInsets, initial: true) { _, value in
                     insets = value
                     if !showComments { compactHeaderInsets = value }
@@ -3870,14 +3905,29 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     DYDuoMetrics.isDuoHardware && !DYDuoMetrics.foldIsActive(proxy) && proxy.size.width > proxy.size.height
                 } action: { duoLandscape = $0 }
                 .onChange(of: wide) { _, w in
+                    #if DEBUG
+                    guard landscapeSession?.freezeWide != true else { return }
+                    let freezeToken = landscapeSession?.freezeToken
+                    #endif
                     // 转屏过程中尺寸会抖几下，稳定 0.4 秒再重排
                     let token = UUID(); wideToken = token
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        #if DEBUG
+                        guard landscapeSession?.freezeWide != true, landscapeSession?.freezeToken == freezeToken else { return }
+                        #endif
                         guard wideToken == token, feed.screenWide != w else { return }
+                        #if DEBUG
+                        if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: w, session: landscapeSession) }
+                        #endif
                         feed.screenWide = w
                         remixUpcoming()
                     }
                 }
+                #if DEBUG
+                .onReceive(DYLandscapeTrace.feedThawed) { note in
+                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide, wideToken: $wideToken)
+                }
+                #endif
         }
         .environment(\.dyExpandedCaptionID, captionItem == nil ? nil : commentAweme?.id)
         .environment(\.dyExpandVideoCaption, { item in

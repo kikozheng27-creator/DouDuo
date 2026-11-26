@@ -3561,6 +3561,10 @@ struct DYLiveFeed: View {
     /// 键盘弹出期间锁住换台。收起后再接受竖滑。
     private var keyboardLocksPaging: Bool { inputFocused || keyboardOverlap > 1 }
 
+    #if DEBUG
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    #endif
+
     var body: some View {
         let detailInput = active ? model.pendingFeaturedPiPInput : nil
         GeometryReader { geo in
@@ -3740,6 +3744,16 @@ struct DYLiveFeed: View {
         // 直播页嵌在分页容器里，statusBarHidden 挂这里传不到窗口，改由根视图按 DDStatusBarPolicy 藏
         .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
         .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
+        #if DEBUG
+        .onReceive(DYLandscapeTrace.rotationEvents) { note in
+            guard active, DYLandscapeTrace.isEnabled, let session = landscapeSession,
+                  let phase = DYLandscapeTrace.phase(of: note, in: session) else { return }
+            let vlc = model.vlc
+            let drawableAttached = vlc.mediaPlayer?.drawable != nil
+            let load = vlc.loadID
+            ddWrite("DDLAND live scene=\(session.number) gen=\(session.requestGeneration) phase=\(phase) drawable=\(drawableAttached) load=\(load)")
+        }
+        #endif
         .onPreferenceChange(DYLivePiPHeaderBoundsKey.self) { frame in
             if pipHeaderBounds != frame { pipHeaderBounds = frame }
         }

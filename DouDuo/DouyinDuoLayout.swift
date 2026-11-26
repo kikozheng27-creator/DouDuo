@@ -977,6 +977,9 @@ struct DYClosedPortraitAlignment: ViewModifier {
 
 /// 挂在 App 根视图：整个 App 只读一次铰链状态，放进环境给所有页面用。
 struct DYHingeStateRoot: ViewModifier {
+    #if DEBUG
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    #endif
     @State private var closed = false
     @State private var fullyOpen = false
     @State private var compactWindow = false
@@ -999,6 +1002,11 @@ struct DYHingeStateRoot: ViewModifier {
                 .onHingeChange { _, context in
                     closed = context.hinge?.status == .closed
                     fullyOpen = context.hinge?.status == .fullyOpen
+                    #if DEBUG
+                    if let landscapeSession {
+                        DYOrientationController.shared.hingeChanged(closed: closed, observed: context.hinge != nil, in: landscapeSession)
+                    }
+                    #endif
                     DYLiveModel.log("DDHINGE root status=\(String(describing: context.hinge?.status))")
                 }
         } else {
