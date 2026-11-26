@@ -134,17 +134,32 @@ func enteredLandscape() -> Coordinator {
 }
 
 precondition(registration.update(context(), token: host))
-var alreadyPortrait = Coordinator()
-precondition(geometry(.portrait, &alreadyPortrait, at: 0) == .none)
-_ = request(sample(.landscapeLeft, &alreadyPortrait), targeting: .landscape(.right))
-_ = request(alreadyPortrait.modeChanged(.portraitLock, actual: .portrait, eligible: true), targeting: .portrait)
-precondition(geometry(.portrait, &alreadyPortrait, at: 1) == .portraitSettled && !alreadyPortrait.rotation.freezeWide,
-             "an immediate read of unchanged portrait geometry thaws the correction")
+var debugTraceLines: [String] = []
+let adapter = LandscapeAdapterFixture()
+let portraitSession = DYLandscapeSession()
+portraitSession.scene = TestScene()
+portraitSession.liveContext = registration
+precondition(geometry(.portrait, &portraitSession.coordinator, at: 0) == .none)
+_ = request(sample(.landscapeLeft, &portraitSession.coordinator), targeting: .landscape(.right))
+let portraitRequest = request(
+    portraitSession.coordinator.modeChanged(.portraitLock, actual: .portrait, eligible: true), targeting: .portrait
+)
+precondition(portraitSession.freezeWide)
+adapter.submit(portraitRequest, in: portraitSession)
+precondition(portraitSession.scene?.submissions == 1)
+precondition(!portraitSession.freezeWide && portraitSession.coordinator.owner == nil,
+             "issue immediately reads unchanged portrait geometry without waiting for UIKit")
 
-let hinge = HingeCallbackFixture()
+adapter.submit(portraitRequest, in: portraitSession)
+let nextPortraitRequest = portraitSession.coordinator.begin(nil)
+adapter.submit(nextPortraitRequest, in: portraitSession)
+adapter.submit(portraitRequest, in: portraitSession)
+precondition(debugTraceLines.filter { $0.hasPrefix("DDLAND request ") }.count == 2,
+             "DDLAND emits at most one request line per generation")
+
 let coldSession = DYLandscapeSession()
-hinge.hingeChanged(closed: true, observed: false, in: coldSession)
-hinge.hingeChanged(closed: true, observed: true, in: coldSession)
+adapter.hingeChanged(closed: true, observed: false, in: coldSession)
+adapter.hingeChanged(closed: true, observed: true, in: coldSession)
 precondition(coldSession.hingeClosed == true)
 var coldLaunch = coldSession.coordinator
 precondition(geometry(.portrait, &coldLaunch, at: 0) == .none && !coldLaunch.rotation.freezeWide)
@@ -163,9 +178,12 @@ precondition(firstEligibleDecision != .none,
              "cold launch in a closed Duo must enter on its first eligible stable landscape pose")
 _ = request(firstEligibleDecision, targeting: .landscape(.right))
 
-hinge.hingeChanged(closed: false, observed: true, in: coldSession)
-hinge.hingeChanged(closed: true, observed: true, in: coldSession)
+adapter.hingeChanged(closed: false, observed: true, in: coldSession)
+// Isolate the re-close disarm from the disarm already performed on unfold.
+coldSession.armed = true
+adapter.hingeChanged(closed: true, observed: true, in: coldSession)
 var reclosed = coldSession.coordinator
+precondition(!reclosed.armed, "re-close disarms even when armed immediately before closing")
 precondition(sample(.landscapeLeft, &reclosed) == .none)
 precondition(sample(.portrait, &reclosed) == .none && reclosed.armed)
 _ = request(sample(.landscapeLeft, &reclosed), targeting: .landscape(.right))
@@ -235,7 +253,9 @@ precondition(sample(.portrait, &covered) == .none && covered.armed)
 _ = request(sample(.landscapeLeft, &covered), targeting: .landscape(.right))
 
 var failed = enteredLandscape()
+precondition(failed.armed)
 let firstBack = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+precondition(!failed.armed, "Back disarms immediately")
 precondition(failure(firstBack, &failed) == .refreshMask(retryAt: nil))
 precondition(failure(firstBack, &failed) == .none, "errors from the first attempt are stale")
 precondition(failed.owner == owner && showsBackButton(failed))
@@ -330,13 +350,19 @@ precondition(sample(.landscapeLeft, &flip) == .none)
 _ = request(sample(.landscapeRight, &flip), targeting: .landscape(.left))
 precondition(geometry(.landscape(.left), &flip, at: 3) == .none && showsBackButton(flip))
 
-var fallback = Coordinator()
-precondition(!fallback.shouldSample(mode: .experiment, live: registration, presented: true))
-precondition(sample(.landscapeLeft, &fallback, presented: true) == .none && fallback.owner == nil)
-fallback = enteredLandscape()
+let alert = UUID()
+var fallbackWithoutOwner = Coordinator()
+precondition(geometry(.portrait, &fallbackWithoutOwner, at: 0) == .none)
+precondition(!fallbackWithoutOwner.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(sample(.landscapeLeft, &fallbackWithoutOwner, presented: true) == .none)
+precondition(presentation([alert], &fallbackWithoutOwner) == [.none])
+precondition(sample(.landscapeLeft, &fallbackWithoutOwner) == .none && fallbackWithoutOwner.owner == nil)
+precondition(presentation([], &fallbackWithoutOwner) == [.none])
+_ = request(sample(.landscapeLeft, &fallbackWithoutOwner), targeting: .landscape(.right))
+
+var fallback = enteredLandscape()
 precondition(!fallback.shouldSample(mode: .experiment, live: registration, presented: true))
 precondition(sample(.landscapeRight, &fallback, presented: true) == .none, "an unwrapped modal blocks flipping")
-let alert = UUID()
 let submitted = presentation([alert], &fallback)
 precondition(submitted.count == 1, "the fallback delivers its effect to the scene adapter")
 _ = request(submitted[0], targeting: .portrait)
@@ -379,41 +405,92 @@ def read(name):
     return release_source((SOURCES / f"{name}.swift").read_text())
 
 
-def hinge_callback_fixture(controller):
-    # Compile the production callback itself with UIKit and refresh side effects stubbed.
-    start = controller.index("func hingeChanged(")
-    signature = controller[start:controller.index("{", start)]
-    body = swift_block(controller, signature)
+def landscape_adapter_fixture(controller):
+    # Compile the production adapter methods with a scene that never emits a geometry callback.
+    def extract(marker):
+        start = controller.index(marker)
+        signature = controller[start:controller.index("{", start)]
+        return f"{signature} {{{swift_block(controller, marker)}}}\n"
+
     return """
 enum DYDuoMetrics {
     static let isDuoHardware = true
 }
-func ddWrite(_ message: String) {}
+func ddWrite(_ message: String) { debugTraceLines.append(message) }
+enum DYLandscapeTrace {
+    static func rotation(_ reason: String, in session: DYLandscapeSession) {}
+    static func traceAfterRotation(in session: DYLandscapeSession) {}
+}
+enum UIInterfaceOrientation: Int {
+    case unknown, portrait, landscapeLeft, landscapeRight
+}
+enum TestActivation { case active, foregroundActive }
+final class UIApplication {
+    static let shared = UIApplication()
+    let applicationState = TestActivation.active
+}
+struct TestMask { let rawValue: Int }
+enum TestGeometryPreferences { case iOS(interfaceOrientations: TestMask) }
+final class TestScene {
+    struct Geometry { var interfaceOrientation = UIInterfaceOrientation.portrait }
+    let activationState = TestActivation.foregroundActive
+    let keyWindow: Int? = nil
+    var effectiveGeometry = Geometry()
+    var submissions = 0
+
+    func requestGeometryUpdate(_ preferences: TestGeometryPreferences, errorHandler: (Error) -> Void) {
+        submissions += 1
+    }
+}
 final class DYLandscapeSession {
     let number = 1
     var hingeClosed: Bool?
     var requiresPortraitOnClose = false
-    var scene: Int?
+    var scene: TestScene?
+    var liveContext = DYLiveLandscapeRegistration()
+    var coordinator = Coordinator()
+    var needsGeometryRequest = false
+    var effective = UIInterfaceOrientation.unknown
+    var freezeToken = 0
+    var lastTracedRequestGeneration = -1
+    var requestGeneration: Int { rotation.requestGeneration }
+    var rotation: DYLandscapeRotation { coordinator.rotation }
+    var orientation: DYLandscapeSide? { rotation.orientation }
+    var freezeWide: Bool { rotation.freezeWide }
     var eligibility: DYLandscapeEligibility {
         .forDisplay(isDuo: DYDuoMetrics.isDuoHardware, hingeClosed: hingeClosed)
     }
-    var coordinator = Coordinator()
     var armed: Bool {
         get { coordinator.armed }
         set { coordinator.armed = newValue }
     }
-    func updateCoordinator(_ update: (inout Coordinator) -> Void) {
+    func updateCoordinator<Result>(_ update: (inout Coordinator) -> Result) -> Result {
         update(&coordinator)
     }
 }
-final class HingeCallbackFixture {
+final class LandscapeAdapterFixture {
+    let mode = DYLandscapeMode.portraitLock
+
+    func submit(_ request: Coordinator.Request, in session: DYLandscapeSession) {
+        issue(request, in: session, reason: "test")
+    }
     func exitForUnfold(_ session: DYLandscapeSession) {
         session.requiresPortraitOnClose = true
         session.coordinator.reset()
     }
-    func invalidateOrientations(in scene: Int) {}
+    static func uiMask(isPad: Bool, mode: DYLandscapeMode, eligibility: DYLandscapeEligibility,
+                       orientation: DYLandscapeSide?) -> TestMask { TestMask(rawValue: 1) }
+    func canRotate(_ session: DYLandscapeSession) -> Bool { true }
+    func resetRotation(_ session: DYLandscapeSession) { preconditionFailure("expected a rotatable scene") }
+    func requestFailed(_ session: DYLandscapeSession, request: Coordinator.Request, reason: String) {}
+    func shouldEnforcePortrait(in session: DYLandscapeSession) -> Bool { true }
+    func apply(_ effect: Coordinator.Effect, in session: DYLandscapeSession, reason: String) {}
+    func cancelGeometryCheck(_ session: DYLandscapeSession) {}
+    func invalidateOrientations(in scene: TestScene) {}
     func refreshForeground() {}
-""" + f"{signature} {{{body}}}\n}}\n"
+""" + "".join(map(extract, ("func hingeChanged(", "private func issue(", "private func geometryDidChange("))) + "}\n" + "".join(
+        map(extract, ("private extension UIInterfaceOrientation", "private extension DYLandscapeRotation.Target"))
+    )
 
 
 def verify_sources():
@@ -434,6 +511,10 @@ def verify_sources():
     sampling_start = swift_block(debug_controller, "private func startMotion")
     for stage in ("presented", "ineligible"):
         assert f'traceBlockedGravity(sample, in: session, stage: "{stage}")' in sampling_start
+    presented = swift_block(sampling_start, "if self.presentedController(in: session) != nil")
+    assert presented.index("self.refreshForeground()") < presented.index("self.traceBlockedGravity(sample"), (
+        "a presented cover must be reconciled before logging its state"
+    )
     refresh = swift_block(debug_controller, "private func refreshForeground")
     assert 'traceBlockedGravity(nil, in: session, stage: presented ? "presented" : "ineligible")' in refresh
     gravity_decision = swift_block(debug_controller, "private func handleGravity")
@@ -600,7 +681,7 @@ def main():
         main_swift = Path(temp, "main.swift")
         executable = Path(temp, "live-policy")
         controller = (SOURCES / "DYLandscapeFullscreen.swift").read_text()
-        main_swift.write_text(HARNESS + hinge_callback_fixture(controller))
+        main_swift.write_text(HARNESS + landscape_adapter_fixture(controller))
         room = read("DouyinLiveRoom")
         mask_type = swift_block(room, "enum DYLiveSurfaceMask")
         method_start = room.index("static func mask(isCurrent:")

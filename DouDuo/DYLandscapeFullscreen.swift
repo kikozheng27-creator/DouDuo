@@ -428,10 +428,10 @@ final class DYOrientationController {
                       UIApplication.shared.applicationState == .active,
                       session.scene?.activationState == .foregroundActive, self.canRotate(session) else { return }
                 if self.presentedController(in: session) != nil {
+                    self.refreshForeground()
                     #if DEBUG
                     self.traceBlockedGravity(sample, in: session, stage: "presented")
                     #endif
-                    self.refreshForeground()
                     return
                 }
                 guard self.shouldSample(session) else {
@@ -595,8 +595,11 @@ final class DYOrientationController {
         let active = scene.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
         #if DEBUG
         let target = request.target.interfaceOrientation.rawValue
-        ddWrite("DDLAND request scene=\(session.number) gen=\(generation) key=\(scene.keyWindow != nil) reason=\(reason) target=\(target) mask=\(mask.rawValue) submit=\(active)")
-        DYLandscapeTrace.rotation("before", in: session)
+        if generation > session.lastTracedRequestGeneration {
+            session.lastTracedRequestGeneration = generation
+            ddWrite("DDLAND request scene=\(session.number) gen=\(generation) key=\(scene.keyWindow != nil) reason=\(reason) target=\(target) mask=\(mask.rawValue) submit=\(active)")
+            DYLandscapeTrace.rotation("before", in: session)
+        }
         #endif
         guard active else {
             session.needsGeometryRequest = true
@@ -768,6 +771,7 @@ final class DYLandscapeSession {
     fileprivate(set) var effective = UIInterfaceOrientation.unknown
     fileprivate(set) var attitude = DYDeviceAttitude.unknown
     fileprivate(set) var motionSamples = 0
+    @ObservationIgnored fileprivate var lastTracedRequestGeneration = -1
     @ObservationIgnored fileprivate var gravityTraceByStage: [String: (decision: String, time: TimeInterval)] = [:]
     var manualBaseline: DYDeviceAttitude?
     fileprivate var manualProbe = false
