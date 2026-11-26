@@ -98,14 +98,14 @@ armed = DYLandscapePolicy.rearmed(armed, after: .portrait)
 check(armed && decide(.portrait, armed: armed) == .none, "portrait rearms without entering")
 check(decide(.landscapeRight, armed: armed) == .enter(.left), "next landscape re-enters")
 
-// First closure (including after rebind) starts disarmed before any motion sample.
+// Reclosing starts disarmed before any motion sample.
 let firstClosed = DYLandscapeEligibility.forDisplay(isDuo: true, hingeClosed: true)
 var firstCloseClassifier = DYGravityClassifier()
 hold(&firstCloseClassifier, (1, 0, 0), startingAt: 0, expecting: .landscapeRight)
 let heldLandscape = firstCloseClassifier.sample(x: 1, y: 0, z: 0, timestamp: 0.5)
 var firstCloseArmed = DYLandscapePolicy.rearmed(false, after: heldLandscape)
 check(decide(heldLandscape, display: firstClosed, armed: firstCloseArmed) == .none,
-      "first-ever confirmed closure while held landscape must not enter")
+      "reclosing while held landscape must not enter")
 for elapsed in [0.0, 0.125, 0.25, 0.39] {
     let pose = firstCloseClassifier.sample(x: 0, y: -1, z: 0, timestamp: 0.625 + elapsed)
     firstCloseArmed = DYLandscapePolicy.rearmed(firstCloseArmed, after: pose)
@@ -299,7 +299,8 @@ def verify_sources():
     assert "eligibility: eligibility" in swift_block(controller, "private static func uiMask")
     hinge = swift_block(controller, "func hingeChanged")
     eligible = swift_block(hinge, "else if next == true")
-    assert eligible.strip().splitlines()[0].strip() == "session.armed = false"
+    assert "let reclosing = previous != nil || session.requiresPortraitOnClose" in eligible
+    assert "$0.confirmedOuterDisplay(reclosing: reclosing)" in eligible
     assert "invalidateOrientations(in: scene)" in eligible
     invalidate = swift_block(controller, "private func invalidateOrientations")
     assert "root.setNeedsUpdateOfSupportedInterfaceOrientations()" in invalidate

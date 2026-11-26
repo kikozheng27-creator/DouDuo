@@ -61,6 +61,13 @@ struct DYGravityClassifier {
         return stable
     }
 
+    #if DEBUG
+    // Report the current pose when a sample cannot enter the decision path.
+    func instantaneousAttitude(x: Double, y: Double, z: Double) -> DYDeviceAttitude {
+        classify(x: x, y: y, z: z)
+    }
+    #endif
+
     private func classify(x: Double, y: Double, z: Double) -> DYDeviceAttitude {
         guard x.isFinite, y.isFinite, z.isFinite else { return .unknown }
         if abs(z) > 0.8 { return .flat }
@@ -284,13 +291,12 @@ struct DYLiveLandscapeRegistration {
 struct DYLandscapeInputGate: Equatable {
     var armed = true
     private var covers: Set<UUID> = []
-    private var actedOnAttitude: DYDeviceAttitude?
+    private(set) var actedOnAttitude: DYDeviceAttitude?
     var isCovered: Bool { !covers.isEmpty }
 
     mutating func setCover(_ token: UUID, presented: Bool) -> Bool {
         let wasCovered = isCovered
         if presented { covers.insert(token) } else { covers.remove(token) }
-        if !wasCovered && isCovered { armed = false }
         return isCovered != wasCovered
     }
 
@@ -348,6 +354,10 @@ struct DYLiveLandscapeCoordinator: Equatable {
     var isCovered: Bool { hasExternalCover || hasPresentedController }
     private var canRequestPortrait: Bool { rotation.target != .portrait }
 
+    #if DEBUG
+    var actedOnAttitude: DYDeviceAttitude? { input.actedOnAttitude }
+    #endif
+
     func displaysLiveFullscreen(token: UUID, roomID: String?) -> Bool {
         guard let owner else { return false }
         return owner.token == token && owner.roomID == roomID && effective?.isLandscape == true
@@ -358,10 +368,9 @@ struct DYLiveLandscapeCoordinator: Equatable {
     }
 
     mutating func setCover(_ token: UUID, presented: Bool) -> Effect {
-        guard input.setCover(token, presented: presented), presented, owner != nil, canRequestPortrait else {
-            return .none
-        }
-        return exit(disarm: true)
+        guard input.setCover(token, presented: presented), presented, owner != nil else { return .none }
+        armed = false
+        return canRequestPortrait ? exit(disarm: false) : .none
     }
 
     // Deliver the same effect to UIKit and to the controllable test adapter.
@@ -413,9 +422,16 @@ struct DYLiveLandscapeCoordinator: Equatable {
         return exit(disarm: true)
     }
 
+    mutating func confirmedOuterDisplay(reclosing: Bool) {
+        // On cold launch motion may first start after the user has tilted.
+        if reclosing { armed = false }
+    }
+
     mutating func modeChanged(_ mode: DYLandscapeMode, actual: Target?, eligible: Bool) -> Effect {
         let ending = rotation.freezeWide
-        reset()
+        invalidateRequest()
+        clearRotation()
+        if ending || actual?.isLandscape == true { armed = false }
         recordGeometry(actual)
         if mode != .off, eligible, ending || actual?.isLandscape == true { return .request(begin(nil)) }
         return .none

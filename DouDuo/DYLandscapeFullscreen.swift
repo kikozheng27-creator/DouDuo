@@ -274,8 +274,9 @@ final class DYOrientationController {
         if previous == true && next != true {
             exitForUnfold(session)
         } else if next == true {
-            session.armed = false
-            if previous != nil || session.requiresPortraitOnClose {
+            let reclosing = previous != nil || session.requiresPortraitOnClose
+            session.updateCoordinator { $0.confirmedOuterDisplay(reclosing: reclosing) }
+            if reclosing {
                 session.requiresPortraitOnClose = true
             }
             if let scene = session.scene { invalidateOrientations(in: scene) }
@@ -331,6 +332,14 @@ final class DYOrientationController {
             }
         }
         guard shouldSample(session) else {
+            #if DEBUG
+            if mode == .experiment, motionSubscriber !== session {
+                let presented = presentedController(in: session) != nil
+                if presented || session.coordinator.isCovered || DDPlayback.shared.coverHold {
+                    traceBlockedGravity(nil, in: session, stage: presented ? "presented" : "ineligible")
+                }
+            }
+            #endif
             stopMotion(reason: "no-eligible-subscriber")
             return
         }
@@ -419,10 +428,18 @@ final class DYOrientationController {
                       UIApplication.shared.applicationState == .active,
                       session.scene?.activationState == .foregroundActive, self.canRotate(session) else { return }
                 if self.presentedController(in: session) != nil {
+                    #if DEBUG
+                    self.traceBlockedGravity(sample, in: session, stage: "presented")
+                    #endif
                     self.refreshForeground()
                     return
                 }
-                guard self.shouldSample(session) else { return }
+                guard self.shouldSample(session) else {
+                    #if DEBUG
+                    self.traceBlockedGravity(sample, in: session, stage: "ineligible")
+                    #endif
+                    return
+                }
                 #if DEBUG
                 if let error, !self.motionReportedError {
                     self.motionReportedError = true
@@ -452,12 +469,19 @@ final class DYOrientationController {
         session.motionSamples += 1
         if session.attitude != attitude { session.attitude = attitude }
         if let baseline = session.manualBaseline {
-            guard attitude == .portrait || attitude.interfaceSide != nil else { return }
-            if baseline == .unknown || baseline == .flat {
-                session.manualBaseline = attitude
+            guard attitude == .portrait || attitude.interfaceSide != nil else {
+                traceGravityDecision(attitude, in: session, stage: "manual-baseline")
                 return
             }
-            guard attitude != baseline else { return }
+            if baseline == .unknown || baseline == .flat {
+                session.manualBaseline = attitude
+                traceGravityDecision(attitude, in: session, stage: "manual-baseline")
+                return
+            }
+            guard attitude != baseline else {
+                traceGravityDecision(attitude, in: session, stage: "manual-baseline")
+                return
+            }
             session.manualBaseline = nil
         }
         #endif
@@ -467,9 +491,42 @@ final class DYOrientationController {
         let effect = session.updateCoordinator {
             $0.sample(attitude, mode: mode, eligibility: eligibility, live: live, presented: presented)
         }
+        #if DEBUG
+        traceGravityDecision(attitude, in: session, effect: effect)
+        #endif
         apply(effect, in: session, reason: "gravity")
         if effect != .none { refreshForeground() }
     }
+
+    #if DEBUG
+    private func traceBlockedGravity(_ sample: CMDeviceMotion?, in session: DYLandscapeSession, stage: String) {
+        let attitude = sample.map {
+            let gravity = $0.gravity
+            return classifier.instantaneousAttitude(x: gravity.x, y: gravity.y, z: gravity.z)
+        } ?? .unknown
+        traceGravityDecision(attitude, in: session, stage: stage)
+    }
+
+    private func traceGravityDecision(_ attitude: DYDeviceAttitude, in session: DYLandscapeSession,
+                                      effect: DYLiveLandscapeCoordinator.Effect = .none, stage: String = "sample") {
+        let state = session.coordinator
+        let rotation = state.rotation
+        let target = rotation.target?.interfaceOrientation.rawValue ?? 0
+        let effective = session.scene?.effectiveGeometry.interfaceOrientation.rawValue ?? 0
+        let canEnter = session.liveContext.entryOwner != nil
+        let presented = presentedController(in: session) != nil
+        let covered = state.isCovered || DDPlayback.shared.coverHold
+        let decision = "scene=\(session.number) stage=\(stage) attitude=\(attitude.rawValue) armed=\(state.armed) "
+            + "actedOnAttitude=\(state.actedOnAttitude?.rawValue ?? "none") phase=\(rotation.phase) target=\(target) "
+            + "freezeWide=\(rotation.freezeWide) effective=\(effective) canEnter=\(canEnter) presented=\(presented) covered=\(covered) effect=\(effect)"
+        let now = ProcessInfo.processInfo.systemUptime
+        if effect == .none, let previous = session.gravityTraceByStage[stage] {
+            guard decision != previous.decision, now - previous.time >= 1 else { return }
+        }
+        session.gravityTraceByStage[stage] = (decision, now)
+        ddWrite("DDLAND gravity \(decision)")
+    }
+    #endif
 
     private func cancelRequest(_ session: DYLandscapeSession) {
         #if DEBUG
@@ -535,12 +592,13 @@ final class DYOrientationController {
         session.freezeToken += 1
         let mask = Self.uiMask(isPad: false, mode: mode, eligibility: session.eligibility, orientation: session.orientation)
         let generation = request.generation
+        let active = scene.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
         #if DEBUG
         let target = request.target.interfaceOrientation.rawValue
-        ddWrite("DDLAND request scene=\(session.number) gen=\(generation) key=\(scene.keyWindow != nil) reason=\(reason) target=\(target) mask=\(mask.rawValue)")
+        ddWrite("DDLAND request scene=\(session.number) gen=\(generation) key=\(scene.keyWindow != nil) reason=\(reason) target=\(target) mask=\(mask.rawValue) submit=\(active)")
         DYLandscapeTrace.rotation("before", in: session)
         #endif
-        guard scene.activationState == .foregroundActive, UIApplication.shared.applicationState == .active else {
+        guard active else {
             session.needsGeometryRequest = true
             return
         }
@@ -570,19 +628,25 @@ final class DYOrientationController {
     }
 
     private func requestFailed(_ session: DYLandscapeSession, request: DYLiveLandscapeCoordinator.Request, reason: String) {
+        #if DEBUG
+        let target = request.target.interfaceOrientation.rawValue
+        #endif
         guard session.rotation.accepts(request: request.generation) else {
             #if DEBUG
-            ddWrite("DDLAND stale-error scene=\(session.number) gen=\(request.generation) \(reason)")
+            ddWrite("DDLAND stale-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason)")
             #endif
             return
         }
         guard session.scene?.activationState == .foregroundActive, UIApplication.shared.applicationState == .active else {
+            #if DEBUG
+            ddWrite("DDLAND deferred-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason)")
+            #endif
             if session.rotation.isRequesting { session.needsGeometryRequest = true }
             return
         }
         guard session.rotation.isRequesting else {
             #if DEBUG
-            ddWrite("DDLAND late-error scene=\(session.number) gen=\(request.generation) \(reason)")
+            ddWrite("DDLAND late-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason)")
             #endif
             return
         }
@@ -594,7 +658,7 @@ final class DYOrientationController {
                              enforcePortrait: enforcePortrait, live: live)
         }
         #if DEBUG
-        ddWrite("DDLAND request-error scene=\(session.number) gen=\(request.generation) \(reason)")
+        ddWrite("DDLAND request-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason) effect=\(effect)")
         DYLandscapeTrace.rotation("error", in: session)
         #endif
         apply(effect, in: session, reason: "geometry-error")
@@ -704,6 +768,7 @@ final class DYLandscapeSession {
     fileprivate(set) var effective = UIInterfaceOrientation.unknown
     fileprivate(set) var attitude = DYDeviceAttitude.unknown
     fileprivate(set) var motionSamples = 0
+    @ObservationIgnored fileprivate var gravityTraceByStage: [String: (decision: String, time: TimeInterval)] = [:]
     var manualBaseline: DYDeviceAttitude?
     fileprivate var manualProbe = false
     #endif

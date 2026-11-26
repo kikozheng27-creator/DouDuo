@@ -134,6 +134,58 @@ func enteredLandscape() -> Coordinator {
 }
 
 precondition(registration.update(context(), token: host))
+var alreadyPortrait = Coordinator()
+precondition(geometry(.portrait, &alreadyPortrait, at: 0) == .none)
+_ = request(sample(.landscapeLeft, &alreadyPortrait), targeting: .landscape(.right))
+_ = request(alreadyPortrait.modeChanged(.portraitLock, actual: .portrait, eligible: true), targeting: .portrait)
+precondition(geometry(.portrait, &alreadyPortrait, at: 1) == .portraitSettled && !alreadyPortrait.rotation.freezeWide,
+             "an immediate read of unchanged portrait geometry thaws the correction")
+
+let hinge = HingeCallbackFixture()
+let coldSession = DYLandscapeSession()
+hinge.hingeChanged(closed: true, observed: false, in: coldSession)
+hinge.hingeChanged(closed: true, observed: true, in: coldSession)
+precondition(coldSession.hingeClosed == true)
+var coldLaunch = coldSession.coordinator
+precondition(geometry(.portrait, &coldLaunch, at: 0) == .none && !coldLaunch.rotation.freezeWide)
+precondition(!coldLaunch.shouldSample(mode: .experiment, live: DYLiveLandscapeRegistration(), presented: false))
+// P1 receives no portrait samples before the room becomes eligible. Its first
+// stable gravity reading can be landscape if the user tilts during loading.
+var loadingTilt = DYGravityClassifier()
+for t in [1.0, 1.1, 1.2, 1.3] {
+    let pose = loadingTilt.sample(x: -1, y: 0, z: 0, timestamp: t)
+    precondition(sample(pose, &coldLaunch) == .none)
+}
+let firstEligiblePose = loadingTilt.sample(x: -1, y: 0, z: 0, timestamp: 1.41)
+precondition(firstEligiblePose == .landscapeLeft)
+let firstEligibleDecision = sample(firstEligiblePose, &coldLaunch)
+precondition(firstEligibleDecision != .none,
+             "cold launch in a closed Duo must enter on its first eligible stable landscape pose")
+_ = request(firstEligibleDecision, targeting: .landscape(.right))
+
+hinge.hingeChanged(closed: false, observed: true, in: coldSession)
+hinge.hingeChanged(closed: true, observed: true, in: coldSession)
+var reclosed = coldSession.coordinator
+precondition(sample(.landscapeLeft, &reclosed) == .none)
+precondition(sample(.portrait, &reclosed) == .none && reclosed.armed)
+_ = request(sample(.landscapeLeft, &reclosed), targeting: .landscape(.right))
+
+var idleModeChange = Coordinator()
+precondition(geometry(.portrait, &idleModeChange, at: 0) == .none)
+precondition(idleModeChange.modeChanged(.off, actual: .portrait, eligible: true) == .none)
+precondition(idleModeChange.modeChanged(.experiment, actual: .portrait, eligible: true) == .none)
+precondition(!idleModeChange.rotation.freezeWide)
+_ = request(sample(.landscapeLeft, &idleModeChange), targeting: .landscape(.right))
+
+var coveredWithoutOwner = Coordinator()
+let settingsCover = UUID()
+precondition(geometry(.portrait, &coveredWithoutOwner, at: 0) == .none)
+precondition(coveredWithoutOwner.owner == nil)
+precondition(coveredWithoutOwner.setCover(settingsCover, presented: true) == .none)
+precondition(sample(.landscapeLeft, &coveredWithoutOwner) == .none)
+precondition(coveredWithoutOwner.setCover(settingsCover, presented: false) == .none)
+_ = request(sample(.landscapeLeft, &coveredWithoutOwner), targeting: .landscape(.right))
+
 var toggled = Coordinator()
 precondition(geometry(.portrait, &toggled, at: 0) == .none)
 let oldRequest = request(sample(.landscapeLeft, &toggled), targeting: .landscape(.right))
@@ -327,8 +379,66 @@ def read(name):
     return release_source((SOURCES / f"{name}.swift").read_text())
 
 
+def hinge_callback_fixture(controller):
+    # Compile the production callback itself with UIKit and refresh side effects stubbed.
+    start = controller.index("func hingeChanged(")
+    signature = controller[start:controller.index("{", start)]
+    body = swift_block(controller, signature)
+    return """
+enum DYDuoMetrics {
+    static let isDuoHardware = true
+}
+func ddWrite(_ message: String) {}
+final class DYLandscapeSession {
+    let number = 1
+    var hingeClosed: Bool?
+    var requiresPortraitOnClose = false
+    var scene: Int?
+    var eligibility: DYLandscapeEligibility {
+        .forDisplay(isDuo: DYDuoMetrics.isDuoHardware, hingeClosed: hingeClosed)
+    }
+    var coordinator = Coordinator()
+    var armed: Bool {
+        get { coordinator.armed }
+        set { coordinator.armed = newValue }
+    }
+    func updateCoordinator(_ update: (inout Coordinator) -> Void) {
+        update(&coordinator)
+    }
+}
+final class HingeCallbackFixture {
+    func exitForUnfold(_ session: DYLandscapeSession) {
+        session.requiresPortraitOnClose = true
+        session.coordinator.reset()
+    }
+    func invalidateOrientations(in scene: Int) {}
+    func refreshForeground() {}
+""" + f"{signature} {{{body}}}\n}}\n"
+
+
 def verify_sources():
     controller = read("DYLandscapeFullscreen")
+    debug_controller = (SOURCES / "DYLandscapeFullscreen.swift").read_text()
+    assert "traceGravityDecision" not in controller
+    debug_trace = swift_block(debug_controller, "private func traceGravityDecision")
+    for field in ("attitude", "armed", "actedOnAttitude", "phase", "target", "freezeWide",
+                  "effective", "canEnter", "presented", "covered", "effect"):
+        assert f"{field}=" in debug_trace
+    assert "let state = session.coordinator" in debug_trace
+    assert "systemUptime" in debug_trace and "session.gravityTraceByStage[stage]" in debug_trace
+    assert "if effect == .none" in debug_trace
+    assert "decision != previous.decision, now - previous.time >= 1" in debug_trace
+    assert "traceBlockedGravity" not in controller
+    blocked = swift_block(debug_controller, "private func traceBlockedGravity")
+    assert "$0.gravity" in blocked and "classifier.instantaneousAttitude" in blocked
+    sampling_start = swift_block(debug_controller, "private func startMotion")
+    for stage in ("presented", "ineligible"):
+        assert f'traceBlockedGravity(sample, in: session, stage: "{stage}")' in sampling_start
+    refresh = swift_block(debug_controller, "private func refreshForeground")
+    assert 'traceBlockedGravity(nil, in: session, stage: presented ? "presented" : "ineligible")' in refresh
+    gravity_decision = swift_block(debug_controller, "private func handleGravity")
+    assert gravity_decision.index("$0.sample(") < gravity_decision.index("traceGravityDecision(attitude, in: session, effect: effect)")
+    assert "roomID" not in debug_trace and "URL" not in debug_trace
     settings = read("DYSettingsScreen")
     assert 'enabledKey = "douyin_outer_landscape_v1"' in controller
     assert "object(forKey: enabledKey) as? Bool ?? true" in controller
@@ -489,7 +599,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="doudou-live-landscape-") as temp:
         main_swift = Path(temp, "main.swift")
         executable = Path(temp, "live-policy")
-        main_swift.write_text(HARNESS)
+        controller = (SOURCES / "DYLandscapeFullscreen.swift").read_text()
+        main_swift.write_text(HARNESS + hinge_callback_fixture(controller))
         room = read("DouyinLiveRoom")
         mask_type = swift_block(room, "enum DYLiveSurfaceMask")
         method_start = room.index("static func mask(isCurrent:")
@@ -498,7 +609,7 @@ def main():
         mask_swift = Path(temp, "SurfaceMask.swift")
         mask_swift.write_text(f"enum DYLiveSurfaceMask: Equatable {{{mask_type}}}\n"
                               f"enum DYLivePlaybackGate {{ {signature} {{{mask_method}}} }}")
-        subprocess.run(["swiftc", str(SOURCES / "DYLandscapePolicy.swift"), str(mask_swift), str(main_swift),
+        subprocess.run(["swiftc", "-D", "DEBUG", str(SOURCES / "DYLandscapePolicy.swift"), str(mask_swift), str(main_swift),
                         "-o", str(executable)], cwd=ROOT, check=True)
         subprocess.run([str(executable)], cwd=ROOT, check=True)
     verify_sources()
