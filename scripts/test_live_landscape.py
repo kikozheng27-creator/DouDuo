@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Exercise live fullscreen ownership and check its application wiring."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+from test_outer_landscape import ROOT, SOURCES, release_source, swift_block
+
+HARNESS = r'''
+import Foundation
+import CoreGraphics
+
+let host = UUID()
+let newHost = UUID()
+let generation = UUID()
+let load = DYLiveLandscapeContext.Load(generation: generation, id: 1)
+let replacement = DYLiveLandscapeContext.Load(generation: generation, id: 2)
+let nextGeneration = DYLiveLandscapeContext.Load(generation: UUID(), id: 1)
+let wide = CGSize(width: 120, height: 100)
+let tall = CGSize(width: 100, height: 120)
+let nearSquare = CGSize(width: 119, height: 100)
+
+func context(room: String? = "room", selected: Bool = true, entered: Bool = true,
+             visible: Bool = true, covered: Bool = false, pip: Bool = false, ready: Bool = true,
+             current: DYLiveLandscapeContext.Load? = load, measured: DYLiveLandscapeContext.Load? = load,
+             size: CGSize = wide) -> DYLiveLandscapeContext {
+    DYLiveLandscapeContext(roomID: room, selected: selected, entered: entered, visible: visible,
+                           covered: covered, pipOwnsPlayback: pip, ready: ready,
+                           currentLoad: current, measuredLoad: measured, videoSize: size)
+}
+
+var registration = DYLiveLandscapeRegistration()
+precondition(!registration.register(context(selected: false), token: host))
+precondition(!registration.shouldSample(fullscreen: nil))
+precondition(registration.register(context(), token: host))
+let owner = registration.entryOwner!
+precondition(owner == .init(token: host, roomID: "room"))
+precondition(registration.shouldSample(fullscreen: nil))
+precondition(!registration.update(context(), token: host))
+
+func verify(_ snapshot: DYLiveLandscapeContext, entry: Bool, retention: DYLiveLandscapeRegistration.Retention) {
+    var state = registration
+    precondition(state.update(snapshot, token: host))
+    precondition((state.entryOwner != nil) == entry)
+    precondition(state.shouldSample(fullscreen: nil) == entry)
+    precondition(state.retention(for: owner) == retention)
+    precondition(state.shouldSample(fullscreen: owner) == (retention == .keep))
+}
+
+verify(context(ready: false), entry: false, retention: .keep)
+verify(context(current: nil, measured: nil, size: .zero), entry: false, retention: .keep)
+verify(context(current: replacement, size: tall), entry: false, retention: .keep)
+verify(context(current: nextGeneration, size: tall), entry: false, retention: .keep)
+verify(context(ready: false, current: replacement, measured: replacement, size: tall), entry: false, retention: .keep)
+verify(context(current: replacement, measured: replacement), entry: true, retention: .keep)
+verify(context(current: replacement, measured: replacement, size: tall), entry: false, retention: .portraitStream)
+verify(context(size: nearSquare), entry: false, retention: .keep)
+verify(context(size: .zero), entry: false, retention: .keep)
+verify(context(size: CGSize(width: CGFloat.infinity, height: 100)), entry: false, retention: .keep)
+verify(context(pip: true), entry: false, retention: .keep)
+verify(context(pip: true, size: tall), entry: false, retention: .keep)
+verify(context(size: tall), entry: false, retention: .portraitStream)
+verify(context(visible: false, covered: true), entry: false, retention: .covered)
+verify(context(covered: true, pip: true, ready: false), entry: false, retention: .covered)
+verify(context(visible: false), entry: false, retention: .roomChanged)
+verify(context(entered: false), entry: false, retention: .roomChanged)
+verify(context(selected: false), entry: false, retention: .roomChanged)
+verify(context(room: "new"), entry: true, retention: .roomChanged)
+verify(context(room: nil), entry: false, retention: .roomChanged)
+
+precondition(registration.register(context(room: "new"), token: newHost))
+precondition(!registration.update(context(), token: host))
+precondition(!registration.clear(token: host))
+precondition(registration.retention(for: owner) == .roomChanged)
+precondition(registration.entryOwner == .init(token: newHost, roomID: "new"))
+precondition(registration.clear(token: newHost))
+precondition(!registration.update(context(), token: newHost))
+precondition(!registration.shouldSample(fullscreen: nil))
+
+precondition(registration.register(context(), token: host))
+precondition(registration.update(context(ready: false), token: host))
+precondition(registration.shouldSample(fullscreen: owner))
+precondition(DYLandscapePolicy.decision(mode: .experiment, eligibility: .outerConfirmed,
+    orientation: .left, attitude: .portrait, armed: true) == .exit)
+precondition(DYLandscapePolicy.decision(mode: .off, eligibility: .outerConfirmed,
+    orientation: nil, attitude: .landscapeLeft, armed: true) == .none)
+precondition(!DYLandscapePolicy.rearmed(false, after: .landscapeLeft))
+precondition(DYLandscapePolicy.rearmed(false, after: .portrait))
+typealias Coordinator = DYLiveLandscapeCoordinator
+typealias Target = DYLandscapeRotation.Target
+
+func request(_ effect: Coordinator.Effect, targeting target: Target) -> Coordinator.Request {
+    guard case .request(let request) = effect, request.target == target else {
+        preconditionFailure("expected request for \(target), got \(effect)")
+    }
+    return request
+}
+
+func sample(_ attitude: DYDeviceAttitude, _ coordinator: inout Coordinator,
+            mode: DYLandscapeMode = .experiment, presented: Bool = false) -> Coordinator.Effect {
+    coordinator.sample(attitude, mode: mode, eligibility: .outerConfirmed, live: registration, presented: presented)
+}
+
+func geometry(_ actual: Target?, _ coordinator: inout Coordinator, at time: TimeInterval,
+              live: DYLiveLandscapeRegistration? = nil) -> Coordinator.Effect {
+    coordinator.observe(actual, at: time, process: true, enforcePortrait: true, live: live ?? registration)
+}
+
+func failure(_ issued: Coordinator.Request, _ coordinator: inout Coordinator, actual: Target? = .landscape(.right),
+             at time: TimeInterval = 2, live: DYLiveLandscapeRegistration? = nil) -> Coordinator.Effect {
+    coordinator.requestFailed(issued, actual: actual, at: time, enforcePortrait: true, live: live ?? registration)
+}
+
+func presentation(_ chain: [UUID], dialog: DYLiveLandscapeDialog? = nil, _ coordinator: inout Coordinator) -> [Coordinator.Effect] {
+    var effects: [Coordinator.Effect] = []
+    Coordinator.reconcilePresentedCover(chain, liveDialog: dialog, update: { $0(&coordinator) }) {
+        effects.append($0)
+    }
+    return effects
+}
+
+func showsBackButton(_ coordinator: Coordinator, roomID: String? = "room") -> Bool {
+    coordinator.displaysLiveFullscreen(token: host, roomID: roomID)
+}
+
+func enteredLandscape() -> Coordinator {
+    var coordinator = Coordinator()
+    precondition(geometry(.portrait, &coordinator, at: 0) == .none)
+    _ = request(sample(.landscapeLeft, &coordinator), targeting: .landscape(.right))
+    precondition(!showsBackButton(coordinator), "layout waits for actual landscape")
+    precondition(geometry(.landscape(.right), &coordinator, at: 1) == .none)
+    precondition(showsBackButton(coordinator))
+    return coordinator
+}
+
+precondition(registration.update(context(), token: host))
+var toggled = Coordinator()
+precondition(geometry(.portrait, &toggled, at: 0) == .none)
+let oldRequest = request(sample(.landscapeLeft, &toggled), targeting: .landscape(.right))
+precondition(toggled.modeChanged(.off, actual: .portrait, eligible: true) == .none)
+precondition(toggled.owner == nil && !toggled.rotation.freezeWide)
+precondition(sample(.landscapeLeft, &toggled, mode: .off) == .none)
+precondition(toggled.modeChanged(.experiment, actual: .portrait, eligible: true) == .none)
+precondition(failure(oldRequest, &toggled, actual: .portrait) == .none)
+_ = request(geometry(.landscape(.right), &toggled, at: 2), targeting: .portrait)
+precondition(toggled.owner == nil && !showsBackButton(toggled), "stale landscape after re-enable cannot take ownership")
+precondition(sample(.landscapeLeft, &toggled) == .none)
+precondition(geometry(.portrait, &toggled, at: 3) == .portraitSettled)
+precondition(sample(.landscapeLeft, &toggled) == .none, "held landscape cannot re-enter")
+
+var rejectedEntry = Coordinator()
+precondition(geometry(.portrait, &rejectedEntry, at: 0) == .none)
+let rejected = request(sample(.landscapeLeft, &rejectedEntry), targeting: .landscape(.right))
+precondition(failure(rejected, &rejectedEntry, actual: .portrait) == .portraitSettled)
+precondition(sample(.landscapeLeft, &rejectedEntry) == .none, "the same held pose cannot repeat a rejected entry")
+precondition(sample(.unknown, &rejectedEntry) == .none)
+precondition(sample(.landscapeLeft, &rejectedEntry) == .none, "unknown does not release the rejected pose")
+var turnedUpright = rejectedEntry
+precondition(sample(.portrait, &turnedUpright) == .none)
+_ = request(sample(.landscapeLeft, &turnedUpright), targeting: .landscape(.right))
+_ = request(sample(.landscapeRight, &rejectedEntry), targeting: .landscape(.left))
+
+var unconfirmed = Coordinator()
+precondition(geometry(.portrait, &unconfirmed, at: 0) == .none)
+let unknownEntry = request(sample(.landscapeLeft, &unconfirmed), targeting: .landscape(.right))
+precondition(failure(unknownEntry, &unconfirmed, actual: nil) == .refreshMask(retryAt: 2.5))
+precondition(unconfirmed.rotation.freezeWide, "unknown geometry cannot thaw using an earlier portrait")
+precondition(geometry(.portrait, &unconfirmed, at: 3) == .portraitSettled)
+
+var covered = enteredLandscape()
+let cover = UUID(), overlaidCover = UUID()
+_ = request(covered.setCover(cover, presented: true), targeting: .portrait)
+precondition(!covered.armed && showsBackButton(covered), "cover itself requests exit and disarms")
+precondition(covered.setCover(overlaidCover, presented: true) == .none)
+precondition(sample(.landscapeRight, &covered) == .none)
+precondition(geometry(.landscape(.right), &covered, at: 2) == .none && showsBackButton(covered))
+precondition(geometry(.portrait, &covered, at: 4) == .portraitSettled && !showsBackButton(covered))
+precondition(covered.setCover(cover, presented: false) == .none && covered.isCovered)
+precondition(sample(.portrait, &covered) == .none && !covered.armed)
+precondition(covered.setCover(overlaidCover, presented: false) == .none && !covered.isCovered)
+precondition(sample(.landscapeLeft, &covered) == .none && !covered.armed)
+precondition(sample(.portrait, &covered) == .none && covered.armed)
+_ = request(sample(.landscapeLeft, &covered), targeting: .landscape(.right))
+
+var failed = enteredLandscape()
+let firstBack = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+precondition(failure(firstBack, &failed) == .refreshMask(retryAt: nil))
+precondition(failure(firstBack, &failed) == .none, "errors from the first attempt are stale")
+precondition(failed.owner == owner && showsBackButton(failed))
+let secondBack = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+precondition(failure(secondBack, &failed) == .refreshMask(retryAt: nil))
+precondition(failed.owner == owner && showsBackButton(failed), "both portrait failures preserve the visible Back button")
+precondition(!showsBackButton(failed, roomID: "new") && !showsBackButton(failed, roomID: nil))
+_ = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+precondition(geometry(.portrait, &failed, at: 4) == .portraitSettled && failed.owner == nil)
+
+var deferred = enteredLandscape()
+let beforeBackground = request(deferred.pressBack(token: host, roomID: "room"), targeting: .portrait)
+let afterForeground = deferred.resumeRequest()!
+precondition(afterForeground.target == .portrait && afterForeground != beforeBackground)
+precondition(failure(beforeBackground, &deferred) == .none)
+precondition(failure(afterForeground, &deferred) == .refreshMask(retryAt: nil))
+precondition(showsBackButton(deferred))
+
+func verifyInvalidRegistration(_ invalid: DYLiveLandscapeRegistration, prospectiveRoom: String?) {
+    var coordinator = enteredLandscape()
+    let first = request(coordinator.contextChanged(invalid), targeting: .portrait)
+    precondition(!showsBackButton(coordinator, roomID: prospectiveRoom))
+    precondition(failure(first, &coordinator, at: 2, live: invalid) == .refreshMask(retryAt: 2.5))
+    precondition(coordinator.rotation.freezeWide && coordinator.rotation.orientation == nil)
+    precondition(geometry(.landscape(.right), &coordinator, at: 2.1, live: invalid) == .check(2.5))
+    let second = request(geometry(.landscape(.right), &coordinator, at: 2.5, live: invalid), targeting: .portrait)
+    precondition(failure(first, &coordinator, at: 2.6, live: invalid) == .none)
+    precondition(failure(second, &coordinator, at: 3, live: invalid) == .refreshMask(retryAt: 4))
+    precondition(coordinator.rotation.freezeWide && coordinator.rotation.orientation == nil)
+    let third = request(geometry(.landscape(.right), &coordinator, at: 4, live: invalid), targeting: .portrait)
+    precondition(failure(third, &coordinator, at: 5, live: invalid) == .refreshMask(retryAt: 7))
+    let last = request(geometry(.landscape(.right), &coordinator, at: 7, live: invalid), targeting: .portrait)
+    precondition(failure(last, &coordinator, at: 8, live: invalid) == .refreshMask(retryAt: nil))
+    precondition(coordinator.setCover(UUID(), presented: true) == .none, "another cover cannot restart the exhausted budget")
+    precondition(geometry(.landscape(.right), &coordinator, at: 20, live: invalid) == .none)
+    precondition(geometry(nil, &coordinator, at: 21, live: invalid) == .none)
+    precondition(coordinator.rotation.freezeWide && coordinator.rotation.orientation == nil)
+    precondition(geometry(.portrait, &coordinator, at: 22, live: invalid) == .portraitSettled)
+    precondition(coordinator.owner == nil && !coordinator.rotation.freezeWide)
+}
+
+var replacedRoom = registration
+precondition(replacedRoom.update(context(room: "new"), token: host))
+verifyInvalidRegistration(replacedRoom, prospectiveRoom: "new")
+var inactiveTab = registration
+precondition(inactiveTab.clear(token: host))
+verifyInvalidRegistration(inactiveTab, prospectiveRoom: nil)
+
+func verifyBackRestartsPortraitRecovery(afterFailures count: Int) {
+    var coordinator = enteredLandscape()
+    var hiddenRoom = registration
+    precondition(hiddenRoom.update(context(visible: false), token: host))
+    var pending = request(coordinator.contextChanged(hiddenRoom), targeting: .portrait)
+    let failureTimes: [TimeInterval] = [2, 3, 5, 8]
+    let retryTimes: [TimeInterval] = [2.5, 4, 7]
+    for step in 0..<count {
+        let retryAt = step < retryTimes.count ? retryTimes[step] : nil
+        precondition(failure(pending, &coordinator, at: failureTimes[step], live: hiddenRoom) == .refreshMask(retryAt: retryAt))
+        if step + 1 < count, let retryAt {
+            pending = request(geometry(.landscape(.right), &coordinator, at: retryAt, live: hiddenRoom), targeting: .portrait)
+        }
+    }
+    precondition(coordinator.rotation.phase == .waitingForPortrait && showsBackButton(coordinator))
+    let manual = request(coordinator.pressBack(token: host, roomID: "room"), targeting: .portrait)
+    precondition(manual != pending, "Back issues a fresh request")
+    precondition(failure(manual, &coordinator, at: 10, live: hiddenRoom) == .refreshMask(retryAt: 10.5),
+                 "Back resets the failure budget")
+}
+
+verifyBackRestartsPortraitRecovery(afterFailures: 1)
+verifyBackRestartsPortraitRecovery(afterFailures: 4)
+
+var unknownBackoff = enteredLandscape()
+let beforeUnknown = request(unknownBackoff.contextChanged(inactiveTab), targeting: .portrait)
+precondition(failure(beforeUnknown, &unknownBackoff, at: 2, live: inactiveTab) == .refreshMask(retryAt: 2.5))
+precondition(geometry(nil, &unknownBackoff, at: 2.25, live: inactiveTab) == .check(2.5),
+             "unknown geometry keeps the original retry deadline")
+_ = request(geometry(nil, &unknownBackoff, at: 2.5, live: inactiveTab), targeting: .portrait)
+
+var restored = enteredLandscape()
+let hidden = request(restored.contextChanged(inactiveTab), targeting: .portrait)
+precondition(failure(hidden, &restored, live: inactiveTab) == .refreshMask(retryAt: 2.5))
+precondition(geometry(.landscape(.right), &restored, at: 2.25) == .refreshMask(retryAt: nil))
+precondition(restored.owner == owner && showsBackButton(restored))
+
+var flip = enteredLandscape()
+let flipRequest = request(sample(.landscapeRight, &flip), targeting: .landscape(.left))
+precondition(failure(flipRequest, &flip) == .refreshMask(retryAt: nil))
+precondition(flip.owner == owner && flip.rotation.orientation == .right && showsBackButton(flip))
+precondition(sample(.landscapeRight, &flip) == .none, "holding the failed flip pose does not spam UIKit")
+precondition(sample(.landscapeLeft, &flip) == .none)
+_ = request(sample(.landscapeRight, &flip), targeting: .landscape(.left))
+precondition(geometry(.landscape(.left), &flip, at: 3) == .none && showsBackButton(flip))
+
+var fallback = Coordinator()
+precondition(!fallback.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(sample(.landscapeLeft, &fallback, presented: true) == .none && fallback.owner == nil)
+fallback = enteredLandscape()
+precondition(!fallback.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(sample(.landscapeRight, &fallback, presented: true) == .none, "an unwrapped modal blocks flipping")
+let alert = UUID()
+let submitted = presentation([alert], &fallback)
+precondition(submitted.count == 1, "the fallback delivers its effect to the scene adapter")
+_ = request(submitted[0], targeting: .portrait)
+precondition(!fallback.armed)
+precondition(presentation([], &fallback) == [.none])
+
+let quality = UUID()
+var localDialog = enteredLandscape()
+precondition(presentation([quality], dialog: .quality, &localDialog) == [.none])
+precondition(!localDialog.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(presentation([quality], &localDialog) == [.none], "binding clears before the same instance dismisses")
+precondition(presentation([], &localDialog) == [.none] && showsBackButton(localDialog))
+precondition(localDialog.shouldSample(mode: .experiment, live: registration, presented: false))
+precondition(presentation([quality], dialog: .pictureInPicture, &localDialog) == [.none])
+_ = request(presentation([quality, alert], dialog: .pictureInPicture, &localDialog)[0], targeting: .portrait)
+
+var replacedDialog = enteredLandscape()
+precondition(presentation([quality], dialog: .quality, &replacedDialog) == [.none])
+_ = request(presentation([alert], dialog: .quality, &replacedDialog)[0], targeting: .portrait)
+
+var chat = DYLiveDanmakuBaseline()
+precondition(chat.receive([Int](), id: { $0 }).isEmpty)
+precondition(chat.receive(Array(1...40), id: { $0 }).isEmpty, "first poll is only a baseline")
+precondition(chat.receive([39, 40, 41, 42], id: { $0 }) == [41, 42])
+precondition(chat.receive([40, 41, 42], id: { $0 }).isEmpty)
+chat.reset(to: nil)
+precondition(chat.receive([50, 51], id: { $0 }).isEmpty, "resume with an empty baseline also skips history")
+precondition(chat.receive([51, 52], id: { $0 }) == [52])
+chat.reset(to: 60)
+precondition(chat.receive([59, 60, 61], id: { $0 }) == [61])
+
+precondition(DYLivePlaybackGate.mask(isCurrent: true, ready: false, failed: false, usesAVPlayerSurface: true) == .showVideo)
+precondition(DYLivePlaybackGate.mask(isCurrent: true, ready: false, failed: true, usesAVPlayerSurface: true) == .showVideo)
+precondition(DYLivePlaybackGate.mask(isCurrent: false, ready: false, failed: false, usesAVPlayerSurface: true) == .coverPrevious)
+print("PASS live coordinator events, registration, geometry, covers, retry and re-arm")
+'''
+
+
+def read(name):
+    return release_source((SOURCES / f"{name}.swift").read_text())
+
+
+def verify_sources():
+    controller = read("DYLandscapeFullscreen")
+    settings = read("DYSettingsScreen")
+    assert 'enabledKey = "douyin_outer_landscape_v1"' in controller
+    assert "object(forKey: enabledKey) as? Bool ?? true" in controller
+    assert "guard enabled else { return .off }" in swift_block(controller, "private var mode")
+    setting = swift_block(controller, "func setEnabled(")
+    assert 'stopMotion(reason: "setting-off")' in setting and "motion = nil" in setting
+    assert "modeChanged()" in setting and "UserDefaults.standard.set(enabled" in setting
+    changed = swift_block(controller, "private func modeChanged")
+    assert "cancelRequest(session)" in changed and "$0.modeChanged(mode, actual: actual" in changed
+    assert "invalidateOrientations(in: scene)" in changed
+    assert controller.count("CMMotionManager()") == 1
+    assert "CMMotionManager()" in swift_block(controller, "private func startMotion")
+    assert "guard shouldSample(session) else" in swift_block(controller, "private func refreshForeground")
+    assert "self.shouldSample(session)" in swift_block(controller, "private func startMotion")
+    sampling = swift_block(controller, "private func shouldSample")
+    assert "session.coordinator.shouldSample(" in sampling and "presentedController(in: session) != nil" in sampling
+    fallback = swift_block(controller, "private func presentedController")
+    assert "session.window?.rootViewController?.presentedViewController" in fallback and "keyWindow" not in fallback
+    assert "controller = presented.presentedViewController" in swift_block(controller, "private func presentationChain")
+    bind = swift_block(controller, "func bind(")
+    assert "let scene = window.windowScene" in bind and "session.window = window" in bind
+    apply_fallback = swift_block(controller, "private func reconcilePresentedCover")
+    assert "DYLiveLandscapeCoordinator.reconcilePresentedCover(" in apply_fallback
+    assert 'self.apply(effect, in: session, reason: "presented-cover")' in apply_fallback
+    cover_signal = swift_block(controller, "func setCover(")
+    assert "$0.setCover(token, presented: presented)" in cover_signal and "apply(effect, in: session" in cover_signal
+    assert "self.setCover(self.playbackCoverToken" in swift_block(controller, "addObserver(forName: DDPlayback.coverChanged")
+    assert "coordinator.displaysLiveFullscreen(token: token, roomID: roomID)" in swift_block(controller, "func displaysLiveFullscreen")
+    assert "accepts(request: request.generation)" in swift_block(controller, "private func requestFailed")
+    assert "$0.observe(effective.landscapeTarget" in swift_block(controller, "private func geometryDidChange")
+    assert "$0.requestFailed(request, actual: actual" in swift_block(controller, "private func requestFailed")
+    effect = swift_block(controller, "private func apply(")
+    assert "invalidateOrientations(in: scene)" in effect.split("case .refreshMask", 1)[1]
+    policy = read("DYLandscapePolicy")
+    for marker in ("mutating func observe(_ actual:", "mutating func requestFailed(_ request:"):
+        assert "return reconcile(" in swift_block(policy, marker)
+    cover = swift_block(controller, "private struct DYLandscapeCoverPresentation")
+    assert "fullScreenCover(item: $item" in cover and "sheet(item: $item" in cover
+    assert ".dyLandscapeCoverSignal(item != nil || displayed)" in cover
+    assert "canPresentExternalCover" not in controller
+    playback_settings = settings[settings.index('Toggle("环境光"'):settings.index('Text("播放")')]
+    assert 'Toggle("外屏横屏全屏"' in playback_settings and "setEnabled($0)" in playback_settings
+    for action in ("register", "update", "clear"):
+        block = swift_block(controller, f"func {action}Live(")
+        assert f"liveContext.{action}(" in block and "token: token" in block
+        assert "reconcileLiveContext(session)" in block
+    assert "$0.contextChanged(live)" in swift_block(controller, "private func reconcileLiveContext")
+    manual = swift_block(controller, "func exitLiveManually")
+    assert "$0.pressBack(token: token, roomID: roomID)" in manual and 'reason: "back"' in manual
+    gravity = swift_block(controller, "private func handleGravity")
+    assert "presentedController(in: session) != nil" in gravity and "presented: presented" in gravity
+
+    playback = read("ShortVideoPlayer")
+    for marker in ("func beginSettingsCover", "func endSettingsCover", "private func pauseAll", "func releaseCover"):
+        assert "notifyCoverChange(" in swift_block(playback, marker)
+    room = read("DouyinLiveRoom")
+    context = swift_block(room, "func landscapeContext(")
+    assert "loadedRoom == currentID && roomRef?.id == currentID" in context
+    assert "ready: ready && playbackError == nil" in context
+    assert "pipOwnsPlayback: usesAVPlayerSurface" in context
+    assert "vlc.loadID" in context and "measuredLoad: landscapeSizeLoad" in context
+    model_size = swift_block(room, "c.onVideoSize =")
+    assert "c === self.vlc" in model_size and "id: c.loadID" in model_size
+    assert "room == self.currentID, room == self.roomRef?.id" in model_size
+    warm = swift_block(room, "private func adoptWarm(")
+    assert "playbackVideoSize = w.controller.videoSize" in warm
+    assert "landscapeSizeLoad = .init(generation: streamGeneration, id: w.controller.loadID)" in warm
+
+    feed = swift_block(room, "struct DYLiveFeed: View")
+    assert "covered: landscapeSession?.hasExternalCover == true" in feed
+    assert "displaysLiveFullscreen(token: landscapeToken, roomID: model.currentID)" in feed
+    assert "liveDialog: liveLandscapeDialog" in feed
+    dialog = swift_block(feed, "private var liveLandscapeDialog")
+    assert ".quality" in dialog and ".pictureInPicture" in dialog
+    assert ".onChange(of: landscapeContext) { syncLandscapeContext() }" in feed
+    sync_context = swift_block(feed, "private func syncLandscapeContext")
+    assert "guard landscapeHostVisible, landscapeSelected else" in sync_context
+    for action in ("register", "update", "clear"):
+        assert f"controller.{action}Live(" in sync_context
+    assert feed.count("DYLiveVideoHost(") == feed.count("DYLivePiPVideoSurface(") == 1
+    assert "VLCPlayerSurface(" not in feed
+    assert "if model.mountsPiPLayer" in feed and "if !model.usesAVPlayerSurface" in feed
+    assert "fillWidth = model.fillScreen && !landscapeFullscreen" in feed and "Color.ddBackground : Color.black" in feed
+    assert "keyboardLocksPaging: Bool { landscapeFullscreen ||" in feed
+    assert ".onPreferenceChange(DYLiveSystemBarsKey.self) { landscapeControlsVisible = $0 }" in feed
+    assert "active && model.entered && (!landscapeFullscreen || landscapeControlsVisible != true)" in feed
+    assert "DDStatusBarPolicy.shared.liveRoom = hide" in feed
+    paging = swift_block(feed, "private func pages(")
+    assert ".scrollDisabled(landscapeFullscreen)" in paging
+    for drag in (".onChanged { value in", ".onEnded { value in"):
+        assert swift_block(paging, drag).strip().startswith("value in\n                guard !landscapeFullscreen")
+    assert "if keyboardLocksPaging" in swift_block(paging, ".onChange(of: scrollID)")
+    on_enter = swift_block(feed, ".onChange(of: landscapeFullscreen)")
+    for action in ("scrollEndTask?.cancel()", "userScrolling = false", "gestureStartID = nil", "pinCurrentPage()"):
+        assert action in on_enter
+    keyboard = swift_block(feed, "private func applyKeyboard")
+    assert "applyLandscapeKeyboard(frame, notification: note)" in swift_block(keyboard, "if landscapeFullscreen")
+    assert "keyboardMinY: frame.minY" in keyboard and "keyboardMaxY: frame.maxY" in keyboard
+    viewport = swift_block(feed, "private func syncViewport")
+    assert "refresh" not in viewport and "keyboardOverlap" not in viewport
+    assert "refreshLandscapeKeyboardOverlap()" in swift_block(feed, "private func syncWindowViewport")
+    landscape_keyboard = swift_block(feed, "private func refreshLandscapeKeyboardOverlap")
+    assert "guard landscapeFullscreen" in landscape_keyboard
+    assert "reader.convert(frame, from: screen.coordinateSpace)" in landscape_keyboard
+    assert "keyboardMinY: localFrame.minY, keyboardMaxY: localFrame.maxY" in landscape_keyboard
+    assert ".ignoresSafeArea(.keyboard)" in feed
+
+    page = swift_block(room, "private struct DYLiveRoomPage")
+    overlay = read("DYLiveLandscapeOverlay")
+    assert "let fullscreen = isCurrent && exitLandscape != nil" in page
+    assert "if fullscreen, let exitLandscape" in page and "DYLiveLandscapeOverlay(model: model" in page
+    assert "headerObstacle: pipBadgeObstacle" in page
+    assert "fullscreen ? landscapePlaybackError(error) : error" in page
+    assert ".replacingOccurrences(of: \"或上滑换台\", with: \"\")" in page
+    assert "继续播放" in page and "model.resumePausedPiP" in page
+    assert "if !editing, !model.usesAVPlayerSurface, model.playbackOverlay != .none" in overlay
+    for forbidden in ("vlc.", "VLCPlayerSurface", ".onTapGesture(count:", "model.pause(", "model.leaveRoom"):
+        assert forbidden not in overlay
+    assert '.preference(key: DYLiveSystemBarsKey.self, value: controlsVisible)' in overlay
+    assert "editing || menuOpen || dialogOpen || model.manualPiPNotice != nil" in overlay
+    assert "Task.sleep(for: .seconds(3))" in swift_block(overlay, ".task(id: autoHideRevision)")
+    assert "controlRevision &+= 1" in swift_block(overlay, "func noteInteraction")
+    for action in ("model.resumePausedPiP()", "model.reconnect()", "changeQuality()"):
+        assert f"onInteraction()\n" in page[page.rindex("Button(", 0, page.index(action)):page.index(action)]
+    assert "input(noteInteraction)" in overlay
+    assert "onInteraction()" in swift_block(feed, "private func sendComment")
+    composer = feed.split("private func commentInput(", 1)[1].split("private func sendComment(", 1)[0]
+    assert 'accessibilityIdentifier("live.chat.emoji")' in composer
+    assert ".onSubmit { sendComment(onInteraction: onInteraction) }" in composer
+    assert "inputFocused: inputFocused || emojiOpen" in feed
+    assert "usesAVPlayerSurface: model.usesAVPlayerSurface) == .coverPrevious" in page
+    assert '"douyin_danmaku_v1"' in overlay and "if danmakuOn" in overlay
+    assert "clock: .live" in overlay and "let offset = DYDanmakuClock.liveTime()" in overlay
+    assert "baseline.receive(current.messages, id:" in overlay and "baseline.reset(to: current.messages.last?.id)" in overlay
+    assert "if liveChat { pruneLiveHistory(at: t) }" in read("DYDanmakuEngine")
+
+    hosts = read("DouyinFeedView")
+    assert hosts.count(".onPreferenceChange(DYLiveSystemBarsKey.self)") == 2
+    assert "landscapeSelected: interactive && mainTab == .home" in hosts
+    assert ".dyLandscapeFullScreenCover(isPresented: $showMessages" in hosts
+    assert hosts.count(".dyLandscapeSheet(isPresented: $showAppLogin") == 2
+    assert hosts.count(".dyLandscapeSheet(isPresented: $showSettings") == 2
+    assert hosts.count(".dyLandscapeFullScreenCover(item: $web") == 2
+    assert hosts.count(".modifier(DDReleaseNotesModifier())") == 2
+    assert "DYFeedReleaseNotesPresentation" not in read("DYRecommendFeedHost")
+    assert "gatedSearchSession" not in hosts
+    classic = swift_block(hosts, "struct DYClassicFeedScreen:")
+    assert "openMessages: { showMessages = true }" in classic
+    assert "mainTab = newValue ? .messages : .home" in classic
+    assert "landscapeSelected: interactive && mainTab == .home" in classic
+    bars = swift_block(read("DouyinDuoLayout"), "func dyFeedSystemBars")
+    assert "for: .statusBar" in bars and "statusBarHidden(" in bars and ".persistentSystemOverlays(" in bars
+    print("PASS live fullscreen source wiring")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="doudou-live-landscape-") as temp:
+        main_swift = Path(temp, "main.swift")
+        executable = Path(temp, "live-policy")
+        main_swift.write_text(HARNESS)
+        room = read("DouyinLiveRoom")
+        mask_type = swift_block(room, "enum DYLiveSurfaceMask")
+        method_start = room.index("static func mask(isCurrent:")
+        signature = room[method_start:room.index("{", method_start)]
+        mask_method = swift_block(room, signature)
+        mask_swift = Path(temp, "SurfaceMask.swift")
+        mask_swift.write_text(f"enum DYLiveSurfaceMask: Equatable {{{mask_type}}}\n"
+                              f"enum DYLivePlaybackGate {{ {signature} {{{mask_method}}} }}")
+        subprocess.run(["swiftc", str(SOURCES / "DYLandscapePolicy.swift"), str(mask_swift), str(main_swift),
+                        "-o", str(executable)], cwd=ROOT, check=True)
+        subprocess.run([str(executable)], cwd=ROOT, check=True)
+    verify_sources()
+
+
+if __name__ == "__main__":
+    main()

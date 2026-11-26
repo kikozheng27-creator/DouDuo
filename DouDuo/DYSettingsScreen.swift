@@ -6,6 +6,7 @@ struct DYSettingsScreen: View {
     #if DEBUG
     @AppStorage(DYLiveStallProbe.settingsKey) private var liveStallAutotest = false
     @State private var launchStallAutotest = false
+    @Environment(\.dyLandscapeSession) private var landscapeSession
     #endif
     /// 清缓存后让宿主把当前视频重新挂回播放器
     var onCacheCleared: () -> Void = {}
@@ -17,6 +18,7 @@ struct DYSettingsScreen: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(DDAppearance.key) private var appearance = DDAppearance.dark.rawValue
     @AppStorage(DDChromeMode.key) private var chromeMode = DDChromeMode.classic.rawValue
+    @ObservedObject private var orientationController = DYOrientationController.shared
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
     @AppStorage(DYLaunchMute.key) private var launchMuted = false
@@ -31,6 +33,7 @@ struct DYSettingsScreen: View {
     @AppStorage("douyin_portrait_mix_v1") private var portraitMix = false
     @AppStorage(DYVideoQuality.wifiKey) private var wifiQuality = DYVideoQuality.auto.rawValue
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
+    @State private var showsLandscapeHelp = false
     @State private var cacheBytes: Int64?
     @State private var feedback = FCFeedbackStore.shared
 
@@ -84,7 +87,7 @@ struct DYSettingsScreen: View {
                 }
 
                 #if DEBUG
-                DYLandscapeExperimentSection()
+                landscapeExperimentSection
                 #endif
 
                 Section {
@@ -95,6 +98,18 @@ struct DYSettingsScreen: View {
                     DDSettingRow(icon: "speaker.slash.fill", tint: .gray, title: "打开时默认静音", subtitle: "不打断正在放的音乐") {
                         Toggle("打开时默认静音", isOn: $launchMuted).labelsHidden().tint(accent)
                             .accessibilityIdentifier("settings.launch.muted")
+                    }
+                    DDSettingRow(icon: "rectangle.landscape.rotate", tint: .purple, title: "外屏横屏全屏") {
+                        HStack(spacing: 12) {
+                            Button("外屏横屏全屏说明", systemImage: "info.circle") { showsLandscapeHelp = true }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                            Toggle("外屏横屏全屏", isOn: Binding(
+                                get: { orientationController.enabled },
+                                set: { orientationController.setEnabled($0) }
+                            ))
+                            .labelsHidden().tint(accent)
+                        }
                     }
                     DDSettingRow(icon: "text.bubble.fill", tint: .blue, title: "弹幕") {
                         Toggle("显示弹幕", isOn: $danmakuEnabled).labelsHidden().tint(accent)
@@ -236,6 +251,11 @@ struct DYSettingsScreen: View {
                     Button("完成") { dismiss() }.accessibilityIdentifier("settings.done")
                 }
             }
+            .alert("外屏横屏全屏", isPresented: $showsLandscapeHelp) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("在 iPhone Duo 外屏看横屏直播时，横拿手机可自动进全屏，即使开启系统方向锁。关闭后恢复原来的方向行为。")
+            }
             .task { await loadCacheSize() }
         }
         .dyDisableVerticalToolbar()
@@ -339,14 +359,14 @@ extension EnvironmentValues {
 }
 
 #if DEBUG
-private struct DYLandscapeExperimentSection: View {
-    @ObservedObject private var controller = DYOrientationController.shared
-    @Environment(\.dyLandscapeSession) private var session
-
-    var body: some View {
+private extension DYSettingsScreen {
+    var landscapeExperimentSection: some View {
         Section("外屏横屏实验") {
             DDSettingRow(icon: "rectangle.landscape.rotate", tint: .purple, title: "方向模式") {
-                Picker("方向模式", selection: Binding(get: { controller.mode }, set: { controller.setMode($0) })) {
+                Picker("方向模式", selection: Binding(
+                    get: { orientationController.debugMode },
+                    set: { orientationController.setDebugMode($0) }
+                )) {
                     Text("原行为").tag(DYLandscapeMode.off)
                     Text("竖屏锁").tag(DYLandscapeMode.portraitLock)
                     Text("实验").tag(DYLandscapeMode.experiment)
@@ -354,12 +374,12 @@ private struct DYLandscapeExperimentSection: View {
                 .pickerStyle(.segmented)
                 .frame(width: 210)
             }
-            if let session {
-                if controller.mode == .experiment {
+            if let session = landscapeSession {
+                if orientationController.enabled, orientationController.debugMode == .experiment {
                     HStack {
-                        Button("左横") { controller.manual(.left, in: session) }
-                        Button("右横") { controller.manual(.right, in: session) }
-                        Button("竖") { controller.manual(nil, in: session) }
+                        Button("左横") { orientationController.manual(.left, in: session) }
+                        Button("右横") { orientationController.manual(.right, in: session) }
+                        Button("竖") { orientationController.manual(nil, in: session) }
                     }
                     .buttonStyle(.borderless)
                 }
@@ -370,7 +390,7 @@ private struct DYLandscapeExperimentSection: View {
 }
 
 private struct DYLandscapeReadouts: View {
-    @ObservedObject var session: DYLandscapeSession
+    let session: DYLandscapeSession
 
     var body: some View {
         let mask = DYOrientationController.shared.mask(for: session.scene?.keyWindow)

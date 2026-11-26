@@ -634,26 +634,34 @@ enum DYFeedOrientation {
         return DYVideoFit.feedPlaysLandscape(window: geo.size, halfFolded: DYDuoMetrics.foldIsActive(geo))
     }
 }
-#if DEBUG
 
 extension DYRecommendFeedHost {
-    func reconcileWideAfterThaw(_ note: Notification, session: DYLandscapeSession?, wide: Bool, wideToken: Binding<UUID>) {
-        guard let session, note.object as? DYLandscapeSession === session,
-              !session.freezeWide, feed.screenWide != wide else { return }
+    func reconcileWideAfterThaw(_ note: Notification, session: DYLandscapeSession?, wide: Bool,
+                                wideToken: Binding<UUID>, visible: Binding<Bool>) {
+        guard let session, note.object as? DYLandscapeSession === session else { return }
+        scheduleWideUpdate(wide, session: session, wideToken: wideToken, visible: visible)
+    }
+
+    func scheduleWideUpdate(_ wide: Bool, session: DYLandscapeSession?, wideToken: Binding<UUID>, visible: Binding<Bool>) {
+        guard visible.wrappedValue, session?.freezeWide != true else { return }
         let token = UUID()
-        let freezeToken = session.freezeToken
+        let freezeToken = session?.freezeToken
         wideToken.wrappedValue = token
+        // Wait for the rotation to finish changing the viewport size.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            guard !session.freezeWide, session.freezeToken == freezeToken,
+            guard visible.wrappedValue, session?.freezeWide != true, session?.freezeToken == freezeToken,
                   wideToken.wrappedValue == token, feed.screenWide != wide else { return }
+            #if DEBUG
             if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: wide, session: session) }
+            #endif
             feed.screenWide = wide
             remixUpcoming()
         }
     }
 
+    #if DEBUG
     func traceLandscapeFeedRemix(wide: Bool, session: DYLandscapeSession?) {
         ddWrite("DDLAND feed-remix scene=\(session?.number ?? 0) wide=\(wide)")
     }
+    #endif
 }
-#endif

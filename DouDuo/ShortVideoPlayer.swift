@@ -35,18 +35,23 @@ final class DDPlayback {
     // Settings may destroy their presenter when switching UI mode.
     // Stable owners make root teardown and late sheet dismissal idempotent.
     private var settingsCovers: Set<UUID> = []
+    static let coverChanged = Notification.Name("DDPlayback.coverChanged")
     var coverHold: Bool { coverDepth > 0 }
     var coverDepth: Int { coverCount + settingsCovers.count }
     /// 这一层的播放器现在是不是露在最上面
     func isUncovered(level: Int) -> Bool { coverDepth == 0 || (level > 0 && coverDepth <= level) }
 
     func beginSettingsCover(_ owner: UUID) {
+        let wasCovered = coverHold
         guard settingsCovers.insert(owner).inserted else { return }
+        notifyCoverChange(from: wasCovered)
         pauseAll(reason: .cover, countLegacyCover: false)
     }
 
     func endSettingsCover(_ owner: UUID) {
+        let wasCovered = coverHold
         guard settingsCovers.remove(owner) != nil else { return }
+        notifyCoverChange(from: wasCovered)
         resumeAfterLastCover()
     }
     @MainActor private var offlineLibraryPresentations: Set<UUID> = []
@@ -118,6 +123,7 @@ final class DDPlayback {
     }
 
     private func pauseAll(reason: DDPlaybackPauseReason, countLegacyCover: Bool) {
+        let wasCovered = coverHold
         let addsLegacyCover = reason == .cover && countLegacyCover
         if addsLegacyCover { coverCount += 1 }
         let backgroundWhileCover = reason == .background && !appIsActive && coverHold
@@ -128,6 +134,7 @@ final class DDPlayback {
             }
             appIsActive = false
         }
+        notifyCoverChange(from: wasCovered)
         pauseReason = reason
         lock.lock()
         let stops = Array(stoppers.values)
@@ -179,8 +186,16 @@ final class DDPlayback {
     func releaseCover() {
         guard coverCount > 0 else { return }
         coverCount -= 1
+        notifyCoverChange(from: true)
         resumeAfterLastCover()
     }
+
+    private func notifyCoverChange(from wasCovered: Bool) {
+        let covered = coverHold
+        guard wasCovered != covered else { return }
+        NotificationCenter.default.post(name: Self.coverChanged, object: self, userInfo: ["covered": covered])
+    }
+
     private func resumeAfterLastCover() {
         guard UIApplication.shared.applicationState == .active else { return }
         guard !coverHold else { startPlayersOnTop(); return }

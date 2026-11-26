@@ -5,16 +5,18 @@ import AVFoundation
 /// 前后台过渡用 AppDelegate。Scene 的 onChange 在部分切后台路径下不触发。
 /// 短视频仍在这里暂停。直播继续或静音由「后台直播声音」在同一条生命周期里决定。
 final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
-    #if DEBUG
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         let mask = DYOrientationController.shared.mask(for: window)
+        #if DEBUG
         if lastOrientationMask != mask {
             ddWrite("DDLAND app-delegate first=\(lastOrientationMask == nil) mask=\(mask.rawValue)")
             lastOrientationMask = mask
         }
+        #endif
         return mask
     }
 
+    #if DEBUG
     private var lastOrientationMask: UIInterfaceOrientationMask?
     #endif
     func applicationWillResignActive(_ application: UIApplication) {
@@ -237,9 +239,7 @@ struct DouDuoApp: App {
             .overlay(alignment: .topLeading) { DDAppearanceStateProbe() }
             #endif
             .modifier(DYHingeStateRoot())
-            #if DEBUG
             .modifier(DYLandscapeSceneScope())
-            #endif
             .modifier(DYCollectPromptHost(owner: .feed))
             .task(id: scenePhase) {
                 if scenePhase == .active { await DYOfflineDownloads.shared.refreshRetention() }

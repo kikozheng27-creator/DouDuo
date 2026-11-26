@@ -61,6 +61,8 @@ final class DYDanmakuEngineView: UIView {
     private var lastShown: [String: Double] = [:]   // 去重：同文本 10s 内不重复
     private var link: CADisplayLink?
     private var clock = DYDanmakuClock()
+    private var liveChat = false
+    private var nextLivePrune: TimeInterval = 0
     private var lanes = 0
     private var lastT: Double = -1
     private var deduplicate = true
@@ -83,7 +85,8 @@ final class DYDanmakuEngineView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     func update(items: [DYDanmaku], clock c: DYDanmakuClock, regionTop: CGFloat, regionHeight: CGFloat,
-                lanes l: Int, density: DYDanmakuPolicy.Density, deduplicate dd: Bool) {
+                lanes l: Int, density: DYDanmakuPolicy.Density, deduplicate dd: Bool, liveChat: Bool) {
+        self.liveChat = liveChat
         let jumped = c.epoch != clock.epoch
         clock = c
         lanes = l
@@ -103,9 +106,17 @@ final class DYDanmakuEngineView: UIView {
 
     /// 新到的弹幕并入队列；已经在飞的不受影响，过去时间点的不倒着补（跟抖音一样）
     private func merge(_ items: [DYDanmaku]) {
-        let fresh = items.filter { $0.offset.isFinite && $0.offset >= 0 && !$0.id.isEmpty && !queued.contains($0.id) }
+        let cutoff = liveChat ? DYDanmakuClock.liveTime() - 10 : 0
+        let fresh = items.filter {
+            $0.offset.isFinite && $0.offset >= 0 && $0.offset >= cutoff && !$0.id.isEmpty && !queued.contains($0.id)
+        }
         guard !fresh.isEmpty else { return }
         for d in fresh { queued.insert(d.id) }
+        if liveChat {
+            let pending = (Array(queue[cursor...]) + fresh).sorted { $0.offset < $1.offset }
+            queue.replaceSubrange(cursor..., with: pending)
+            return
+        }
         let resumeFrom = cursor < queue.count ? queue[cursor].offset : (lastT >= 0 ? lastT : 0)
         queue = (queue + fresh).sorted { $0.offset == $1.offset ? $0.id < $1.id : $0.offset < $1.offset }
         cursor = queue.firstIndex { $0.offset >= resumeFrom } ?? queue.count
@@ -177,7 +188,11 @@ final class DYDanmakuEngineView: UIView {
         }
         lastTS = l.timestamp
         let lead = l.targetTimestamp - CACurrentMediaTime()
-        render(clock.now(Date().addingTimeInterval(max(0, lead))))
+        if liveChat {
+            render(DYDanmakuClock.liveTime(lead: max(0, lead)))
+        } else {
+            render(clock.now(Date().addingTimeInterval(max(0, lead))))
+        }
     }
 
     private func render(_ t: Double) {
@@ -193,7 +208,9 @@ final class DYDanmakuEngineView: UIView {
         for f in flying {
             let x = f.x(at: t)
             if x + f.width < 0 {
-                f.layer.removeFromSuperlayer(); pool.append(f.layer)
+                f.layer.removeFromSuperlayer()
+                if liveChat { f.layer.contents = nil }
+                pool.append(f.layer)
                 continue
             }
             let s = f.layer.contentsScale
@@ -203,6 +220,7 @@ final class DYDanmakuEngineView: UIView {
         flying = keep
         maxOn = max(maxOn, flying.count)
         CATransaction.commit()
+        if liveChat { pruneLiveHistory(at: t) }
         // 屏上没有在飞的：队列排完就停；下一条还早（>0.4s）就停掉、到点前再起（不在等待期间 120 帧空转）
         if flying.isEmpty {
             if cursor >= queue.count { stop() }
@@ -211,6 +229,24 @@ final class DYDanmakuEngineView: UIView {
                 if wait > 0.4 { stop(); scheduleWake(after: wait - 0.15) }
             }
         }
+    }
+
+    private func pruneLiveHistory(at time: TimeInterval) {
+        guard time >= nextLivePrune else { return }
+        nextLivePrune = time + 1
+        let cutoff = min(time, cursor < queue.count ? queue[cursor].offset : time) - 10
+        let flyingIDs = Set(flying.map(\.id))
+        let expired = queue.prefix(cursor).prefix { $0.offset < cutoff && !flyingIDs.contains($0.id) }
+        for item in expired {
+            queued.remove(item.id)
+            done.remove(item.id)
+            images[item.id] = nil
+            sizes[item.id] = nil
+        }
+        let count = expired.count
+        queue.removeFirst(count)
+        cursor -= count
+        lastShown = lastShown.filter { $0.value >= cutoff }
     }
 
     /// 让到点的弹幕出场：找右侧空出来、而且不会被追尾的轨道
@@ -321,11 +357,12 @@ struct DYDanmakuLiveSurface: UIViewRepresentable {
     let lanes: Int
     let density: DYDanmakuPolicy.Density
     let deduplicate: Bool
+    var liveChat = false
 
     func makeUIView(context: Context) -> DYDanmakuEngineView { DYDanmakuEngineView() }
     func updateUIView(_ v: DYDanmakuEngineView, context: Context) {
         v.update(items: items, clock: clock, regionTop: regionTop, regionHeight: regionHeight,
-                 lanes: lanes, density: density, deduplicate: deduplicate)
+                 lanes: lanes, density: density, deduplicate: deduplicate, liveChat: liveChat)
     }
     static func dismantleUIView(_ v: DYDanmakuEngineView, coordinator: ()) { v.stop() }
 }

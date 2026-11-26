@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production orientation policy and verify its Debug-only wiring."""
+"""Exercise the orientation policy and verify production wiring and Debug isolation."""
 from pathlib import Path
 import re
 import subprocess
@@ -119,42 +119,43 @@ check(firstCloseArmed && decide(.landscapeRight, display: firstClosed, armed: fi
 var rotation = DYLandscapeRotation()
 check(!rotation.freezeWide && rotation.orientation == nil, "an idle scene cannot own a freeze")
 rotation.begin(.right)
+let landscapeRequest = rotation.requestGeneration
 check(rotation.phase == .requesting(.landscape(.right)) && rotation.freezeWide && rotation.isRequesting,
       "freeze before the first UIKit request")
-check(rotation.observe(matchesTarget: false, at: 0) == .none && rotation.isRequesting,
-      "geometry can differ while the original request is pending")
-check(rotation.observe(matchesTarget: true, at: 1) == .none, "landscape arrival is owned by the session")
+rotation.stayLandscape(.right)
 check(rotation.phase == .arrived(.landscape(.right)) && rotation.freezeWide && !rotation.isRequesting,
-      "late errors stop being eligible once the request arrives")
-check(rotation.observe(matchesTarget: false, at: 2) == .check(at: 3), "watch for sustained divergence")
-check(rotation.observe(matchesTarget: true, at: 2.5) == .none && rotation.orientation == .right,
-      "a temporary geometry change clears the divergence timer")
-check(rotation.observe(matchesTarget: false, at: 4) == .check(at: 5), "later divergence gets its own deadline")
-check(rotation.observe(matchesTarget: false, at: 4.875) == .check(at: 5) && rotation.freezeWide,
-      "keep freeze during brief geometry changes")
-check(rotation.observe(matchesTarget: false, at: 5) == .diverged, "reset after one second of mismatch")
-check(rotation.phase == .idle && !rotation.freezeWide && rotation.orientation == nil,
-      "freeze cannot outlive a diverged session")
-check(rotation.observe(matchesTarget: true, at: 5.25) == .none && !rotation.freezeWide,
-      "a late arrival cannot revive an ended session")
-
+      "landscape arrival keeps the effective side and the freeze")
+check(!rotation.accepts(request: landscapeRequest), "late errors stop being eligible once the request arrives")
 rotation.begin(nil)
+let portraitRequest = rotation.requestGeneration
 check(rotation.phase == .requesting(.portrait) && rotation.freezeWide && rotation.orientation == nil,
-      "returning to portrait owns a freeze until settling")
-check(rotation.observe(matchesTarget: true, at: 10) == .check(at: 10.5) && !rotation.isRequesting,
-      "portrait arrival also ignores late request errors")
-check(rotation.observe(matchesTarget: false, at: 10.25) == .check(at: 11.25), "a bounce cancels portrait settling")
-check(rotation.observe(matchesTarget: true, at: 10.5) == .check(at: 11), "start a new portrait stability window")
-check(rotation.observe(matchesTarget: true, at: 11) == .portraitSettled && !rotation.freezeWide,
-      "stable portrait ends the transition and thaws the feed")
-rotation.begin(nil)
-check(rotation.observe(matchesTarget: true, at: 12) == .check(at: 12.5), "portrait return starts settling")
-check(rotation.observe(matchesTarget: false, at: 12.25) == .check(at: 13.25), "portrait can diverge after arrival")
-check(rotation.observe(matchesTarget: false, at: 13.25) == .diverged && !rotation.freezeWide,
-      "an interrupted return to portrait cannot keep the feed frozen")
-rotation.begin(.left)
-rotation = DYLandscapeRotation()
-check(!rotation.freezeWide && rotation.orientation == nil, "cancellation clears both session and freeze")
+      "returning to portrait holds the freeze and asks for the portrait mask")
+rotation.waitForPortrait()
+check(!rotation.accepts(request: portraitRequest) && rotation.freezeWide && rotation.orientation == nil,
+      "a failed return keeps the portrait mask and freeze while waiting for geometry")
+rotation.clear()
+check(rotation.phase == .idle && !rotation.freezeWide && rotation.orientation == nil,
+      "portrait completion clears both the session and the freeze")
+
+var unowned = DYLiveLandscapeCoordinator()
+let noLiveRoom = DYLiveLandscapeRegistration()
+check(unowned.observe(.portrait, at: 0, process: true, enforcePortrait: true, live: noLiveRoom) == .none,
+      "idle portrait needs no request")
+if case .request(let correction) = unowned.observe(.landscape(.right), at: 1, process: true,
+                                                   enforcePortrait: true, live: noLiveRoom) {
+    check(correction.target == .portrait && unowned.rotation.freezeWide,
+          "a late landscape arrival cannot revive ownership and is corrected")
+    check(unowned.requestFailed(correction, actual: .landscape(.right), at: 2,
+                                enforcePortrait: true, live: noLiveRoom) == .refreshMask(retryAt: 2.5),
+          "outstanding landscape keeps the portrait mask and schedules the first retry")
+    check(unowned.observe(.portrait, at: 2.25, process: true, enforcePortrait: true, live: noLiveRoom) == .portraitSettled
+          && !unowned.rotation.freezeWide, "observed portrait thaws even before the fallback timer")
+    check(unowned.requestFailed(correction, actual: .landscape(.right), at: 2.5,
+                                enforcePortrait: true, live: noLiveRoom) == .none,
+          "a stale result cannot restore a thawed session")
+} else {
+    preconditionFailure("expected a portrait request for an unowned landscape window")
+}
 
 check(!DYLandscapePolicy.isLandscape(width: 119.99, height: 100), "just under 1.2 is not landscape")
 check(DYLandscapePolicy.isLandscape(width: 120, height: 100), "1.2 is inclusive")
@@ -246,12 +247,14 @@ def verify_sources():
     assert "DYOrientationController.shared.mask(for: window)" in delegate
     assert "return mask" in swift_block(delegate, "supportedInterfaceOrientationsFor")
     assert "configurationForConnecting" not in delegate
-    assert "supportedInterfaceOrientationsFor" not in release_source(delegate)
-    assert not release.strip(), "the landscape controller is Debug-only"
-    for name in ["DouyinFeedView", "DYRecommendFeedHost", "DouDuoApp"]:
-        baseline = subprocess.check_output(["git", "show", f"HEAD:DouDuo/{name}.swift"], cwd=ROOT, text=True)
-        assert release_source(read(name)) == release_source(baseline), f"Release source differs in {name}"
-    assert "?? .off" in controller
+    assert "supportedInterfaceOrientationsFor" in release_source(delegate)
+    assert "DYOrientationController.shared.mask(for: window)" in release_source(delegate)
+    assert "final class DYOrientationController" in release
+    assert "final class DYLandscapeSession" in release
+    assert "func manual(" not in release and "enum DYLandscapeTrace" not in release
+    assert "func setDebugMode(" not in release and "dd_outer_landscape_mode_debug" not in release
+    assert "DYLandscapeSession.feedThawed" in release_source(read("DouyinFeedView"))
+    assert "func reconcileWideAfterThaw(" in release_source(read("DYRecommendFeedHost"))
     lifecycle = re.search(r"for name in \[([^\]]*UIApplication.willResignActiveNotification[^\]]*)\]", controller)
     assert lifecycle, "expected a lifecycle observer for application resign"
     assert "UIApplication.didEnterBackgroundNotification" in lifecycle[1]
@@ -267,22 +270,23 @@ def verify_sources():
     assert 'self?.stopMotion(reason: "inactive")' in scene_handler
 
     bind = swift_block(controller, "func bind(")
-    detach = swift_block(bind, "guard let scene, scene.activationState != .unattached else")
+    detach = swift_block(bind, "guard let window, let scene = window.windowScene, scene.activationState != .unattached else")
     assert detach.strip().splitlines()[0].strip() == "unbind(session)"
     unbind = swift_block(controller, "private func unbind(")
     assert "return" not in unbind
     assert "cancelRequest(session)" in unbind
     assert 'if motionSubscriber === session { stopMotion(reason: "unbind") }' in unbind
-    assert "session.updateRotation(DYLandscapeRotation())" in unbind
+    assert "session.clearRotation()" in unbind
     assert unbind.index("let previousMask") < unbind.index("sessions.removeObject(forKey: scene)")
-    assert unbind.index("session.updateRotation(DYLandscapeRotation())") < unbind.index("previousMask != mask")
+    assert unbind.index("session.clearRotation()") < unbind.index("previousMask != mask")
     requery = swift_block(unbind, "if let scene, let idiom, let previousMask")
     assert "UIApplication.shared.connectedScenes.contains(scene)" in unbind
     assert requery.strip() == "invalidateOrientations(in: scene)"
     dismantle = swift_block(controller, "static func dismantleUIView")
     assert "DYOrientationController.shared.bind(session, to: nil)" in dismantle
-    thaw = swift_block(controller, "fileprivate func updateRotation")
-    assert thaw.index("rotation = next") < thaw.index("DYLandscapeTrace.feedDidThaw(self)")
+    thaw = swift_block(controller, "fileprivate func updateCoordinator")
+    assert thaw.index("coordinator = next") < thaw.index("post(name: Self.feedThawNotification, object: self)")
+    assert "if wasFrozen && !freezeWide" in thaw
     disconnect = swift_block(controller, "addObserver(forName: UIScene.didDisconnectNotification")
     assert "registeredSession(for: scene)" in disconnect and "self.bind(session, to: nil)" in disconnect
 
@@ -305,40 +309,54 @@ def verify_sources():
     assert 'stopMotion(reason: "no-eligible-subscriber")' in swift_block(foreground, "guard canRotate(session) else")
     assert "exitForUnfold(session)" in swift_block(foreground, "guard canRotate(session) else")
     assert "geometryDidChange(session)" in foreground
-    assert "guard mode == .experiment else" in foreground
-    assert "motion.stopDeviceMotionUpdates()" in swift_block(controller, "private func stopMotion")
+    assert "guard shouldSample(session) else" in foreground
+    assert "mode == .experiment" in swift_block(controller, "private func shouldSample")
+    assert "motion?.stopDeviceMotionUpdates()" in swift_block(controller, "private func stopMotion")
 
     request = swift_block(controller, "private func request(_")
-    assert request.index("rotation.begin(side)") < request.index("session.updateRotation(rotation)")
-    assert request.index("session.updateRotation(rotation)") < request.index("invalidateOrientations(in: scene)")
-    assert request.index("invalidateOrientations(in: scene)") < request.index("requestGeometryUpdate")
+    assert request.index("updateCoordinator { $0.begin(side) }") < request.index("issue(request, in: session")
+    issue = swift_block(controller, "private func issue(")
+    assert issue.index("invalidateOrientations(in: scene)") < issue.index("requestGeometryUpdate")
     failure = swift_block(controller, "private func requestFailed")
     assert 'ddWrite("DDLAND late-error' in swift_block(failure, "guard session.rotation.isRequesting else")
-    assert failure.index('ddWrite("DDLAND late-error') < failure.index("resetRotation(session)")
+    assert failure.index('ddWrite("DDLAND late-error') < failure.index("$0.requestFailed(request, actual:")
     geometry = swift_block(controller, "private func geometryDidChange")
-    assert 'ddWrite("DDLAND diverged' in geometry.split("case .diverged:", maxsplit=1)[1]
-    assert "resetRotation(session)" in geometry.split("case .diverged:", maxsplit=1)[1]
+    assert "$0.observe(effective.landscapeTarget" in geometry and "apply(effect, in: session" in geometry
+    policy = read("DYLandscapePolicy")
+    assert "return reconcile(" in swift_block(policy, "mutating func observe(_ actual:")
+    assert "return reconcile(" in swift_block(policy, "mutating func requestFailed(_ request:")
+    reconciler = swift_block(policy, "private mutating func reconcile(")
+    assert "rotation.stayLandscape(side)" in reconciler and "return recoverPortrait(at:" in reconciler
+    assert "clearRotation()" in reconciler
     reset = swift_block(controller, "private func resetRotation")
     assert "session.armed = false" in reset
-    assert "session.updateRotation(DYLandscapeRotation())" in reset
+    assert "session.clearRotation()" in reset
     assert "invalidateOrientations(in: scene)" in reset
     assert "var freezeWide: Bool { rotation.freezeWide }" in controller
 
-    feed = read("DouyinFeedView")
+    feed = release_source(read("DouyinFeedView"))
     for name in ["DYUpstreamFeedScreen", "DYClassicFeedScreen"]:
         shell = swift_block(feed, f"struct {name}:")
         assert "@State private var wideToken = UUID()" in shell
         layout = swift_block(shell, "private var layoutRoot")
-        appear = swift_block(layout, ".onAppear {\n                    guard landscapeSession")
+        appear = swift_block(layout, ".onAppear {\n                    wideHostVisible = true")
         assert appear.index("freezeWide") < appear.index("feed.screenWide = wide")
         change = swift_block(layout, ".onChange(of: wide)")
-        assert change.index("freezeWide") < change.index("let token = UUID()")
-        delayed = swift_block(change, "DispatchQueue.main.asyncAfter")
-        assert delayed.index("freezeWide") < delayed.index("feed.screenWide = w")
-        assert delayed.index("freezeToken == freezeToken") < delayed.index("remixUpcoming()")
-        assert ".onReceive(DYLandscapeTrace.feedThawed)" in layout
+        assert "scheduleWideUpdate(w, session: landscapeSession" in change
+        assert ".onReceive(DYLandscapeSession.feedThawed)" in layout
+        assert "reconcileWideAfterThaw(note, session: landscapeSession" in layout
+        disappear = swift_block(layout, ".onDisappear")
+        assert "wideHostVisible = false" in disappear and "wideToken = UUID()" in disappear
+    shared = release_source(read("DYRecommendFeedHost"))
+    schedule = swift_block(shared, "func scheduleWideUpdate")
+    assert schedule.index("freezeWide") < schedule.index("let token = UUID()")
+    delayed = swift_block(schedule, "DispatchQueue.main.asyncAfter")
+    assert delayed.index("visible.wrappedValue") < delayed.index("feed.screenWide = wide")
+    assert delayed.index("freezeWide") < delayed.index("feed.screenWide = wide")
+    assert delayed.index("freezeToken == freezeToken") < delayed.index("remixUpcoming()")
+    assert "scheduleWideUpdate(wide, session: session" in swift_block(shared, "func reconcileWideAfterThaw")
 
-    assert "hingeChanged(closed: closed, observed: context.hinge != nil" in read("DouyinDuoLayout")
+    assert "hingeChanged(closed: closed, observed: context.hinge != nil" in release_source(read("DouyinDuoLayout"))
     assert "exitForUnfold(session)" in swift_block(controller, "func hingeChanged")
     assert "resetRotation(session)" in swift_block(controller, "private func exitForUnfold")
     assert ".observe(" not in swift_block(read("DYPagingSpeed"), "final class DYPagingSpeedHost")
@@ -351,7 +369,7 @@ def verify_sources():
     settings = read("DYSettingsScreen")
     assert 'Section("外屏横屏实验")' in settings
     assert "外屏横屏实验" not in release_source(settings)
-    assert "DYLandscapeSceneScope" not in release_source(delegate)
+    assert ".modifier(DYLandscapeSceneScope())" in release_source(delegate)
     for name in ["DouDuoApp", "DYLandscapeFullscreen", "DYRecommendFeedHost",
                  "ShortVideoPlayer", "DouyinLiveRoom", "DYPagingSpeed"]:
         assert "DDLAND" in read(name)

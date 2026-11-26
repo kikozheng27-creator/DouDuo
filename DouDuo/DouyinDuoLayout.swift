@@ -565,17 +565,32 @@ extension View {
     }
 }
 
+extension View {
+    @ViewBuilder
+    func dyFeedSystemBars(hidesCommentStatus: Bool, liveControlsVisible: Bool?) -> some View {
+        let hidden = liveControlsVisible.map { !$0 } ?? hidesCommentStatus
+        if #available(iOS 27.0, *) {
+            toolbarVisibility(hidden ? .hidden : (liveControlsVisible == nil ? .automatic : .visible), for: .statusBar)
+                .persistentSystemOverlays(liveControlsVisible == false ? .hidden : .automatic)
+        } else {
+            statusBarHidden(liveControlsVisible == false)
+                .persistentSystemOverlays(liveControlsVisible == false ? .hidden : .automatic)
+        }
+    }
+}
+
 struct DYCommentBarPolicy: ViewModifier {
     let hidesStatus: Bool
     let usesHorizontalStatus: Bool
+    var liveControlsVisible: Bool? = nil
 
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 27.1, *) {
             content
                 .toolbarVerticalBehavior(usesHorizontalStatus || hidesStatus ? .disabled : .automatic)
-                .dyCommentStatusVisibility(hidden: hidesStatus)
+                .dyFeedSystemBars(hidesCommentStatus: hidesStatus, liveControlsVisible: liveControlsVisible)
         } else {
-            content
+            content.dyFeedSystemBars(hidesCommentStatus: false, liveControlsVisible: liveControlsVisible)
         }
     }
 }
@@ -590,7 +605,7 @@ private struct DYBottomSheetPresenter<Panel: View>: ViewModifier {
     @ViewBuilder var panel: () -> Panel
 
     func body(content: Content) -> some View {
-        content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss) {
+        content.dyLandscapeFullScreenCover(isPresented: $isPresented, onDismiss: onDismiss) {
             DYEdgeBottomPanel(kind: kind, panel: panel)
                 .presentationBackground(.clear)
                 .dyCommentStatusVisibility(hidden: hidesStatusBar)
@@ -977,9 +992,7 @@ struct DYClosedPortraitAlignment: ViewModifier {
 
 /// 挂在 App 根视图：整个 App 只读一次铰链状态，放进环境给所有页面用。
 struct DYHingeStateRoot: ViewModifier {
-    #if DEBUG
     @Environment(\.dyLandscapeSession) private var landscapeSession
-    #endif
     @State private var closed = false
     @State private var fullyOpen = false
     @State private var compactWindow = false
@@ -1002,11 +1015,9 @@ struct DYHingeStateRoot: ViewModifier {
                 .onHingeChange { _, context in
                     closed = context.hinge?.status == .closed
                     fullyOpen = context.hinge?.status == .fullyOpen
-                    #if DEBUG
                     if let landscapeSession {
                         DYOrientationController.shared.hingeChanged(closed: closed, observed: context.hinge != nil, in: landscapeSession)
                     }
-                    #endif
                     DYLiveModel.log("DDHINGE root status=\(String(describing: context.hinge?.status))")
                 }
         } else {

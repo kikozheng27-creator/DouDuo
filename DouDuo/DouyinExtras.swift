@@ -967,8 +967,22 @@ struct DYDanmakuClock {
     /// 用户每跳转一次 +1：弹幕层看到变化就清屏、从新位置重新出（抖音同款）
     var epoch = 0
 
+    private var usesMonotonicTime = false
+
+    static let live: Self = {
+        var clock = Self()
+        clock.playing = true
+        clock.usesMonotonicTime = true
+        return clock
+    }()
+
+    static func liveTime(lead: TimeInterval = 0) -> TimeInterval {
+        ProcessInfo.processInfo.systemUptime + lead
+    }
+
     func now(_ d: Date) -> Double {
-        playing ? anchorTime + d.timeIntervalSince(anchorDate) * rate * (1 + slew) : anchorTime
+        if usesMonotonicTime { return Self.liveTime() }
+        return playing ? anchorTime + d.timeIntervalSince(anchorDate) * rate * (1 + slew) : anchorTime
     }
 
     /// 用户主动跳转（拖进度、快进/快退）：直接对齐到目标，并进入冷静期
@@ -1028,12 +1042,13 @@ struct DYDanmakuLayer: View {
     let items: [DYDanmaku]
     let clock: DYDanmakuClock
     let topInset: CGFloat
+    var liveChat = false
     @AppStorage(DYDanmakuPolicy.densityKey) private var densityRaw = DYDanmakuPolicy.Density.standard.rawValue
     private let deduplicate = DYDanmakuPolicy.deduplicate
 
     private var renderItems: [DYDanmaku] {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["DOUDUO_DM_STRESS"] == "1" {
+        if !liveChat, ProcessInfo.processInfo.environment["DOUDUO_DM_STRESS"] == "1" {
             return (0..<600).map { DYDanmaku(id: "stress-\($0)", text: "弹幕流畅度测试 \($0)", offset: Double($0) * 0.15) }
         }
         #endif
@@ -1048,7 +1063,7 @@ struct DYDanmakuLayer: View {
             let lanes = min(density.maxLanes, Int(max(0, (region.bottom - region.top) / DYDanmakuStyle.laneHeight)))
             DYDanmakuLiveSurface(items: renderItems, clock: clock, regionTop: region.top,
                                  regionHeight: max(0, region.bottom - region.top), lanes: lanes,
-                                 density: density, deduplicate: deduplicate)
+                                 density: density, deduplicate: deduplicate, liveChat: liveChat)
                 .frame(width: g.size.width, height: g.size.height)
         }
         .allowsHitTesting(false)

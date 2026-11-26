@@ -271,6 +271,21 @@ final class DYLiveModel: ObservableObject {
     }
     /// 当前这一路解码出的画面尺寸。只在尺寸变化时更新，用来重新判断横屏分屏。
     @Published var playbackVideoSize: CGSize = .zero
+    @Published private var landscapeSizeLoad: DYLiveLandscapeContext.Load?
+
+    var canChooseLandscapeQuality: Bool {
+        loadedRoom != nil && loadedRoom == currentID && roomRef?.id == currentID && !qualityDialogOptions.isEmpty
+    }
+
+    func landscapeContext(selected: Bool, active: Bool, covered: Bool, liveDialog: DYLiveLandscapeDialog?) -> DYLiveLandscapeContext {
+        let load: DYLiveLandscapeContext.Load? = loadedRoom != nil && loadedRoom == currentID && roomRef?.id == currentID
+            ? .init(generation: streamGeneration, id: vlc.loadID) : nil
+        return DYLiveLandscapeContext(
+            roomID: currentID, selected: selected, entered: entered, visible: active && visible && !browsing,
+            covered: covered, pipOwnsPlayback: usesAVPlayerSurface,
+            ready: ready && playbackError == nil, currentLoad: load, measuredLoad: landscapeSizeLoad,
+            videoSize: vlc.videoSize, liveDialog: liveDialog)
+    }
     @Published var zone: DYLiveZone?
     /// 关注的主播里正在开播的（网页版直播首页顶上那排头像，复用同一个接口）
     @Published var followLive: [DYLiveRoom] = []
@@ -795,8 +810,11 @@ final class DYLiveModel: ObservableObject {
             self.preparePiPHandoffWhenActive()
         }
         c.onVideoSize = { [weak self, weak c] size in
-            guard let self, let c, c === self.vlc, self.loadedRoom != nil, self.playbackVideoSize != size else { return }
-            self.playbackVideoSize = size
+            guard let self, let c, c === self.vlc, let room = self.loadedRoom,
+                  room == self.currentID, room == self.roomRef?.id else { return }
+            let load = DYLiveLandscapeContext.Load(generation: self.streamGeneration, id: c.loadID)
+            if self.landscapeSizeLoad != load { self.landscapeSizeLoad = load }
+            if self.playbackVideoSize != size { self.playbackVideoSize = size }
         }
         c.onError = { [weak self, weak c] in
             guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
@@ -1181,7 +1199,10 @@ final class DYLiveModel: ObservableObject {
         startPlaybackSampling()
         startedAt = ProcessInfo.processInfo.systemUptime
         playbackError = nil
-        playbackVideoSize = vlc.videoSize
+        playbackVideoSize = w.controller.videoSize
+        if playbackVideoSize.width > 1, playbackVideoSize.height > 1 {
+            landscapeSizeLoad = .init(generation: streamGeneration, id: w.controller.loadID)
+        }
         if activatePlaybackSession() { sessionReleased = false }
         let mute = DYLivePlaybackGate.foregroundOutputMuted(userMuted: muted)
         vlc.outputMuted = mute
@@ -3186,8 +3207,8 @@ struct DYLivePlaybackGate {
         }
     }
 
-    static func mask(isCurrent: Bool, ready: Bool, failed: Bool) -> DYLiveSurfaceMask {
-        isCurrent && ready && !failed ? .showVideo : .coverPrevious
+    static func mask(isCurrent: Bool, ready: Bool, failed: Bool, usesAVPlayerSurface: Bool = false) -> DYLiveSurfaceMask {
+        isCurrent && (usesAVPlayerSurface || (ready && !failed)) ? .showVideo : .coverPrevious
     }
 
     /// 播放线程上的时钟比这个更旧，就说明进程已经停过，不能把离开前的缓冲接着播。
@@ -3492,6 +3513,7 @@ struct DYLiveFeed: View {
     @ObservedObject var model: DYLiveModel
     let onWeb: (URL) -> Void
     var active = true
+    var landscapeSelected = true
     /// 顶栏在 `douduo.feed` 坐标里的框。位置仍由顶栏自己决定，这里只用来把按钮放到它下面。
     @State private var pipHeaderBounds: CGRect = .null
     var topChrome: CGRect = .zero
@@ -3530,6 +3552,12 @@ struct DYLiveFeed: View {
     @State private var keyboardOverlap: CGFloat = 0
     @State private var viewportMinY: CGFloat = 0
     @State private var viewportMaxY: CGFloat = 0
+    @State private var keyboardScreenFrame: CGRect?
+    @State private var landscapeKeyboardOverlap: CGFloat = 0
+    @State private var viewportReader = DYLiveViewportReader.Reference()
+    @State private var landscapeInsets: EdgeInsets?
+    @State private var landscapeControlsVisible: Bool?
+    @Environment(\.layoutDirection) private var layoutDirection
     @AppStorage("douyin_danmaku_v1") private var danmakuOn = true
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @Environment(\.dyHingeClosed) private var hingeClosedRoot
@@ -3544,6 +3572,7 @@ struct DYLiveFeed: View {
     private struct QualityDialog {
         let roomID: String
         let options: [String]
+        var landscape = false
     }
 
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
@@ -3559,11 +3588,53 @@ struct DYLiveFeed: View {
         return model.ready ? rid : nil
     }
     /// 键盘弹出期间锁住换台。收起后再接受竖滑。
-    private var keyboardLocksPaging: Bool { inputFocused || keyboardOverlap > 1 }
+    private var keyboardLocksPaging: Bool { landscapeFullscreen || inputFocused || keyboardOverlap > 1 }
+    private var composerKeyboardOverlap: CGFloat { landscapeFullscreen ? landscapeKeyboardOverlap : keyboardOverlap }
 
-    #if DEBUG
     @Environment(\.dyLandscapeSession) private var landscapeSession
-    #endif
+    @State private var landscapeToken: UUID?
+    @State private var landscapeHostVisible = false
+
+    private var landscapeFullscreen: Bool {
+        guard let landscapeToken else { return false }
+        return landscapeSession?.displaysLiveFullscreen(token: landscapeToken, roomID: model.currentID) == true
+    }
+
+    private var liveLandscapeDialog: DYLiveLandscapeDialog? {
+        if qualityDialog?.landscape == true { return .quality }
+        return model.manualPiPNotice != nil && landscapeFullscreen ? .pictureInPicture : nil
+    }
+
+    private var landscapeContext: DYLiveLandscapeContext {
+        model.landscapeContext(selected: landscapeSelected, active: active && landscapeHostVisible,
+                               covered: landscapeSession?.hasExternalCover == true,
+                               liveDialog: liveLandscapeDialog)
+    }
+
+    private func syncLandscapeContext() {
+        guard let session = landscapeSession else { return }
+        let controller = DYOrientationController.shared
+        guard landscapeHostVisible, landscapeSelected else {
+            if let token = landscapeToken {
+                landscapeToken = nil
+                controller.clearLive(token: token, in: session)
+            }
+            return
+        }
+        let snapshot = landscapeContext
+        if let token = landscapeToken {
+            controller.updateLive(snapshot, token: token, in: session)
+        } else {
+            let token = UUID()
+            landscapeToken = token
+            controller.registerLive(snapshot, token: token, in: session)
+        }
+    }
+
+    private func exitLandscape(token: UUID, roomID: String) {
+        guard let session = landscapeSession else { return }
+        DYOrientationController.shared.exitLiveManually(token: token, roomID: roomID, in: session)
+    }
 
     var body: some View {
         let detailInput = active ? model.pendingFeaturedPiPInput : nil
@@ -3573,8 +3644,7 @@ struct DYLiveFeed: View {
             let shown = layout.shown
             let placement = layoutTogglePlacement(stable: layout.stable.decision, in: geo)
             // 整屏仍按竖屏铺满。只有桌面模式把横屏画面放到状态栏下面，并贴住上窗格底边。
-            // 铺满完全听按钮的：开着就铺满，方向不同（横屏放竖屏 / 竖屏放横屏）由 DYVideoFit.vlcScale 自己不铺
-            let fillWidth = model.fillScreen
+            let fillWidth = model.fillScreen && !landscapeFullscreen
             let videoFrame = shown.layout == .layoutA
                 ? DYLiveLayoutAVideo.frame(
                     in: shown.video,
@@ -3586,11 +3656,17 @@ struct DYLiveFeed: View {
                 videoAspect: model.playbackVideoSize.height > 1
                     ? model.playbackVideoSize.width / model.playbackVideoSize.height : 0,
                 fills: fillWidth, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosedRoot)
-            let pipBadgePane = shown.layout == .existing ? videoFrame : shown.interaction
+            let controlsInsets = landscapeInsets ?? screenInsets
+            let pipBadgePane = landscapeFullscreen
+                ? videoFrame.inset(by: UIEdgeInsets(top: controlsInsets.top,
+                    left: layoutDirection == .rightToLeft ? controlsInsets.trailing : controlsInsets.leading,
+                    bottom: controlsInsets.bottom,
+                    right: layoutDirection == .rightToLeft ? controlsInsets.leading : controlsInsets.trailing))
+                : shown.layout == .existing ? videoFrame : shown.interaction
             let pipBadgeTop = DYLivePiPBadgePlacement.topInset(
                 video: pipBadgePane,
                 header: pipHeaderBounds.offsetBy(dx: -viewport.minX, dy: -viewport.minY),
-                preferredTop: shown.layout == .existing ? 110 : 12)
+                preferredTop: !landscapeFullscreen && shown.layout == .existing ? 110 : 12)
             ZStack {
                 if model.usesAVPlayerSurface { Color.black }
                 if model.mountsPiPLayer {
@@ -3601,8 +3677,8 @@ struct DYLiveFeed: View {
                 }
                 // 试播层留在窗口内，VLC 的透明留边仍显示上游环境光。
                 if !model.usesAVPlayerSurface {
-                    (shown.layout == .existing && model.rooms.isEmpty ? Color.ddBackground : Color.black)
-                    if shown.layout == .existing, ambientLevel > 0 {
+                    (!landscapeFullscreen && shown.layout == .existing && model.rooms.isEmpty ? Color.ddBackground : Color.black)
+                    if !landscapeFullscreen, shown.layout == .existing, ambientLevel > 0 {
                         DYLiveAmbientBackdrop(controller: model.vlc, active: active && model.currentID != nil,
                                               dim: DYVideoAmbient.dim, fillWidth: fillWidth)
                             .frame(width: videoFrame.width, height: videoFrame.height)
@@ -3612,7 +3688,7 @@ struct DYLiveFeed: View {
                     }
                 }
                 DYLiveVideoHost(controller: model.vlc, view: model.videoView, fillWidth: fillWidth,
-                                letterbox: shown.layout == .existing ? (ambientLevel > 0 ? .clear : .black) : .black)
+                                letterbox: !landscapeFullscreen && shown.layout == .existing && ambientLevel > 0 ? .clear : .black)
                     .frame(width: videoFrame.width, height: videoFrame.height)
                     .position(x: videoCenterX, y: videoFrame.midY)
                     .allowsHitTesting(false)
@@ -3641,7 +3717,7 @@ struct DYLiveFeed: View {
                     pages(video: shown.video, interaction: shown.interaction,
                           ambientAxis: DYLiveAmbientTreatment.axis(for: shown.layout),
                           showsCleanRestore: shown.layout != .existing,
-                          paneWidth: geo.size.width,
+                          paneWidth: geo.size.width, landscapeInsets: controlsInsets,
                           splitRole: menuSplitRole(placement.role),
                           splitAction: {
                               if canManualSplit { withAnimation(.easeInOut(duration: 0.2)) { manualSplit.toggle() } }
@@ -3697,7 +3773,7 @@ struct DYLiveFeed: View {
                         .position(x: videoFrame.midX, y: videoFrame.midY)
                         .allowsHitTesting(false)
                 }
-                if placement.role != .hidden {
+                if placement.role != .hidden, !landscapeFullscreen {
                     layoutToggle(placement, eligible: layout.stable.decision.layout)
                 }
                 if shown.layout != .existing, let request = qualityDialog {
@@ -3723,13 +3799,20 @@ struct DYLiveFeed: View {
                 set: { if $0 != nil || shown.layout == .existing { qualityDialog = $0 } }),
                 titleVisibility: .visible) { request in
                 ForEach(request.options, id: \.self) { quality in
-                    Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID) }
+                    Button(DYLiveModel.qualityName(quality)) { applyQuality(quality, in: request.roomID, landscape: request.landscape) }
                 }
-                Button(model.automaticQualityTitle) { applyQuality(nil, in: request.roomID) }
+                Button(model.automaticQualityTitle) { applyQuality(nil, in: request.roomID, landscape: request.landscape) }
                 Button("取消", role: .cancel) {}
             }
             .onChange(of: model.canChangeFailedQuality) { _, can in
-                if !can { qualityDialog = nil }
+                if !can, qualityDialog?.landscape != true { qualityDialog = nil }
+            }
+            .background {
+                if landscapeFullscreen {
+                    DYLiveViewportReader(reference: viewportReader, onLayout: syncWindowViewport)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
             .onAppear { syncViewport(minY: viewport.minY, maxY: viewport.maxY) }
             .onChange(of: viewport) { _, frame in syncViewport(minY: frame.minY, maxY: frame.maxY) }
@@ -3740,9 +3823,11 @@ struct DYLiveFeed: View {
                 }
             }
         }
-        // 进直播间：隐藏时间 / 信号（官方同款，横屏时它们会盖住右上角的在线人数）；预览时照常显示。
-        // 直播页嵌在分页容器里，statusBarHidden 挂这里传不到窗口，改由根视图按 DDStatusBarPolicy 藏
-        .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
+        // 根视图控制时间和信号。普通进房时隐藏，外屏横屏全屏时跟随控件。
+        .onPreferenceChange(DYLiveSystemBarsKey.self) { landscapeControlsVisible = $0 }
+        .onChange(of: active && model.entered && (!landscapeFullscreen || landscapeControlsVisible != true), initial: true) {
+            _, hide in DDStatusBarPolicy.shared.liveRoom = hide
+        }
         .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
         #if DEBUG
         .onReceive(DYLandscapeTrace.rotationEvents) { note in
@@ -3762,13 +3847,32 @@ struct DYLiveFeed: View {
             if status == .closed || status == .partiallyOpen { manualSplit = false }
         }
         // 分页与 drawable 共用整屏视口。键盘安全区不能把这一屏缩短，否则上一间封面会从顶上露出来。
-        .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.container, edges: landscapeFullscreen ? .all : .bottom)
         .ignoresSafeArea(.keyboard)
         .background(DYLiveChatHost(chat: chat).frame(width: 1, height: 1).allowsHitTesting(false))
         .onAppear {
-            guard active else { return }
-            model.activate()
-            if model.isFollowedCatalog, currentRoom?.liveStreams.isEmpty == true { model.playbackError = nil }
+            landscapeHostVisible = true
+            if active {
+                model.activate()
+                if model.isFollowedCatalog, currentRoom?.liveStreams.isEmpty == true { model.playbackError = nil }
+            }
+            syncLandscapeContext()
+        }
+        .onChange(of: landscapeContext) { syncLandscapeContext() }
+        .onChange(of: landscapeFullscreen) { _, fullscreen in
+            if fullscreen {
+                scrollEndTask?.cancel()
+                scrollEndTask = nil
+                userScrolling = false
+                gestureStartID = nil
+                pinCurrentPage()
+                landscapeKeyboardOverlap = keyboardOverlap
+            } else {
+                if qualityDialog?.landscape == true { qualityDialog = nil }
+                keyboardScreenFrame = nil
+                landscapeKeyboardOverlap = 0
+                landscapeInsets = nil
+            }
         }
         .onChange(of: active) { _, value in
             if value {
@@ -3779,6 +3883,7 @@ struct DYLiveFeed: View {
                 dismissPreviewOverlays()
                 model.deactivate()
             }
+            syncLandscapeContext()
         }
         .task {
             // 列表旧了就刷新——但人还在直播间里（比如去官网送礼物回来）时不能刷，不然会被甩回第一间
@@ -3866,15 +3971,27 @@ struct DYLiveFeed: View {
             model.invalidateFollowLive()
             Task { await model.loadFollowLive(bridge) }
         }
-        .onDisappear { dismissPreviewOverlays(); scrollEndTask?.cancel(); cancelFollowPick(); model.deactivate(); chat.close() }
+        .onDisappear {
+            landscapeHostVisible = false
+            syncLandscapeContext()
+            dismissPreviewOverlays()
+            scrollEndTask?.cancel()
+            cancelFollowPick()
+            model.deactivate()
+            chat.close()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { applyKeyboard($0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if landscapeFullscreen {
+                keyboardScreenFrame = nil
+                landscapeKeyboardOverlap = 0
+            }
             keyboardOverlap = 0
             userScrolling = false
             gestureStartID = nil
             pinCurrentPage()
         }
-        .sheet(isPresented: $showCategories) {
+        .dyLandscapeSheet(isPresented: $showCategories) {
             DYLiveCategories(selection: model.zone) { z in
                 showCategories = false
                 cancelFollowPick()
@@ -3890,7 +4007,7 @@ struct DYLiveFeed: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(item: $liveAuthor, onDismiss: { DDPlayback.shared.releaseCover() }) { author in
+        .dyLandscapeSheet(item: $liveAuthor, onDismiss: { DDPlayback.shared.releaseCover() }) { author in
             NavigationStack {
                 DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
                     liveAuthor = nil
@@ -3900,7 +4017,7 @@ struct DYLiveFeed: View {
             // 主页里可能点开作品播放：先把直播停住，关掉主页再接上
             .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
-        .sheet(isPresented: $showFollowLive) {
+        .dyLandscapeSheet(isPresented: $showFollowLive) {
             DYFollowLiveSheet(bridge: bridge) { room in
                 showFollowLive = false
                 model.open(room)
@@ -3936,7 +4053,9 @@ struct DYLiveFeed: View {
         var shown = manual
             ? DYLiveAdaptiveDecision(layout: .existing, video: bounds, interaction: bounds)
             : stable.decision
-        if canManualSplit, manualSplit {
+        if landscapeFullscreen {
+            shown = DYLiveAdaptiveDecision(layout: .existing, video: bounds, interaction: bounds)
+        } else if canManualSplit, manualSplit {
             shown = DYLiveAdaptiveLayoutEngine.manualSplit(
                 bounds: bounds,
                 videoSize: DYLiveAdaptiveLayoutEngine.presentationSize(ready: model.ready, videoSize: model.playbackVideoSize))
@@ -4331,17 +4450,18 @@ struct DYLiveFeed: View {
     }
 
     private func pages(video: CGRect, interaction: CGRect, ambientAxis: DYLiveAmbientAxis?,
-                       showsCleanRestore: Bool, paneWidth: CGFloat, splitRole: DYLiveLayoutToggleRole,
-                       splitAction: @escaping () -> Void) -> some View {
+                       showsCleanRestore: Bool, paneWidth: CGFloat, landscapeInsets: EdgeInsets,
+                       splitRole: DYLiveLayoutToggleRole, splitAction: @escaping () -> Void) -> some View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
                 ForEach(model.rooms) { room in
+                    let token = landscapeFullscreen && model.currentID == room.id ? landscapeToken : nil
                     DYLiveRoomPage(room: room, model: model, isCurrent: model.currentID == room.id,
                                    messages: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.messages : [],
                                    ticker: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.ticker : nil,
                                    stats: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.stats : DYLiveRoomStats(),
-                                   keyboardOverlap: model.currentID == room.id ? keyboardOverlap : 0,
-                                   input: AnyView(commentInput), onWeb: onWeb,
+                                   keyboardOverlap: model.currentID == room.id ? composerKeyboardOverlap : 0,
+                                   input: AnyView(commentInput()), onWeb: onWeb,
                                    videoPane: video, interactionPane: interaction,
                                    ambientAxis: model.currentID == room.id ? ambientAxis : nil,
                                    splitRole: splitRole, splitAction: splitAction,
@@ -4349,9 +4469,17 @@ struct DYLiveFeed: View {
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
                                    showsPreviewFill: classicPreviewChrome,
                                    showsCleanRestore: showsCleanRestore,
+                                   landscapeInsets: landscapeInsets,
+                                   exitLandscape: token.map { token in { exitLandscape(token: token, roomID: room.id) } },
+                                   landscapeInput: { onInteraction in AnyView(commentInput(onInteraction: onInteraction)) },
+                                   landscapeDialogOpen: qualityDialog?.roomID == room.id,
+                                   inputFocused: inputFocused || emojiOpen,
                                    changeQuality: {
-                                       guard model.currentID == room.id, model.canChangeFailedQuality else { return }
-                                       qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions)
+                                       guard model.currentID == room.id else { return }
+                                       let landscape = token != nil
+                                       guard landscape ? model.canChooseLandscapeQuality : model.canChangeFailedQuality else { return }
+                                       qualityDialog = QualityDialog(roomID: room.id, options: model.qualityDialogOptions,
+                                                                     landscape: landscape)
                                    })
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
@@ -4361,6 +4489,7 @@ struct DYLiveFeed: View {
             }.scrollTargetLayout()
         }
         .scrollTargetBehavior(.paging)
+        .scrollDisabled(landscapeFullscreen)
         .scrollPosition(id: $scrollID)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -4369,6 +4498,7 @@ struct DYLiveFeed: View {
         .background(DYLivePagingKeyboardLock(locked: keyboardLocksPaging))
         .simultaneousGesture(DragGesture(minimumDistance: 12)
             .onChanged { value in
+                guard !landscapeFullscreen else { return }
                 let horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
                 if horizontal, !model.entered, !model.clean, onChannelDrag != nil {
                     onChannelDrag?(value.translation.width, paneWidth)
@@ -4385,6 +4515,7 @@ struct DYLiveFeed: View {
                 scrollEndTask?.cancel(); userScrolling = true
             }
             .onEnded { value in
+                guard !landscapeFullscreen else { return }
                 let horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
                 if horizontal, !model.entered, !model.clean, onChannelDragEnd != nil {
                     onChannelDragEnd?(value.translation.width, value.predictedEndTranslation.width, paneWidth, false)
@@ -4484,8 +4615,9 @@ struct DYLiveFeed: View {
         .accessibilityIdentifier(id)
     }
 
-    private func applyQuality(_ quality: String?, in roomID: String) {
-        guard active, model.currentID == roomID, model.canChangeFailedQuality else { return }
+    private func applyQuality(_ quality: String?, in roomID: String, landscape: Bool = false) {
+        guard active, model.currentID == roomID else { return }
+        guard landscape ? (landscapeFullscreen && model.canChooseLandscapeQuality) : model.canChangeFailedQuality else { return }
         if let quality, !model.qualityDialogOptions.contains(quality) { return }
         model.setQuality(quality)
     }
@@ -4497,6 +4629,10 @@ struct DYLiveFeed: View {
 
     private func applyKeyboard(_ note: Notification) {
         guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        if landscapeFullscreen {
+            applyLandscapeKeyboard(frame, notification: note)
+            return
+        }
         let overlap = DYLiveKeyboardLayout.overlap(
             viewportMinY: viewportMinY,
             viewportMaxY: viewportMaxY,
@@ -4509,6 +4645,39 @@ struct DYLiveFeed: View {
         if overlap > 1 { pinCurrentPage() }
     }
 
+    private func applyLandscapeKeyboard(_ frame: CGRect, notification note: Notification) {
+        if let screen = note.object as? UIScreen,
+           let viewportScreen = viewportReader.view?.window?.windowScene?.screen, screen !== viewportScreen { return }
+        keyboardScreenFrame = frame
+        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+        withAnimation(.easeOut(duration: min(duration, 0.35))) { refreshLandscapeKeyboardOverlap() }
+    }
+
+    private func syncWindowViewport() {
+        guard landscapeFullscreen, let reader = viewportReader.view, let window = reader.window else { return }
+        let safe = reader.convert(window.safeAreaLayoutGuide.layoutFrame, from: window)
+        let left = max(0, safe.minX - reader.bounds.minX)
+        let right = max(0, reader.bounds.maxX - safe.maxX)
+        let rtl = layoutDirection == .rightToLeft
+        let insets = EdgeInsets(top: max(0, safe.minY - reader.bounds.minY),
+                                leading: rtl ? right : left,
+                                bottom: max(0, reader.bounds.maxY - safe.maxY),
+                                trailing: rtl ? left : right)
+        if landscapeInsets != insets { landscapeInsets = insets }
+        refreshLandscapeKeyboardOverlap()
+    }
+
+    private func refreshLandscapeKeyboardOverlap() {
+        guard landscapeFullscreen, let frame = keyboardScreenFrame, let reader = viewportReader.view,
+              let screen = reader.window?.windowScene?.screen, reader.bounds.height > 0 else { return }
+        let localFrame = reader.convert(frame, from: screen.coordinateSpace)
+        let overlap = DYLiveKeyboardLayout.overlap(
+            viewportMinY: reader.bounds.minY, viewportMaxY: reader.bounds.maxY,
+            keyboardMinY: localFrame.minY, keyboardMaxY: localFrame.maxY)
+        if abs(landscapeKeyboardOverlap - overlap) > 0.5 { landscapeKeyboardOverlap = overlap }
+        if overlap > 1 { pinCurrentPage() }
+    }
+
     private func pinCurrentPage() {
         guard let id = model.currentID, scrollID != id else { return }
         var transaction = Transaction()
@@ -4516,7 +4685,7 @@ struct DYLiveFeed: View {
         withTransaction(transaction) { scrollID = id }
     }
 
-    private var commentInput: some View {
+    private func commentInput(onInteraction: @escaping () -> Void = {}) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let sendError { Text(sendError).font(.caption).foregroundStyle(theme.status.warning.color(for: scheme)) }
             if emojiOpen { DYLiveEmojiPanel { draft += $0 } }
@@ -4525,10 +4694,11 @@ struct DYLiveFeed: View {
                 HStack(spacing: 4) {
                     TextField(chat.composerReady ? "说点什么…" : "评论区连接中…", text: $draft)
                         .font(.subheadline).foregroundStyle(.primary).focused($inputFocused)
-                        .submitLabel(.send).onSubmit(sendComment)
+                        .submitLabel(.send).onSubmit { sendComment(onInteraction: onInteraction) }
                         .accessibilityIdentifier("live.chat.input")
                         .onChange(of: inputFocused) { _, focused in if focused { emojiOpen = false } }
                     Button {
+                        onInteraction()
                         inputFocused = false
                         withAnimation(.easeOut(duration: 0.2)) { emojiOpen.toggle() }
                     } label: {
@@ -4541,7 +4711,7 @@ struct DYLiveFeed: View {
                 }
                 .padding(.leading, 14).padding(.trailing, 4).frame(height: 44).ddMediaGlassCapsule()
                 if !draft.isEmpty {
-                    Button(action: sendComment) {
+                    Button { sendComment(onInteraction: onInteraction) } label: {
                         if sending { ProgressView() } else { Text(chat.composerReady ? "发送" : "连接中").font(.subheadline.weight(.semibold)) }
                     }.disabled(sending || !chat.composerReady).accessibilityIdentifier("live.chat.send")
                 }
@@ -4549,9 +4719,10 @@ struct DYLiveFeed: View {
         }
     }
 
-    private func sendComment() {
+    private func sendComment(onInteraction: () -> Void) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
+        onInteraction()
         guard chatRoom != nil, chat.composerReady else { sendError = "评论区连接中，稍后再试"; return }
         sending = true
         let target = chatRoom, submittedDraft = draft
@@ -4624,6 +4795,11 @@ private struct DYLiveRoomPage: View {
     let showsCleanRestore: Bool
     @State private var followBusy = false
     @State private var followMsg: String?
+    var landscapeInsets: EdgeInsets
+    var exitLandscape: (() -> Void)?
+    var landscapeInput: (_ onInteraction: @escaping () -> Void) -> AnyView
+    var landscapeDialogOpen: Bool
+    var inputFocused: Bool
     let changeQuality: () -> Void
     private var foreground: Color { theme.media.onMedia.color(for: scheme) }
     private var ownerFollowed: Bool {
@@ -4639,8 +4815,9 @@ private struct DYLiveRoomPage: View {
             let interaction = livePane(interactionPane, fallback: geo.size)
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
                                                              statusHidden: model.entered)
+            let fullscreen = isCurrent && exitLandscape != nil
             ZStack(alignment: .topLeading) {
-                if isCurrent, model.clean {
+                if !fullscreen, isCurrent, model.clean {
                     // 清屏时整页可点；放在播放失败按钮下面，使重试和换档仍可操作。
                     Button(action: restoreRoomChrome) {
                         Color.clear.contentShape(Rectangle())
@@ -4651,7 +4828,8 @@ private struct DYLiveRoomPage: View {
                     .accessibilityHidden(showsCleanRestore)
                 }
                 ZStack {
-                if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
+                if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil,
+                                           usesAVPlayerSurface: model.usesAVPlayerSurface) == .coverPrevious {
                     ZStack {
                         // 视频画面区出画前保持纯黑，不随亮色外观变白
                         Color.black
@@ -4684,30 +4862,8 @@ private struct DYLiveRoomPage: View {
                 if isCurrent && !model.entered {
                     Color.clear.contentShape(Rectangle()).onTapGesture { model.enterRoom() }
                 }
-                if isCurrent, model.playbackOverlay != .none {
-                    VStack(spacing: 10) {
-                        if model.playbackOverlay == .paused {
-                            Image(systemName: "pause.circle").font(.title)
-                            Text("直播已暂停").font(.footnote)
-                                .accessibilityIdentifier("live.pause.state")
-                            Button("继续播放", systemImage: "play.fill", action: model.resumePausedPiP)
-                                .buttonStyle(.bordered)
-                                .accessibilityIdentifier("live.pause.resume")
-                        } else if let error = model.playbackError {
-                            Text(error).font(.footnote).multilineTextAlignment(.center)
-                            HStack {
-                                Button("重试", action: model.reconnect)
-                                if model.canChangeFailedQuality {
-                                    Button("换清晰度", action: changeQuality)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        } else {
-                            ProgressView().tint(foreground)
-                            // 已经垫着这一间的真实画面时不再写「连接直播…」，看起来就是马上要动的画面
-                            if model.previewFrame(for: room.id) == nil { Text("连接直播…").font(.caption) }
-                        }
-                    }.foregroundStyle(foreground).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !fullscreen, isCurrent, !model.usesAVPlayerSurface, model.playbackOverlay != .none {
+                    playbackState(fullscreen: false)
                 }
                 }
                 .placed(in: video)
@@ -4721,7 +4877,14 @@ private struct DYLiveRoomPage: View {
                         .padding(.top, surface.minY)
                 }
                 Group {
-                if !isCurrent || (model.clean && !showsCleanRestore) {
+                if fullscreen, let exitLandscape {
+                    DYLiveLandscapeOverlay(model: model, owner: room.owner, messages: messages,
+                                           safeInsets: landscapeInsets, keyboardOverlap: keyboardOverlap,
+                                           input: landscapeInput, inputFocused: inputFocused, dialogOpen: landscapeDialogOpen,
+                                           headerObstacle: pipBadgeObstacle,
+                                           playbackState: { playbackState(fullscreen: true, onInteraction: $0) },
+                                           exit: exitLandscape, changeQuality: changeQuality)
+                } else if !isCurrent || (model.clean && !showsCleanRestore) {
                     Color.clear.allowsHitTesting(false)
                 } else if model.clean {
                     VStack {
@@ -4904,7 +5067,49 @@ private struct DYLiveRoomPage: View {
         .accessibilityIdentifier("live.room.restore")
     }
 
-    /// READY 胶囊避让进房后的头部，或分屏清屏时的「返回」。
+    private func playbackState(fullscreen: Bool, onInteraction: @escaping () -> Void = {}) -> some View {
+        VStack(spacing: 10) {
+            if model.playbackOverlay == .paused {
+                Image(systemName: "pause.circle").font(.title)
+                Text("直播已暂停").font(.footnote)
+                    .accessibilityIdentifier("live.pause.state")
+                Button("继续播放", systemImage: "play.fill") {
+                    onInteraction()
+                    model.resumePausedPiP()
+                }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("live.pause.resume")
+            } else if let error = model.playbackError {
+                Text(fullscreen ? landscapePlaybackError(error) : error)
+                    .font(.footnote).multilineTextAlignment(.center)
+                HStack {
+                    Button("重试") {
+                        onInteraction()
+                        model.reconnect()
+                    }
+                    if fullscreen ? model.canChooseLandscapeQuality : model.canChangeFailedQuality {
+                        Button("换清晰度") {
+                            onInteraction()
+                            changeQuality()
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+            } else {
+                ProgressView().tint(foreground)
+                if model.previewFrame(for: room.id) == nil { Text("连接直播…").font(.caption) }
+            }
+        }
+        .foregroundStyle(foreground)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func landscapePlaybackError(_ error: String) -> String {
+        error.replacingOccurrences(of: "或上滑换台", with: "")
+            .replacingOccurrences(of: "或换一个直播间", with: "")
+    }
+
+    /// READY 胶囊要避让的左上控件：进房后的头部，或清屏时的「返回」。两者不会同时出现。
     private var pipBadgeObstacle: some View {
         GeometryReader { obstacle in
             Color.clear.preference(key: DYLivePiPHeaderBoundsKey.self,
@@ -5336,6 +5541,61 @@ private struct DYLivePagingKeyboardLock: UIViewRepresentable {
     }
 }
 // MARK: - live-keyboard-layout-end
+
+private struct DYLiveViewportReader: UIViewRepresentable {
+    final class Reference {
+        weak var view: Viewport?
+    }
+
+    let reference: Reference
+    let onLayout: () -> Void
+
+    func makeUIView(context: Context) -> Viewport {
+        let view = Viewport()
+        view.isUserInteractionEnabled = false
+        reference.view = view
+        return view
+    }
+
+    func updateUIView(_ view: Viewport, context: Context) {
+        view.onLayout = onLayout
+        view.reportLayout()
+    }
+
+    static func dismantleUIView(_ view: Viewport, coordinator: ()) {
+        view.onLayout = nil
+    }
+
+    final class Viewport: UIView {
+        var onLayout: (() -> Void)?
+        private var reportPending = false
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportLayout()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            reportLayout()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportLayout()
+        }
+
+        func reportLayout() {
+            guard !reportPending else { return }
+            reportPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.reportPending = false
+                self.onLayout?()
+            }
+        }
+    }
+}
 
 private struct DYLiveCategories: View {
     @Environment(\.dismiss) private var dismiss

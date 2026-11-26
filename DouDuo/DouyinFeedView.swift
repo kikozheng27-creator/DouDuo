@@ -2007,9 +2007,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @AppStorage("douyin_playback_rate_v1") private var playbackRate = 1.0
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
-    #if DEBUG
+    @State private var wideHostVisible = false
     @Environment(\.dyLandscapeSession) private var landscapeSession
-    #endif
+    @State private var liveControlsVisible: Bool?
 
     private var immersiveOn: Bool {
         DYImmersiveState.shared.on && tab != .live && !(tab == .recommend && current?.live != nil)
@@ -2095,8 +2095,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .coordinateSpace(.named("douduo.feed"))
         .environment(\.dyCommentsOpen, commentsOpen)
         // 外屏叠放评论时状态栏让位（与经典首页同口径）
+        .onPreferenceChange(DYLiveSystemBarsKey.self) { liveControlsVisible = $0 }
         .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
-                                     usesHorizontalStatus: horizontalCommentStatus))
+                                     usesHorizontalStatus: horizontalCommentStatus,
+                                     liveControlsVisible: tab == .live ? liveControlsVisible : nil))
         // 直播间返回键只保留 DYLiveRoomPage 里那一颗画面内「返回」胶囊：
         // 主视图不挂 NavigationStack / toolbar，避免 Duo 系统侧栏再渲染一个重复的返回按钮。
     }
@@ -2344,7 +2346,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         })
         .onChange(of: showComments) { _, shown in if shown { searchSession = nil } }
         .environment(\.dyOpenSettings, { showSettings = true })
-        .sheet(isPresented: $showSettings, onDismiss: {
+        .dyLandscapeSheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
             if feed.offlinePlayback { Task { await updateOfflineFeed(true, refresh: true) } }
         }) {
@@ -2353,7 +2355,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              offlineInteractionBridge: bridge)
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
-        .fullScreenCover(item: $web, onDismiss: {
+        .dyLandscapeFullScreenCover(item: $web, onDismiss: {
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
             reloadAfterLogin()
         }) { t in
@@ -2361,8 +2363,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }
         .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
                                 isHostActive: { !overlayOpen && !showSearch && !showSettings && !showMessages && web == nil }))
-        .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
-        .fullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover(); messagesStartOnMine = false }) {
+        .dyLandscapeSheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .dyLandscapeFullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover(); messagesStartOnMine = false }) {
             // 信息 + 我的融合：点右侧栏「我的」在信息页里原地切换，返回键回到信息（不再跳到另一个全屏页）
             DYMessagesScreen(bridge: bridge, onClose: { showMessages = false },
                              mineContent: AnyView(DYMineScreen(bridge: bridge,
@@ -2411,6 +2413,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
         // 启动查新版本 / 刚升级完显示一次本次更新内容
         .modifier(DDReleaseNotesModifier())
+        .dyLandscapeCoverSignal(hashtagFilterPresented || (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)))
     }
 
     @ViewBuilder
@@ -2425,38 +2428,22 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 .onAppear { topNudge = nudge; topBarWidth = barW }
                 .onChange(of: nudge) { _, n in topNudge = n }
                 .onChange(of: barW) { _, v in withAnimation(.snappy) { topBarWidth = v } }
-                #if DEBUG
                 .onAppear {
+                    wideHostVisible = true
                     guard landscapeSession?.freezeWide != true else { return }
                     feed.screenWide = wide
                 }
-                #else
-                .onAppear { feed.screenWide = wide }
-                #endif
                 .onChange(of: wide) { _, w in
-                    #if DEBUG
-                    guard landscapeSession?.freezeWide != true else { return }
-                    let freezeToken = landscapeSession?.freezeToken
-                    #endif
-                    // 转屏过程中尺寸会抖几下，稳定 0.4 秒再重排
-                    let token = UUID(); wideToken = token
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        #if DEBUG
-                        guard landscapeSession?.freezeWide != true, landscapeSession?.freezeToken == freezeToken else { return }
-                        #endif
-                        guard wideToken == token, feed.screenWide != w else { return }
-                        #if DEBUG
-                        if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: w, session: landscapeSession) }
-                        #endif
-                        feed.screenWide = w
-                        remixUpcoming()
-                    }
+                    scheduleWideUpdate(w, session: landscapeSession, wideToken: $wideToken, visible: $wideHostVisible)
                 }
-                #if DEBUG
-                .onReceive(DYLandscapeTrace.feedThawed) { note in
-                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide, wideToken: $wideToken)
+                .onReceive(DYLandscapeSession.feedThawed) { note in
+                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide,
+                                           wideToken: $wideToken, visible: $wideHostVisible)
                 }
-                #endif
+                .onDisappear {
+                    wideHostVisible = false
+                    wideToken = UUID()
+                }
         }
     }
 
@@ -2591,13 +2578,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             if tab == .live { selectTab(.recommend) }
         }
         .onChange(of: tab) { _, t in if t != .live { liveFromFeed = false } }
-        .fullScreenCover(isPresented: $showMine, onDismiss: { DDPlayback.shared.releaseCover() }) {
+        .dyLandscapeFullScreenCover(isPresented: $showMine, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYMineScreen(bridge: bridge,
                          onLogin: { reloadAfterLogin() },
                          onAuthor: { a in authorTarget = a.author })
                 .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
-        .sheet(item: $authorTarget) { a in
+        .dyLandscapeSheet(item: $authorTarget) { a in
             NavigationStack {
                 DYAuthorScreen(bridge: bridge, author: a, onWeb: { u in web = DYWebTarget(url: u) })
             }
@@ -3456,9 +3443,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @AppStorage("douyin_playback_rate_v1") private var playbackRate = 1.0
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
-    #if DEBUG
+    @State private var wideHostVisible = false
     @Environment(\.dyLandscapeSession) private var landscapeSession
-    #endif
+    @State private var liveControlsVisible: Bool?
     @State private var topChrome = CGRect.zero
     /// Duo 横置（合屏外屏或完全展开内屏；半折不算）。
     @State private var duoLandscape = false
@@ -3727,7 +3714,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
         }
         .environment(\.dyOpenSettings, { showSettings = true })
-        .sheet(isPresented: $showSettings, onDismiss: {
+        .dyLandscapeSheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
             if feed.offlinePlayback { Task { await updateOfflineFeed(true, refresh: true) } }
         }) {
@@ -3736,7 +3723,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                              offlineInteractionBridge: bridge)
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
-        .fullScreenCover(item: $web, onDismiss: {
+        .dyLandscapeFullScreenCover(item: $web, onDismiss: {
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
             reloadAfterLogin()
         }) { t in
@@ -3744,7 +3731,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         }
         .modifier(DYAIHostLogin(host: aiHost, showComments: $showComments, showAppLogin: $showAppLogin,
                                 isHostActive: { mainTab == .home && !overlayOpen && !showSearch && !showSettings && web == nil }))
-        .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
+        .dyLandscapeSheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
         .onChange(of: bridge.followSession) { _, _ in
             followList.resetModel()
@@ -3775,6 +3762,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
         // 启动查新版本 / 刚升级完显示一次本次更新内容
         .modifier(DDReleaseNotesModifier())
+        .dyLandscapeCoverSignal(hashtagFilterPresented || authorWorkOpen ||
+                                (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)))
     }
 
     private var systemTabs: some View {
@@ -3823,7 +3812,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         // a previously expanded tab picker over the video rail.
                         .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
                         .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
-                                                     usesHorizontalStatus: horizontalCommentStatus))
+                                                     usesHorizontalStatus: horizontalCommentStatus,
+                                                     liveControlsVisible: tab == .live ? liveControlsVisible : nil))
                 }
                 .tint(nil)
             }
@@ -3849,7 +3839,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .tint(theme.accent.color(for: scheme))
         .toolbarColorScheme(mainTab == .home ? .dark : nil, for: .tabBar)
         // The tab container owns the system status bar when the toolbar axis changes.
-        .dyCommentStatusVisibility(hidden: mainTab == .home && hidesCommentStatus)
+        .onPreferenceChange(DYLiveSystemBarsKey.self) { liveControlsVisible = $0 }
+        .dyFeedSystemBars(hidesCommentStatus: mainTab == .home && hidesCommentStatus,
+                          liveControlsVisible: mainTab == .home && tab == .live ? liveControlsVisible : nil)
         .overlay {
             if !hidesVideoChrome, !cleanScreen, let openAIAction {
                 DYAIBubbleOverlay(anchors: aiBubbleAnchors, onOpenAI: openAIAction)
@@ -3874,14 +3866,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         GeometryReader { geo in
             let wide = DYFeedOrientation.playAreaIsWide(geo)
             flatArrangement(geo)
-                #if DEBUG
                 .onAppear {
+                    wideHostVisible = true
                     guard landscapeSession?.freezeWide != true else { return }
                     feed.screenWide = wide
                 }
-                #else
-                .onAppear { feed.screenWide = wide }
-                #endif
                 .onChange(of: geo.safeAreaInsets, initial: true) { _, value in
                     insets = value
                     if !showComments { compactHeaderInsets = value }
@@ -3905,29 +3894,16 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     DYDuoMetrics.isDuoHardware && !DYDuoMetrics.foldIsActive(proxy) && proxy.size.width > proxy.size.height
                 } action: { duoLandscape = $0 }
                 .onChange(of: wide) { _, w in
-                    #if DEBUG
-                    guard landscapeSession?.freezeWide != true else { return }
-                    let freezeToken = landscapeSession?.freezeToken
-                    #endif
-                    // 转屏过程中尺寸会抖几下，稳定 0.4 秒再重排
-                    let token = UUID(); wideToken = token
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        #if DEBUG
-                        guard landscapeSession?.freezeWide != true, landscapeSession?.freezeToken == freezeToken else { return }
-                        #endif
-                        guard wideToken == token, feed.screenWide != w else { return }
-                        #if DEBUG
-                        if DYLandscapeTrace.isEnabled { traceLandscapeFeedRemix(wide: w, session: landscapeSession) }
-                        #endif
-                        feed.screenWide = w
-                        remixUpcoming()
-                    }
+                    scheduleWideUpdate(w, session: landscapeSession, wideToken: $wideToken, visible: $wideHostVisible)
                 }
-                #if DEBUG
-                .onReceive(DYLandscapeTrace.feedThawed) { note in
-                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide, wideToken: $wideToken)
+                .onReceive(DYLandscapeSession.feedThawed) { note in
+                    reconcileWideAfterThaw(note, session: landscapeSession, wide: wide,
+                                           wideToken: $wideToken, visible: $wideHostVisible)
                 }
-                #endif
+                .onDisappear {
+                    wideHostVisible = false
+                    wideToken = UUID()
+                }
         }
         .environment(\.dyExpandedCaptionID, captionItem == nil ? nil : commentAweme?.id)
         .environment(\.dyExpandVideoCaption, { item in
@@ -4218,6 +4194,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         case .live:
             DYLiveFeed(bridge: bridge, model: live, onWeb: { u in web = DYWebTarget(url: u) },
                        active: audible && web == nil && !overlayOpen,
+                       landscapeSelected: interactive && mainTab == .home,
                        topChrome: topChrome, screenInsets: insets,
                        onChannelDrag: interactive ? { dx, width in applyChannelDrag(translation: dx, width: width) } : nil,
                        onChannelDragEnd: interactive ? { dx, predicted, width, cancelled in
