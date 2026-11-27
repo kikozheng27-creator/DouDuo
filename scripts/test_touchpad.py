@@ -44,7 +44,7 @@ check("if live, padLayout { padTimer?.cancel(); padShown = true }" in stage, "�
 check(feed.count("onLiveTap: tab == .recommend ? current?.live.map { l in { enterFeedLive(l.room) } } : nil") == 2, "两个推荐界面都接直播间")
 # 直播间下半屏不能是空 Group；右侧液态玻璃菜单
 check("padShown = on" in stage and "if on { armPad() }" not in stage, "进半折叠直接是触控板，点了才出评论")
-j = stage.index("} else if let cur = aweme {")
+j = stage.index("} else if !isLive, let cur = aweme, cur.live == nil {")  # 个人层 AI 抖音：直播卡不走评论面板，条件多两项
 check("} else {\n" in stage[j:j+1400] and "Color.black" in stage[j:j+1400], "直播间下半屏有底，触控板挂得上")
 check("overlayPreferenceValue(DYTouchpadActionsKey.self" in stage and "if padActive, aweme != nil, let actions" in stage, "触控板右侧显示菜单栏（直播间不显示）")
 check(feed.count("preference(key: DYTouchpadActionsKey.self") == 2, "两种视频页都交出按钮栏")
