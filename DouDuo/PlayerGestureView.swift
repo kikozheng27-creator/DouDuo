@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - UIKit 手势宿主：Pan 起手定方向（短视频横向导航/影库横向快进，竖向漏给 ScrollView）+ 单击/双击/长按
 // 纯 SwiftUI 的 .gesture/.simultaneousGesture 会吞掉整段手势序列导致竖滑分页失效；
@@ -41,6 +42,10 @@ struct PlayerGestureView: UIViewRepresentable {
     var onPinchEnded: (CGFloat) -> Void = { _ in }
     /// 取消或失败只收回临时缩放，不改铺满偏好。
     var onPinchCancelled: () -> Void = {}
+
+    /// The fullscreen pair owns touches for both zoom and pan, even when the distance is unchanged.
+    var onFullscreenTransform: ((UIGestureRecognizer.State, CGFloat, CGPoint) -> Void)? = nil
+    var onFullscreenTransformClaimed: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -84,17 +89,25 @@ struct PlayerGestureView: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: c, action: #selector(Coordinator.handlePinch(_:)))
         pinch.delegate = c
         c.pinch = pinch
+
+        let transform = FullscreenTransformRecognizer(target: c, action: #selector(Coordinator.handleFullscreenTransform(_:)))
+        transform.claim = { [weak c] in c?.claimFullscreenTransform() }
+        transform.release = { [weak c] in c?.releaseFullscreenTransform() }
+        c.fullscreenTransform = transform
+        v.addGestureRecognizer(transform)
         v.addGestureRecognizer(pinch)
         v.addGestureRecognizer(single)
         v.addGestureRecognizer(double)
         v.addGestureRecognizer(long)
         v.addGestureRecognizer(pan)
         v.addGestureRecognizer(edge)
+        c.updateFullscreenTransformMode()
         return v
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.parent = self   // 刷新闭包，回调读到最新 @State
+        context.coordinator.updateFullscreenTransformMode()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -104,6 +117,8 @@ struct PlayerGestureView: UIViewRepresentable {
         weak var edge: UIScreenEdgePanGestureRecognizer?
         weak var long: UILongPressGestureRecognizer?
         weak var pinch: UIPinchGestureRecognizer?
+        weak var fullscreenTransform: FullscreenTransformRecognizer?
+        private var ownsFullscreenTransform = false
         private var bandSeek = false
         private var pressStartY: CGFloat = 0
         private var pressLocked = false
@@ -115,16 +130,19 @@ struct PlayerGestureView: UIViewRepresentable {
 
         @objc func handleSingle(_ g: UITapGestureRecognizer) {
             // UIKit may deliver a tap when a recognized hold ends.
-            if longActive || Date().timeIntervalSince(lastLongEnd) < 0.8 { return }
+            if ownsFullscreenTransform || longActive || Date().timeIntervalSince(lastLongEnd) < 0.8 { return }
             parent.onSingleTap()
         }
 
         @objc func handleDouble(_ g: UITapGestureRecognizer) {
-            guard let v = view else { return }
+            guard !ownsFullscreenTransform, let v = view else { return }
             parent.onDoubleTap(g.location(in: v).x, v.bounds.width)
         }
 
         @objc func handleLong(_ g: UILongPressGestureRecognizer) {
+            guard !ownsFullscreenTransform else { return }
+            if parent.onFullscreenTransform != nil, g.numberOfTouches > 1,
+               g.state == .began || g.state == .changed { return }
             switch g.state {
             case .began:
                 // Only a recognized hold may turn into the lock/unlock drag.
@@ -158,15 +176,48 @@ struct PlayerGestureView: UIViewRepresentable {
                     if dy > 0 { parent.onLongPressLock() } else { parent.onLongPressUnlock() }
                 }
             case .ended, .cancelled, .failed:
-                g.allowableMovement = 12
-                frozenScroll?.panGestureRecognizer.isEnabled = true; frozenScroll = nil
-                pressLocked = false
-                if longActive { lastLongEnd = Date() }
-                longActive = false
-                if !pressOpensMenu { parent.onLongPress(false) }
-                pressOpensMenu = false
+                finishLongPress(g)
             default: break
             }
+        }
+
+        private func finishLongPress(_ gesture: UILongPressGestureRecognizer, notify: Bool = true) {
+            gesture.allowableMovement = 12
+            frozenScroll?.panGestureRecognizer.isEnabled = true
+            frozenScroll = nil
+            pressLocked = false
+            if longActive { lastLongEnd = Date() }
+            longActive = false
+            if notify && !pressOpensMenu { parent.onLongPress(false) }
+            pressOpensMenu = false
+        }
+
+        func updateFullscreenTransformMode() {
+            let enabled = parent.onFullscreenTransform != nil
+            if let pinch, pinch.isEnabled == enabled { pinch.isEnabled = !enabled }
+            if let fullscreenTransform, fullscreenTransform.isEnabled != enabled { fullscreenTransform.isEnabled = enabled }
+        }
+
+        func claimFullscreenTransform() {
+            guard !ownsFullscreenTransform else { return }
+            ownsFullscreenTransform = true
+            if let long, longActive { finishLongPress(long, notify: false) }
+            long?.isEnabled = false
+            pan?.isEnabled = false
+            bandSeek = false
+            parent.onFullscreenTransformClaimed()
+        }
+
+        func releaseFullscreenTransform() {
+            guard ownsFullscreenTransform else { return }
+            ownsFullscreenTransform = false
+            long?.isEnabled = true
+            pan?.isEnabled = true
+        }
+
+        @objc func handleFullscreenTransform(_ gesture: FullscreenTransformRecognizer) {
+            guard ownsFullscreenTransform else { return }
+            parent.onFullscreenTransform?(gesture.state, gesture.magnification, gesture.centroid)
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
@@ -217,7 +268,7 @@ struct PlayerGestureView: UIViewRepresentable {
         }
 
         @objc func handlePan(_ g: UIPanGestureRecognizer) {
-            guard let v = view else { return }
+            guard !ownsFullscreenTransform, let v = view else { return }
             if bandSeek {
                 switch g.state {
                 case .began, .changed:
@@ -269,6 +320,7 @@ struct PlayerGestureView: UIViewRepresentable {
         // 否则都判为快进，避免快进时带点下滑分量被误识别成切视频。
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+            guard !ownsFullscreenTransform else { return false }
             if g is UIPinchGestureRecognizer { return true }
             if let pinch, pinch.state == .began || pinch.state == .changed { return false }
             if g === long {
@@ -314,13 +366,76 @@ struct PlayerGestureView: UIViewRepresentable {
         // 手势互斥：Pan 已激活（横向快进）→ 独占，不允许 ScrollView 同时响应
         // Pan 被拒绝（竖向）→ 返回 true 让 ScrollView 接管分页
         func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            if g is UIPinchGestureRecognizer || other is UIPinchGestureRecognizer { return false }
+            if g is UIPinchGestureRecognizer || other is UIPinchGestureRecognizer || other === fullscreenTransform { return false }
             if let pg = pan, pg.state == .began || pg.state == .changed {
                 return false   // 横向导航/拖进度，独占
             }
             return true        // Pan 还没开始或已结束，让 ScrollView 自由分页
         }
     }
+
+    final class FullscreenTransformRecognizer: UIGestureRecognizer {
+        var claim: (() -> Void)?
+        var release: (() -> Void)?
+        private var touchesInSequence: Set<UITouch> = []
+        private var pair: [UITouch] = []
+        private var startingDistance: CGFloat = 1
+        private(set) var magnification: CGFloat = 1
+        private(set) var centroid: CGPoint = .zero
+
+        override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // A one-finger hold can already be active when the second finger lands.
+            if preventingGestureRecognizer.view === view { return false }
+            return super.canBePrevented(by: preventingGestureRecognizer)
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            touchesInSequence.formUnion(touches)
+            guard state == .possible, touchesInSequence.count >= 2 else { return }
+            pair = Array(touchesInSequence.prefix(2))
+            startingDistance = max(1, samplePair())
+            claim?()
+            state = .began
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            guard state == .began || state == .changed, pair.allSatisfy(touchesInSequence.contains) else { return }
+            magnification = samplePair() / startingDistance
+            state = .changed
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            if !pair.isEmpty, pair.allSatisfy(touchesInSequence.contains) {
+                magnification = samplePair() / startingDistance
+            }
+            touchesInSequence.subtract(touches)
+            // Do not let the remaining finger start another hold in this gesture.
+            guard touchesInSequence.isEmpty else { return }
+            state = state == .possible ? .failed : .ended
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            state = state == .possible ? .failed : .cancelled
+        }
+
+        override func reset() {
+            if !pair.isEmpty { release?() }
+            super.reset()
+            touchesInSequence.removeAll(keepingCapacity: true)
+            pair.removeAll(keepingCapacity: true)
+            startingDistance = 1
+            magnification = 1
+            centroid = .zero
+        }
+
+        private func samplePair() -> CGFloat {
+            let a = pair[0].location(in: view)
+            let b = pair[1].location(in: view)
+            centroid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+            return hypot(b.x - a.x, b.y - a.y)
+        }
+    }
+
 }
 
 #if DEBUG

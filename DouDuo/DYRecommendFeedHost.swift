@@ -17,6 +17,51 @@ struct DYOfflinePlaybackContext {
     }
 }
 
+@MainActor
+final class DYRecommendationAdvance {
+    let owner: DYLandscapeRegistration.Owner
+    let generation: Int?
+    let hostRevision: Int
+    private var cancelledAtEntry: Int?
+
+    init(owner: DYLandscapeRegistration.Owner, generation: Int?, hostRevision: Int) {
+        self.owner = owner
+        self.generation = generation
+        self.hostRevision = hostRevision
+    }
+
+    func cancelForFullscreen(owner: DYLandscapeRegistration.Owner, generation: Int) {
+        guard self.owner == owner else { return }
+        cancelledAtEntry = generation
+    }
+
+    func wasCancelledForFullscreen(owner: DYLandscapeRegistration.Owner, generation: Int) -> Bool {
+        self.owner == owner && cancelledAtEntry == generation
+    }
+}
+
+@MainActor @Observable
+final class DYShortLandscapeHostState {
+    let token = UUID()
+    private(set) var attachment = 0
+    var visible = false
+    var registeredOwner: DYLandscapeRegistration.Owner?
+    var revision = 0
+    var settleTask: Task<Void, Never>?
+    var pendingAdvance: DYRecommendationAdvance?
+    var pendingShare: DYShortLandscapeShareIntent?
+    var presentedShare: DYAweme?
+
+    func detach() {
+        visible = false
+        attachment += 1
+        revision += 1
+        pendingAdvance = nil
+        settleTask?.cancel()
+        settleTask = nil
+    }
+}
+
 /// 推荐流的共用操作（默认 / 简洁 / 极简 / 经典四种界面同一份）。
 ///
 /// 维护规矩：推荐流「数据怎么动」只写在这里——刷新、连播、不感兴趣、话题屏蔽、存档会话、上报观看、
@@ -39,10 +84,204 @@ protocol DYRecommendFeedHost: View {
     var showComments: Bool { get nonmutating set }
     var noticeUnread: Int { get nonmutating set }
     var searchSession: DYSearchSession? { get nonmutating set }
+    var landscapeSession: DYLandscapeSession? { get }
+    var shortLandscape: DYShortLandscapeHostState { get }
+    var shortHostSelected: Bool { get }
+    var shortPresenterBusy: Bool { get }
+    var shortVideoInteractive: Bool { get }
+    var shortCleanScreen: Bool { get }
+    var shortCommentsOpen: Bool { get }
+    var shortScenePhase: ScenePhase { get }
 }
 
 @MainActor
 extension DYRecommendFeedHost {
+    var shortPagingLocked: Bool {
+        landscapeSession?.isShortPagingLocked(for: shortLandscape.token) == true
+    }
+
+    private var shortContext: DYShortLandscapeContext {
+        let item = current
+        return DYShortLandscapeContext(itemID: item?.id, active: shortLandscape.visible && shortHostSelected,
+                                       covered: shortPresenterBusy, interactive: shortVideoInteractive,
+                                       hasImages: item?.images.isEmpty == false, isLive: item?.live != nil,
+                                       videoSize: .init(width: item?.width ?? 0, height: item?.height ?? 0),
+                                       cleanScreen: shortCleanScreen, commentsOpen: shortCommentsOpen)
+    }
+
+    private var shortShareStatus: DYShortLandscapeShareIntent.Status? {
+        guard let intent = shortLandscape.pendingShare else { return nil }
+        guard let landscapeSession else { return .invalid }
+        let owner = shortContext.canEnter ? shortOwner(id: currentID) : nil
+        let sceneActive = shortScenePhase == .active
+        let status = landscapeSession.shareStatus(intent, currentOwner: owner)
+        return status == .ready && !sceneActive ? .waiting : status
+    }
+
+    private func shortOwner(id: String?) -> DYLandscapeRegistration.Owner {
+        .init(token: shortLandscape.token, id: id, kind: .shortVideo)
+    }
+
+    func shortLandscapeActions(for id: String) -> DYShortLandscapeActions {
+        let owner = shortOwner(id: id)
+        return DYShortLandscapeActions(owner: owner, enter: {
+            guard let landscapeSession, shortOwner(id: currentID) == owner, shortContext.canEnter,
+                  shortLandscape.presentedShare == nil else { return }
+            #if DEBUG
+            DYLandscapeTrace.startShortRotation(entering: true, in: landscapeSession)
+            #endif
+            syncShortContext()
+            DYOrientationController.shared.enterShort(owner, in: landscapeSession) {
+                invalidateShortShare()
+                shortLandscape.revision += 1
+                shortLandscape.pendingAdvance?.cancelForFullscreen(owner: owner, generation: landscapeSession.shortEntryGeneration)
+                shortLandscape.pendingAdvance = nil
+                shortLandscape.settleTask?.cancel()
+                shortLandscape.settleTask = nil
+                scrollEndTask?.cancel()
+                scrollEndTask = nil
+                userScrolling = false
+                DYPagingSpeedHost.lockForShortEntry(hostToken: owner.token, anchorID: id)
+            }
+        }, share: {
+            guard let landscapeSession, shortOwner(id: currentID) == owner, shortContext.canEnter,
+                  shortLandscape.presentedShare == nil else { return }
+            DYOrientationController.shared.exitShortForShare(owner, in: landscapeSession) { intent in
+                invalidateShortShare()
+                shortLandscape.pendingShare = intent
+            }
+        }, pendingAdvance: {
+            guard currentID == id, shortLandscape.visible, shortHostSelected else { return nil }
+            return pendingAdvance(for: id)
+        })
+    }
+
+    func syncShortContext() {
+        guard let landscapeSession else { return }
+        let context = shortContext
+        let controller = DYOrientationController.shared
+        let previous = shortLandscape.registeredOwner
+        let owner = shortOwner(id: context.itemID)
+        if !context.active {
+            if let previous {
+                shortLandscape.registeredOwner = nil
+                shortLandscape.pendingAdvance = nil
+                shortLandscape.revision += 1
+                invalidateShortShare()
+                controller.clear(previous, in: landscapeSession)
+            }
+            return
+        }
+        let snapshot = DYLandscapeRegistration.Snapshot.shortVideo(context)
+        if let previous {
+            if previous != owner {
+                shortLandscape.pendingAdvance = nil
+                invalidateShortShare()
+                shortLandscape.revision += 1
+            }
+            shortLandscape.registeredOwner = owner
+            controller.update(snapshot, replacing: previous, in: landscapeSession)
+        } else {
+            shortLandscape.registeredOwner = owner
+            shortLandscape.revision += 1
+            controller.register(snapshot, token: owner.token, in: landscapeSession)
+        }
+    }
+
+    private func invalidateShortShare() {
+        guard let intent = shortLandscape.pendingShare else { return }
+        shortLandscape.pendingShare = nil
+        landscapeSession?.clearShortShare(intent)
+    }
+
+    private func resolveShortShare() {
+        switch shortShareStatus {
+        case .ready:
+            let item = current
+            invalidateShortShare()
+            shortLandscape.presentedShare = item
+        case .invalid:
+            invalidateShortShare()
+        case .waiting, nil:
+            break
+        }
+    }
+
+    func withShortLandscape<Content: View>(_ content: Content, usesClassicPanel: Bool = false) -> some View {
+        let presentedShare = Binding(get: { shortLandscape.presentedShare }, set: { shortLandscape.presentedShare = $0 })
+        return Group {
+            if usesClassicPanel {
+                content.dyBottomSheet(isPresented: Binding(get: { presentedShare.wrappedValue != nil }, set: {
+                    if !$0 { presentedShare.wrappedValue = nil }
+                }), kind: .share) {
+                    if let item = presentedShare.wrappedValue {
+                        DYForwardScreen(item: item, onlineActionsAllowed: offlinePlaybackContext(for: item).onlineActionsAllowed)
+                    }
+                }
+            } else {
+                content.dyLandscapeFullScreenCover(item: presentedShare) { item in
+                    DYForwardScreen(item: item).presentationBackground(.clear)
+                }
+            }
+        }
+        .onAppear {
+            shortLandscape.visible = true
+            syncShortContext()
+        }
+        .onChange(of: shortContext) { syncShortContext() }
+        .onChange(of: landscapeSession?.allowsShortEntry) { syncShortContext() }
+        .onChange(of: shortShareStatus) { resolveShortShare() }
+        .onDisappear {
+            shortLandscape.detach()
+            syncShortContext()
+            invalidateShortShare()
+        }
+    }
+
+    var hidesShortChrome: Bool {
+        shortHostSelected && landscapeSession?.shortChromeOwner?.token == shortLandscape.token
+    }
+
+    func landscapeControlsVisibility(_ preferences: [DYLandscapeRegistration.Owner: Bool]) -> Bool? {
+        if let owner = landscapeSession?.shortChromeOwner, shortHostSelected, owner == shortOwner(id: currentID) {
+            return preferences[owner]
+        }
+        if tab == .live, let owner = landscapeSession?.fullscreenOwner, owner.kind == .live {
+            return preferences[owner]
+        }
+        return nil
+    }
+
+    private var canAdvanceRecommendation: Bool {
+        shortLandscape.visible && shortHostSelected && !shortPagingLocked
+    }
+
+    func waitForShortLandscapeExit() async -> Bool {
+        guard let landscapeSession, let owner = landscapeSession.shortPagingOwner,
+              owner.token == shortLandscape.token else { return !Task.isCancelled }
+        let attachment = shortLandscape.attachment
+        let generation = landscapeSession.shortEntryGeneration
+        invalidateShortShare()
+        DYOrientationController.shared.exitShort(owner, in: landscapeSession)
+        let outcome = await landscapeSession.waitForShortPagingUnlock(owner: owner, generation: generation)
+        return outcome == .portrait && !Task.isCancelled && shortLandscape.attachment == attachment &&
+            landscapeSession.shortEntryGeneration == generation && !shortPagingLocked
+    }
+
+    func syncRecommendationScroll(to id: String?) {
+        shortLandscape.settleTask?.cancel()
+        shortLandscape.settleTask = nil
+        guard !shortPagingLocked else { return }
+        let wait = DYPagingDelegate.settleEndsAt - CACurrentMediaTime()
+        guard wait > 0 else { scrollID = id; return }
+        let generation = landscapeSession?.shortEntryGeneration
+        shortLandscape.settleTask = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(wait + 0.02)) } catch { return }
+            guard !shortPagingLocked, landscapeSession?.shortEntryGeneration == generation, currentID == id else { return }
+            scrollID = id
+        }
+    }
+
     /// 用户点了频道（关注 / 推荐 / 直播）。四种界面的频道入口都走这里：
     /// 默认的顶栏、简洁 / 极简的模块菜单、经典的顶部频道栏。
     /// 点**已选中的「推荐」= 刷新推荐**；其它情况交给各界面自己的 `switchTab`（经典有跟手切换动画）。
@@ -67,19 +306,44 @@ extension DYRecommendFeedHost {
 
     /// 半折叠触控板上下滑：只翻推荐页（+1 下一条 / -1 上一条），同自动连播的滑动动画
     func pageBy(_ step: Int) {
-        guard tab == .recommend, let i = currentIndex else { return }
+        guard tab == .recommend, canAdvanceRecommendation, let i = currentIndex else { return }
         let j = i + step
         guard feed.items.indices.contains(j) else { return }
         DYLiveModel.log("DDTOUCHPAD page \(step > 0 ? "next" : "prev")")
         advance(from: feed.items[i].id, to: feed.items[j].id)
     }
 
-    /// 自动连播翻页带滑动动画；分页代理没接上时退回直接切
-    func advance(from: String, to: String) {
-        if !DYPagerAdvance.request(from: from, to: to) { withAnimation { currentID = to } }
+    private func pendingAdvance(for id: String) -> DYRecommendationAdvance? {
+        guard let turn = shortLandscape.pendingAdvance, turn.owner == shortOwner(id: id),
+              turn.generation == landscapeSession?.shortEntryGeneration,
+              turn.hostRevision == shortLandscape.revision else { return nil }
+        return turn
+    }
+
+    private func makeAdvance(from id: String) -> DYRecommendationAdvance {
+        DYRecommendationAdvance(owner: shortOwner(id: id), generation: landscapeSession?.shortEntryGeneration,
+                                hostRevision: shortLandscape.revision)
+    }
+
+    /// 自动连播翻页带滑动动画（议题 #21-4）；分页代理没接上时退回直接切
+    @discardableResult
+    func advance(from: String, to: String, pending: DYRecommendationAdvance? = nil) -> Bool {
+        guard canAdvanceRecommendation, currentID == from else { return false }
+        if let existing = pendingAdvance(for: from), existing !== pending { return true }
+        let turn = pending ?? makeAdvance(from: from)
+        shortLandscape.pendingAdvance = turn
+        let animated = DYPagerAdvance.request(from: from, to: to, hostToken: shortLandscape.token) { [shortLandscape] in
+            if shortLandscape.pendingAdvance === turn { shortLandscape.pendingAdvance = nil }
+        }
+        if !animated {
+            shortLandscape.pendingAdvance = nil
+            withAnimation { currentID = to }
+        }
+        return true
     }
 
     func applyHashtagFilter() async {
+        guard await waitForShortLandscapeExit() else { return }
         let previousID = currentID
         currentID = feed.applyHashtagFilter(currentID: currentID)
         if previousID != currentID {
@@ -104,6 +368,13 @@ extension DYRecommendFeedHost {
 
     /// 不感兴趣：立刻从列表拿掉并切到下一条，后台告诉抖音（失败只提示，不把视频塞回来）
     func dislike(_ id: String) {
+        if shortPagingLocked {
+            Task {
+                guard await waitForShortLandscapeExit() else { return }
+                dislike(id)
+            }
+            return
+        }
         guard let i = feed.items.firstIndex(where: { $0.id == id }) else { return }
         let next = i + 1 < feed.items.count ? feed.items[i + 1].id : (i > 0 ? feed.items[i - 1].id : nil)
         scrollEndTask?.cancel(); userScrolling = false
@@ -223,16 +494,18 @@ extension DYRecommendFeedHost {
         if feed.offlinePlayback, !refresh { return }
         let epoch = feed.offlineEpoch
         let local = await DYVideoCache.shared.offlinePlaybackItems()
-        guard !Task.isCancelled, connectivity.isOffline, epoch == feed.offlineEpoch else { return }
+        guard connectivity.isOffline, epoch == feed.offlineEpoch,
+              await waitForShortLandscapeExit(), connectivity.isOffline, epoch == feed.offlineEpoch else { return }
         setOfflineFeed(saved: local.saved, automatic: local.automatic, fallback: false)
     }
 
     private func recommendationPlaybackFailed(_ id: String) async {
         guard tab == .recommend, currentID == id, DDPlayback.shared.appIsActive,
-              !DDPlayback.shared.coverHold, !feed.failedRecommendationIDs.contains(id) else { return }
+              !DDPlayback.shared.coverHold, !feed.failedRecommendationIDs.contains(id),
+              await waitForShortLandscapeExit(), currentID == id, canAdvanceRecommendation else { return }
         if continueOnlineAfterOfflineVideo(id) { return }
         let local = await DYVideoCache.shared.offlinePlaybackItems()
-        guard !Task.isCancelled, tab == .recommend, currentID == id, DDPlayback.shared.appIsActive,
+        guard await waitForShortLandscapeExit(), canAdvanceRecommendation, currentID == id, DDPlayback.shared.appIsActive,
               !DDPlayback.shared.coverHold, feed.failedRecommendationIDs.insert(id).inserted else { return }
         feed.finishedOfflineID = id
         // If a local queue is in use, skip to its next playable video without replaying its earlier entries.
@@ -257,6 +530,7 @@ extension DYRecommendFeedHost {
 
     @discardableResult
     private func setOfflineFeed(saved: [DYAweme], automatic: [DYAweme], fallback: Bool) -> Bool {
+        guard !shortPagingLocked else { return false }
         let previous = currentID
         var ids = Set<String>()
         let videos = feed.allowedRecommendations(fallback ? automatic + saved : saved + automatic)
@@ -303,7 +577,8 @@ extension DYRecommendFeedHost {
         }
         guard let replacement = try? await feed.prepareRefresh(bridge, excludingCurrentItems: false),
               epoch == feed.offlineEpoch, !DYOfflineDownloads.shared.isOffline,
-              feed.offlinePlayback else { return }
+              feed.offlinePlayback, await waitForShortLandscapeExit(),
+              epoch == feed.offlineEpoch, !DYOfflineDownloads.shared.isOffline, feed.offlinePlayback else { return }
         let currentLocalVideo = current.flatMap { item in
             feed.finishedOfflineID != item.id && DYVideoCache.localURL(item.id) != nil ? item : nil
         }
@@ -326,7 +601,7 @@ extension DYRecommendFeedHost {
     }
 
     private func offlineVideoFinished(_ id: String) -> Bool {
-        guard tab == .recommend, currentID == id else { return false }
+        guard !shortPagingLocked, tab == .recommend, currentID == id else { return false }
         if feed.offlinePlayback {
             feed.finishedOfflineID = id
             return false
@@ -335,11 +610,10 @@ extension DYRecommendFeedHost {
     }
 
     private func continueOnlineAfterOfflineVideo(_ id: String) -> Bool {
-        guard !feed.offlinePlayback, feed.onlineContinuationID == id,
+        guard canAdvanceRecommendation, !feed.offlinePlayback, feed.onlineContinuationID == id,
               currentID == id, let index = currentIndex, index + 1 < feed.items.count else { return false }
-        feed.onlineContinuationID = nil
-        advance(from: id, to: feed.items[index + 1].id)
-        return true
+        // reportWatch clears the marker when the page selection actually changes.
+        return advance(from: id, to: feed.items[index + 1].id)
     }
 
     func focusCurrent() {
@@ -411,7 +685,8 @@ extension DYRecommendFeedHost {
 
     /// 自动连播：播完滑到下一条；快到底时先补一页
     func playNext(after id: String) {
-        guard currentID == id, let i = currentIndex else { return }
+        guard canAdvanceRecommendation, currentID == id, pendingAdvance(for: id) == nil,
+              let i = currentIndex else { return }
         if feed.offlinePlayback {
             if let next = nextOfflineRecommendation(after: i) {
                 advance(from: id, to: next.id)
@@ -422,13 +697,31 @@ extension DYRecommendFeedHost {
         } else if i + 1 < feed.items.count {
             advance(from: id, to: feed.items[i + 1].id)
         } else {
+            let pending = makeAdvance(from: id)
+            shortLandscape.pendingAdvance = pending
             Task {
-                await feed.loadMore(bridge)
-                if currentID == id, let j = currentIndex, j + 1 < feed.items.count {
-                    advance(from: id, to: feed.items[j + 1].id)
+                var submitted = false
+                defer {
+                    if !submitted, shortLandscape.pendingAdvance === pending {
+                        shortLandscape.pendingAdvance = nil
+                    }
                 }
+                // A denied rotation can restore a turn while its earlier load is still in flight.
+                while feed.loading && canFinishAdvance(pending, from: id) {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                }
+                guard canFinishAdvance(pending, from: id), let index = currentIndex else { return }
+                if index + 1 >= feed.items.count { await feed.loadMore(bridge) }
+                guard canFinishAdvance(pending, from: id),
+                      let next = currentIndex.map({ $0 + 1 }), feed.items.indices.contains(next) else { return }
+                submitted = advance(from: id, to: feed.items[next].id, pending: pending)
             }
         }
+    }
+
+    private func canFinishAdvance(_ pending: DYRecommendationAdvance, from id: String) -> Bool {
+        !Task.isCancelled && canAdvanceRecommendation && currentID == id && !feed.offlinePlayback &&
+            pendingAdvance(for: id) === pending
     }
 
     func refreshNoticeUnread() async {
@@ -437,6 +730,13 @@ extension DYRecommendFeedHost {
     }
 
     func reloadRecommendationsAfterLogin() {
+        if shortPagingLocked {
+            Task {
+                guard await waitForShortLandscapeExit() else { return }
+                reloadRecommendationsAfterLogin()
+            }
+            return
+        }
         if !feed.offlinePlayback {
             preloader.clear()
             feed.reset()
@@ -473,6 +773,7 @@ extension DYRecommendFeedHost {
             DYLiveModel.log("DDREFRESH failed kept=\(currentID ?? "-")")
             return
         }
+        guard await waitForShortLandscapeExit(), !feed.offlinePlayback else { return }
         showComments = false
         scrollEndTask?.cancel(); userScrolling = false
         preloader.clear()
@@ -488,6 +789,13 @@ extension DYRecommendFeedHost {
 
     /// 当前条之后按新的方向/比例重排；不够就接着拉
     func remixUpcoming() {
+        if shortPagingLocked {
+            Task {
+                guard await waitForShortLandscapeExit() else { return }
+                remixUpcoming()
+            }
+            return
+        }
         guard !feed.offlinePlayback, tab == .recommend || !feed.items.isEmpty else { return }
         let keepAll: Bool
         #if DEBUG
@@ -505,6 +813,7 @@ extension DYRecommendFeedHost {
 
     /// 换条时：上一条看完没有（≥95%，网页版同口径）+ 新一条起播 1.5 秒后上报
     func reportWatch(old: String?, new: String?) {
+        if shortLandscape.pendingAdvance?.owner.id == old { shortLandscape.pendingAdvance = nil }
         if feed.finishedOfflineID == old { feed.finishedOfflineID = nil }
         if feed.onlineContinuationID == old { feed.onlineContinuationID = nil }
         guard !feed.offlinePlayback, let new, let item = feed.items.first(where: { $0.id == new }), item.live == nil else { return }

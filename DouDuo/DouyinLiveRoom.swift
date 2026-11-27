@@ -284,7 +284,7 @@ final class DYLiveModel: ObservableObject {
             roomID: currentID, selected: selected, entered: entered, visible: active && visible && !browsing,
             covered: covered, pipOwnsPlayback: usesAVPlayerSurface,
             ready: ready && playbackError == nil, currentLoad: load, measuredLoad: landscapeSizeLoad,
-            videoSize: vlc.videoSize, liveDialog: liveDialog)
+            videoSize: .init(width: vlc.videoSize.width, height: vlc.videoSize.height), liveDialog: liveDialog)
     }
     @Published var zone: DYLiveZone?
     /// 关注的主播里正在开播的（网页版直播首页顶上那排头像，复用同一个接口）
@@ -3591,12 +3591,12 @@ struct DYLiveFeed: View {
     private var composerKeyboardOverlap: CGFloat { landscapeFullscreen ? landscapeKeyboardOverlap : keyboardOverlap }
 
     @Environment(\.dyLandscapeSession) private var landscapeSession
-    @State private var landscapeToken: UUID?
+    @State private var landscapeOwner: DYLandscapeRegistration.Owner?
     @State private var landscapeHostVisible = false
 
     private var landscapeFullscreen: Bool {
-        guard let landscapeToken else { return false }
-        return landscapeSession?.displaysLiveFullscreen(token: landscapeToken, roomID: model.currentID) == true
+        guard let landscapeOwner, let roomID = model.currentID else { return false }
+        return landscapeSession?.displaysFullscreen(.init(token: landscapeOwner.token, id: roomID, kind: .live)) == true
     }
 
     private var liveLandscapeDialog: DYLiveLandscapeDialog? {
@@ -3613,25 +3613,26 @@ struct DYLiveFeed: View {
         guard let session = landscapeSession else { return }
         let controller = DYOrientationController.shared
         guard landscapeHostVisible, landscapeSelected else {
-            if let token = landscapeToken {
-                landscapeToken = nil
-                controller.clearLive(token: token, in: session)
+            if let landscapeOwner {
+                self.landscapeOwner = nil
+                controller.clear(landscapeOwner, in: session)
             }
             return
         }
-        let snapshot = landscapeContext
-        if let token = landscapeToken {
-            controller.updateLive(snapshot, token: token, in: session)
+        let snapshot = DYLandscapeRegistration.Snapshot.live(landscapeContext)
+        if let landscapeOwner {
+            self.landscapeOwner = snapshot.owner(token: landscapeOwner.token)
+            controller.update(snapshot, replacing: landscapeOwner, in: session)
         } else {
             let token = UUID()
-            landscapeToken = token
-            controller.registerLive(snapshot, token: token, in: session)
+            landscapeOwner = snapshot.owner(token: token)
+            controller.register(snapshot, token: token, in: session)
         }
     }
 
-    private func exitLandscape(token: UUID, roomID: String) {
+    private func exitLandscape(_ owner: DYLandscapeRegistration.Owner) {
         guard let session = landscapeSession else { return }
-        DYOrientationController.shared.exitLiveManually(token: token, roomID: roomID, in: session)
+        DYOrientationController.shared.pressBack(owner, in: session)
     }
 
     var body: some View {
@@ -4454,7 +4455,9 @@ struct DYLiveFeed: View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 0) {
                 ForEach(model.rooms) { room in
-                    let token = landscapeFullscreen && model.currentID == room.id ? landscapeToken : nil
+                    let owner = landscapeFullscreen && model.currentID == room.id ? landscapeOwner.map {
+                        DYLandscapeRegistration.Owner(token: $0.token, id: room.id, kind: .live)
+                    } : nil
                     DYLiveRoomPage(room: room, model: model, isCurrent: model.currentID == room.id,
                                    messages: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.messages : [],
                                    ticker: model.currentID == room.id && chat.loadedRoom == room.webRid ? chat.ticker : nil,
@@ -4469,9 +4472,9 @@ struct DYLiveFeed: View {
                                    showsPreviewFill: classicPreviewChrome,
                                    showsCleanRestore: showsCleanRestore,
                                    landscapeInsets: landscapeInsets,
-                                   exitLandscape: token.map { token in { exitLandscape(token: token, roomID: room.id) } },
+                                   landscapeOwner: owner, exitLandscape: owner.map { owner in { exitLandscape(owner) } },
                                    landscapeInput: { onInteraction in AnyView(commentInput(compact: true, onInteraction: onInteraction)) },
-                                   landscapePiPStatus: token != nil && active && model.entered ? model.manualPiPIndicator : nil,
+                                   landscapePiPStatus: owner != nil && active && model.entered ? model.manualPiPIndicator : nil,
                                    inputFocused: inputFocused || emojiOpen,
                                    changeQuality: {
                                        guard model.currentID == room.id, model.canChangeFailedQuality else { return }
@@ -4832,6 +4835,7 @@ private struct DYLiveRoomPage: View {
     @State private var followBusy = false
     @State private var followMsg: String?
     var landscapeInsets: EdgeInsets
+    var landscapeOwner: DYLandscapeRegistration.Owner?
     var exitLandscape: (() -> Void)?
     var landscapeInput: (_ onInteraction: @escaping () -> Void) -> AnyView
     var landscapePiPStatus: DYLivePiPIndicator?
@@ -4914,8 +4918,8 @@ private struct DYLiveRoomPage: View {
                         .padding(.top, surface.minY)
                 }
                 Group {
-                if fullscreen, let exitLandscape {
-                    DYLiveLandscapeOverlay(model: model, owner: room.owner, messages: messages,
+                if fullscreen, let exitLandscape, let landscapeOwner {
+                    DYLiveLandscapeOverlay(model: model, owner: room.owner, landscapeOwner: landscapeOwner, messages: messages,
                                            safeInsets: landscapeInsets, keyboardOverlap: keyboardOverlap,
                                            input: landscapeInput, inputFocused: inputFocused, pipStatus: landscapePiPStatus,
                                            playbackState: { onInteraction, openQuality in

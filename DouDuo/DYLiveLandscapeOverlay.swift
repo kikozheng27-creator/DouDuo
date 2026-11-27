@@ -1,16 +1,18 @@
 import SwiftUI
 
-struct DYLiveSystemBarsKey: PreferenceKey {
-    static let defaultValue: Bool? = nil
+struct DYLandscapeSystemBarsKey: PreferenceKey {
+    static let defaultValue: [DYLandscapeRegistration.Owner: Bool] = [:]
 
-    static func reduce(value: inout Bool?, nextValue: () -> Bool?) {
-        if let next = nextValue() { value = next }
+    static func reduce(value: inout [DYLandscapeRegistration.Owner: Bool],
+                       nextValue: () -> [DYLandscapeRegistration.Owner: Bool]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
     }
 }
 
 struct DYLiveLandscapeOverlay<PlaybackState: View>: View {
     @ObservedObject var model: DYLiveModel
     let owner: String
+    let landscapeOwner: DYLandscapeRegistration.Owner
     let messages: [DYLiveIMEvent]
     let safeInsets: EdgeInsets
     let keyboardOverlap: CGFloat
@@ -109,7 +111,7 @@ struct DYLiveLandscapeOverlay<PlaybackState: View>: View {
             }
             .clipped()
         }
-        .preference(key: DYLiveSystemBarsKey.self, value: controlsVisible)
+        .preference(key: DYLandscapeSystemBarsKey.self, value: [landscapeOwner: controlsVisible])
         .onChange(of: holdsControls) { noteInteraction() }
         .onChange(of: editing) { _, editing in
             if editing { menuOpen = false }

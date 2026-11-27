@@ -7,6 +7,12 @@ struct DYFeedPager<Page: View>: View {
     @Binding var userScrolling: Bool
     @Binding var scrollEndTask: Task<Void, Never>?
     var pageAxes: Axis.Set = .vertical
+    var landscapeHostToken: UUID? = nil
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    @State private var dragGeneration: Int?
+    private var locked: Bool { landscapeSession?.isShortPagingLocked(for: landscapeHostToken) == true }
+    private var generation: Int { landscapeHostToken == nil ? 0 : landscapeSession?.shortEntryGeneration ?? 0 }
+
     /// 第二个参数 = 这一条是不是当前条，用分页器自己读到的 currentID 算。
     @ViewBuilder let page: (DYAweme, Bool) -> Page
 
@@ -39,7 +45,8 @@ struct DYFeedPager<Page: View>: View {
                     }
                 }
                 .frame(width: geo.size.width, height: h * CGFloat(max(items.count, 1)), alignment: .top)
-                .background(DYPagingSpeedBridge(ids: items.map(\.id), currentID: $currentID, jumpToken: jumpToken))
+                .background(DYPagingSpeedBridge(ids: items.map(\.id), currentID: $currentID, jumpToken: jumpToken,
+                                                 landscapeHostToken: landscapeHostToken))
             }
             .onScrollPhaseChange { _, phase in
                 hideTask?.cancel()
@@ -62,14 +69,18 @@ struct DYFeedPager<Page: View>: View {
         .ignoresSafeArea()
         .simultaneousGesture(DragGesture(minimumDistance: 8)
             .onChanged { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                guard !locked, abs(value.translation.height) > abs(value.translation.width) else { return }
+                if dragGeneration != generation { dragGeneration = generation }
                 scrollEndTask?.cancel()
                 if !userScrolling { userScrolling = true }
             }
             .onEnded { _ in
+                guard !locked, let dragGeneration, generation == dragGeneration else { return }
+                self.dragGeneration = nil
+                // 下拉不再触发刷新（顶部点击/轻扫会误判成刷新）；刷新走「更多 → 刷新推荐」。
                 scrollEndTask = Task {
                     try? await Task.sleep(nanoseconds: 800_000_000)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, !locked, generation == dragGeneration else { return }
                     userScrolling = false
                 }
             })
@@ -90,8 +101,15 @@ struct DYFeedPager<Page: View>: View {
             scheduleShift()
             jumpToken &+= 1
         }
+        .onChange(of: locked) { _, locked in
+            scrollEndTask?.cancel()
+            scrollEndTask = nil
+            dragGeneration = nil
+            userScrolling = false
+            if !locked { jumpToken &+= 1 }
+        }
         .onChange(of: scrollID) { _, id in
-            guard let id, id == currentID else { return }
+            guard !locked, let id, id == currentID else { return }
             jumpToken &+= 1
         }
     }

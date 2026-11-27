@@ -137,21 +137,21 @@ rotation.clear()
 check(rotation.phase == .idle && !rotation.freezeWide && rotation.orientation == nil,
       "portrait completion clears both the session and the freeze")
 
-var unowned = DYLiveLandscapeCoordinator()
-let noLiveRoom = DYLiveLandscapeRegistration()
-check(unowned.observe(.portrait, at: 0, process: true, enforcePortrait: true, live: noLiveRoom) == .none,
+var unowned = DYLandscapeCoordinator()
+let noLiveRoom = DYLandscapeRegistration()
+check(unowned.observe(.portrait, at: 0, process: true, enforcePortrait: true, registration: noLiveRoom) == .none,
       "idle portrait needs no request")
 if case .request(let correction) = unowned.observe(.landscape(.right), at: 1, process: true,
-                                                   enforcePortrait: true, live: noLiveRoom) {
+                                                   enforcePortrait: true, registration: noLiveRoom) {
     check(correction.target == .portrait && unowned.rotation.freezeWide,
           "a late landscape arrival cannot revive ownership and is corrected")
     check(unowned.requestFailed(correction, actual: .landscape(.right), at: 2,
-                                enforcePortrait: true, live: noLiveRoom) == .refreshMask(retryAt: 2.5),
+                                enforcePortrait: true, registration: noLiveRoom) == .refreshMask(retryAt: 2.5),
           "outstanding landscape keeps the portrait mask and schedules the first retry")
-    check(unowned.observe(.portrait, at: 2.25, process: true, enforcePortrait: true, live: noLiveRoom) == .portraitSettled
+    check(unowned.observe(.portrait, at: 2.25, process: true, enforcePortrait: true, registration: noLiveRoom) == .portraitSettled
           && !unowned.rotation.freezeWide, "observed portrait thaws even before the fallback timer")
     check(unowned.requestFailed(correction, actual: .landscape(.right), at: 2.5,
-                                enforcePortrait: true, live: noLiveRoom) == .none,
+                                enforcePortrait: true, registration: noLiveRoom) == .none,
           "a stale result cannot restore a thawed session")
 } else {
     preconditionFailure("expected a portrait request for an unowned landscape window")
@@ -260,14 +260,13 @@ def verify_sources():
     assert "UIApplication.didEnterBackgroundNotification" in lifecycle[1]
     handlers = swift_block(controller, lifecycle[0])
     app_handler = swift_block(handlers, "addObserver(forName: name")
-    assert re.fullmatch(
-        r'\s*\[weak self\]\s+_\s+in\s+MainActor\.assumeIsolated\s*\{'
-        r'\s*self\?\.stopMotion\(reason: "inactive"\)\s*\}\s*',
-        app_handler,
-    ), "app background and resign notifications must stop motion without an early return"
+    assert 'for session in self.registeredSessions' in app_handler
+    assert 'self.shortPresentationBecameInactive(in: session)' in app_handler
+    assert 'self.stopMotion(reason: "inactive")' in app_handler
     scene_handler = swift_block(controller, "addObserver(forName: UIScene.willDeactivateNotification")
-    assert "motionSubscriber?.scene === scene" in scene_handler
-    assert 'self?.stopMotion(reason: "inactive")' in scene_handler
+    assert "registeredSession(for: scene)" in scene_handler
+    assert "self.shortPresentationBecameInactive(in: session)" in scene_handler
+    assert 'if self.motionSubscriber?.scene === scene { self.stopMotion(reason: "inactive") }' in scene_handler
 
     bind = swift_block(controller, "func bind(")
     detach = swift_block(bind, "guard let window, let scene = window.windowScene, scene.activationState != .unattached else")

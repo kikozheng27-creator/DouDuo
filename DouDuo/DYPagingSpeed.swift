@@ -20,27 +20,40 @@ struct DYPagingSpeedBridge: UIViewRepresentable {
     let ids: [String]
     @Binding var currentID: String?
     var jumpToken: Int? = nil
+    var landscapeHostToken: UUID? = nil
+    @Environment(\.dyLandscapeSession) private var landscapeSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 维护者定稿：固定「更快」（0.10s），不提供菜单。系统开了「减少动态效果」时仍走系统分页。
     static let fixedSpeed: DYPagingSpeed = .faster
     func makeUIView(context: Context) -> DYPagingSpeedHost { DYPagingSpeedHost() }
     func updateUIView(_ view: DYPagingSpeedHost, context: Context) {
         let listChanged = view.ids != ids
+        let generation = landscapeHostToken == nil ? 0 : landscapeSession?.shortEntryGeneration ?? 0
+        let changedGeneration = view.landscapeGeneration != generation || view.hostToken != landscapeHostToken
+        view.landscapeGeneration = generation
+        view.registerLandscapeHost(landscapeHostToken)
+        view.turnState = {
+            guard let landscapeHostToken, let landscapeSession else { return (false, 0) }
+            return (landscapeSession.isShortPagingLocked(for: landscapeHostToken), landscapeSession.shortEntryGeneration)
+        }
         view.ids = ids
         view.currentID = currentID
+        if changedGeneration { view.cancelPageTurn() }
+        view.setShortPagingLocked(view.turnState().locked)
         if listChanged { view.listChanged() }
         if let jumpToken, view.jumpToken != jumpToken {
             view.jumpToken = jumpToken
             view.snapToCurrent()
         }
-        view.didSettle = { id in
-            guard ids.contains(id), currentID != id else { return }
+        view.didSettle = { [weak view] id in
+            guard let state = view?.turnState(), !state.locked, state.generation == generation,
+                  ids.contains(id), currentID != id else { return }
             currentID = id
         }
         view.duration = jumpToken != nil ? (reduceMotion ? 0.3 : Self.fixedSpeed.duration) : (reduceMotion ? nil : Self.fixedSpeed.duration)
         view.attachWhenReady()
     }
-    static func dismantleUIView(_ view: DYPagingSpeedHost, coordinator: ()) { view.detach() }
+    static func dismantleUIView(_ view: DYPagingSpeedHost, coordinator: ()) { view.unmount() }
 }
 
 /// 自动连播翻页：播完后像手滑一样把下一条推上来。
@@ -54,7 +67,7 @@ enum DYPagerAdvance {
         delegates.append(WeakDelegate(value: d))
     }
     /// 返回 false = 没有分页代理接手（系统「减少动态效果」等），调用方自己直接切
-    static func request(from: String, to: String) -> Bool {
+    static func request(from: String, to: String, hostToken: UUID? = nil, onCancelled: (() -> Void)? = nil) -> Bool {
         // App 在后台（后台播放 / 锁屏听）时屏幕不刷新，滑动动画靠 CADisplayLink 驱动、一帧都不走，
         // 动画「接手」了却永远停不下来 → 后台自动连播卡在播完的那条。后台直接切，不放动画。
         if UIApplication.shared.applicationState != .active {
@@ -63,7 +76,8 @@ enum DYPagerAdvance {
         }
         delegates.removeAll { $0.value == nil }
         for d in delegates.reversed() {
-            if let d = d.value, d.animateAdvance(from: from, to: to) { return true }
+            if let d = d.value, d.matchesHost(hostToken),
+               d.animateAdvance(from: from, to: to, onCancelled: onCancelled) { return true }
         }
         return false
     }
@@ -74,8 +88,50 @@ final class DYPagingSpeedHost: UIView {
     var ids: [String] = []
     var currentID: String?
     var jumpToken: Int?
+    var hostToken: UUID?
+    var landscapeGeneration = 0
+    var turnState: () -> (locked: Bool, generation: Int) = { (false, 0) }
     var didSettle: (String) -> Void = { _ in }
     private var proxy: DYPagingDelegate?
+    private static let landscapeHosts = NSMapTable<NSUUID, DYPagingSpeedHost>.strongToWeakObjects()
+    private weak var scrollView: UIScrollView?
+    private var scrollEnabledBeforeLock: Bool?
+
+    func registerLandscapeHost(_ token: UUID?) {
+        guard hostToken != token else { return }
+        if let hostToken, Self.landscapeHosts.object(forKey: hostToken as NSUUID) === self {
+            Self.landscapeHosts.removeObject(forKey: hostToken as NSUUID)
+        }
+        hostToken = token
+        if let token { Self.landscapeHosts.setObject(self, forKey: token as NSUUID) }
+    }
+
+    static func lockForShortEntry(hostToken: UUID, anchorID: String) {
+        guard let host = landscapeHosts.object(forKey: hostToken as NSUUID) else { return }
+        host.cancelPageTurn()
+        host.setShortPagingLocked(true)
+        if let scroll = host.scrollView, let index = host.ids.firstIndex(of: anchorID) {
+            DYPagingDelegate.anchor(scroll, at: index)
+        }
+    }
+
+    func setShortPagingLocked(_ locked: Bool) {
+        guard let scroll = scrollView else { return }
+        if locked, scrollEnabledBeforeLock == nil {
+            scrollEnabledBeforeLock = scroll.isScrollEnabled
+            scroll.isScrollEnabled = false
+        } else if !locked, let enabled = scrollEnabledBeforeLock {
+            scrollEnabledBeforeLock = nil
+            scroll.isScrollEnabled = enabled
+        }
+    }
+
+    func unmount() {
+        setShortPagingLocked(false)
+        registerLandscapeHost(nil)
+        detach()
+    }
+
     #if DEBUG
     private var traceIDs: [String: Int] = [:]
 
@@ -111,7 +167,13 @@ final class DYPagingSpeedHost: UIView {
     /// 手指抬起、已知落到哪一页：提前切当前页起播，不等收尾动画
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { detach() } else { attachWhenReady() }
+        if window == nil {
+            setShortPagingLocked(false)
+            scrollView = nil
+            detach()
+        } else {
+            attachWhenReady()
+        }
     }
     func attachWhenReady() {
         DispatchQueue.main.async { [weak self] in self?.attach() }
@@ -121,6 +183,11 @@ final class DYPagingSpeedHost: UIView {
         var ancestor = superview
         while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
         guard let scroll = ancestor as? UIScrollView else { return }
+        if scrollView !== scroll {
+            setShortPagingLocked(false)
+            scrollView = scroll
+        }
+        setShortPagingLocked(turnState().locked)
         if proxy?.scroll !== scroll || (proxy != nil && scroll.delegate !== proxy) { detach() }
         guard let duration else { detach(); return }
         if let proxy { proxy.duration = duration; return }
@@ -130,7 +197,13 @@ final class DYPagingSpeedHost: UIView {
             ids: { [weak self] in self?.ids ?? [] },
             currentID: { [weak self] in self?.currentID },
             didSettle: { [weak self] id in self?.didSettle(id) },
-            willSettle: { [weak self] id in self?.didSettle(id) })
+            willSettle: { [weak self] id in self?.didSettle(id) },
+            matchesHost: { [weak self] token in
+                guard let self, hostToken == token else { return false }
+                // A restored turn must not attach to a bridge still configured for the old generation.
+                return turnState().generation == landscapeGeneration
+            },
+            turnState: { [weak self] in self?.turnState() ?? (true, 0) })
         proxy = next
         scroll.delegate = next
         DYPagerAdvance.register(next)
@@ -146,6 +219,7 @@ final class DYPagingSpeedHost: UIView {
     }
     func snapToCurrent() { proxy?.snapToCurrent() }
     func listChanged() { proxy?.listChanged() }
+    func cancelPageTurn() { proxy?.cancelPageTurn() }
     func detach() { proxy?.detach(); proxy = nil }
 }
 
@@ -217,7 +291,15 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     private let currentID: () -> String?
     private let didSettle: (String) -> Void
     private let willSettle: (String) -> Void
+    let matchesHost: (UUID?) -> Bool
+    private let turnState: () -> (locked: Bool, generation: Int)
+    private var turnGeneration: Int?
+    private var canFinishTurn: Bool {
+        let state = turnState()
+        return !state.locked && turnGeneration == state.generation
+    }
     private var targetID: String?
+    private var advanceCancelled: (() -> Void)?
     /// 这次拖动以哪一页为起点。快速连刷时上一次收尾动画还没停住就被新的拖动打断，
     /// currentID 还没切（停稳才切），仍是上一次起拖的那一条；按它算，列表已经快到下一条了，
     /// 这次快甩只会被判成「去下一条」= 落回上一次就要去的那一页，看起来像跟手上去又弹回。必须以上一次正要去的那一页为起点。
@@ -251,7 +333,11 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
 
     init(scroll: UIScrollView, duration: TimeInterval, ids: @escaping () -> [String],
          currentID: @escaping () -> String?, didSettle: @escaping (String) -> Void,
-         willSettle: @escaping (String) -> Void) {
+         willSettle: @escaping (String) -> Void,
+         matchesHost: @escaping (UUID?) -> Bool,
+         turnState: @escaping () -> (locked: Bool, generation: Int)) {
+        self.matchesHost = matchesHost
+        self.turnState = turnState
         self.ids = ids; self.currentID = currentID; self.didSettle = didSettle; self.willSettle = willSettle
         self.scroll = scroll; self.original = scroll.delegate; self.duration = duration
         self.size = scroll.bounds.size
@@ -275,6 +361,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         original?.scrollViewDidScroll?(scrollView)
+        if turnState().locked { return }
         if scrollView.isDragging, link == nil { recordSample(scrollView) }
         guard link != nil, !writing, let e = expected, abs(scrollView.contentOffset.y - e.y) > 0.5 else { return }
         writing = true
@@ -284,6 +371,9 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        let state = turnState()
+        guard !state.locked else { return }
+        turnGeneration = state.generation
         // 先记住被打断的收尾要去哪一页，再停动画
         dragBaseID = targetID ?? currentID()
         stop()
@@ -301,6 +391,10 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
                                    targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         original?.scrollViewWillEndDragging?(scrollView, withVelocity: velocity,
                                             targetContentOffset: targetContentOffset)
+        guard canFinishTurn else {
+            targetContentOffset.pointee = scrollView.contentOffset
+            return
+        }
         guard scrollView.isPagingEnabled, scrollView.bounds.height > 0,
               targetContentOffset.pointee.y.isFinite else { return }
         let items = ids()
@@ -347,7 +441,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         original?.scrollViewDidEndDragging?(scrollView, willDecelerate: decelerate)
-        guard target != nil else { return }
+        guard canFinishTurn, target != nil else { return }
         start = scrollView.contentOffset; startTime = CACurrentMediaTime()
         expected = start; jumpFixes = 0; earlyFired = false; prestarted = false
         // 剩余距离越长越久（0.22–0.32s），不再固定 0.10s 一闪而过
@@ -377,6 +471,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         }
     }
     func tick(_ displayLink: CADisplayLink) {
+        guard canFinishTurn else { cancelPageTurn(); return }
         guard let scroll, let capturedTarget = target, let targetID,
               let index = ids().firstIndex(of: targetID), scroll.delegate === self,
               !scroll.isDragging, scroll.window != nil else {
@@ -408,6 +503,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         writing = false
         if fraction >= 1 {
             if jumpFixes > 0 { DYLiveModel.log("DDJUMPFIX 收尾期间拦下外部跳位 \(jumpFixes) 次") }
+            advanceCancelled = nil
             stop()
             // SwiftUI may suppress its final scrollPosition write when there is no native deceleration.
             #if DEBUG
@@ -422,10 +518,13 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     /// 自动连播：从当前页滑到下一页（跟手滑收尾同一套 tick，结束时 didSettle 起播）。
     /// 只在这个分页器的当前条就是播完的那条、且不在拖动/收尾中时接手。
     @MainActor
-    func animateAdvance(from: String, to: String) -> Bool {
-        guard let scroll, scroll.delegate === self, scroll.window != nil, !scroll.isDragging,
+    func animateAdvance(from: String, to: String, onCancelled: (() -> Void)?) -> Bool {
+        let state = turnState()
+        guard !state.locked, let scroll, scroll.delegate === self, scroll.window != nil, !scroll.isDragging,
               link == nil, currentID() == from, let index = ids().firstIndex(of: to) else { return false }
         let y = CGFloat(index) * scroll.bounds.height - scroll.adjustedContentInset.top
+        turnGeneration = state.generation
+        advanceCancelled = onCancelled
         targetID = to
         target = CGPoint(x: scroll.contentOffset.x, y: y)
         start = scroll.contentOffset; startTime = CACurrentMediaTime()
@@ -448,6 +547,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         reconcileAfterLayout()
     }
     func reconcileAfterLayout() {
+        let scheduled = turnState()
         // 只有本分页器自己的收尾被打断才算回弹（别的分页器——关注页 / 离线库——布局变化不能取消推荐流的交接）
         if link != nil { DDAudioFloor.cancel("reconcile") }
         stop()
@@ -457,6 +557,8 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         for delay in [0.0, 0.05, 0.15, 0.3, 0.5, 0.8] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, gen == self.realignGeneration else { return }
+                let current = self.turnState()
+                guard current.generation == scheduled.generation, current.locked == scheduled.locked else { return }
                 self.realign(tag: "reconcile+\(Int(delay * 1000))ms")
             }
         }
@@ -475,16 +577,50 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: want), animated: false)
     }
     func snapToCurrent() {
+        let scheduled = turnState()
+        guard !scheduled.locked else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.link == nil, let scroll = self.scroll, scroll.delegate === self,
+            guard let self else { return }
+            let current = self.turnState()
+            guard !current.locked, current.generation == scheduled.generation, self.link == nil,
+                  let scroll = self.scroll, scroll.delegate === self,
                   !scroll.isDragging, !scroll.isDecelerating, let id = self.currentID(),
                   let index = self.ids().firstIndex(of: id), scroll.bounds.height > 0 else { return }
-            let y = CGFloat(index) * scroll.bounds.height - scroll.adjustedContentInset.top
-            guard abs(scroll.contentOffset.y - y) > 0.5 else { return }
-            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+            Self.anchor(scroll, at: index)
         }
     }
-    private func stop() { link?.invalidate(); link = nil; target = nil; targetID = nil; expected = nil }
+
+    static func anchor(_ scroll: UIScrollView, at index: Int) {
+        guard scroll.bounds.height > 0 else { return }
+        let y = CGFloat(index) * scroll.bounds.height - scroll.adjustedContentInset.top
+        guard abs(scroll.contentOffset.y - y) > 0.5 else { return }
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+    }
+
+    func cancelPageTurn() {
+        if link != nil, let targetID, DDAudioFloor.leaving?.to == targetID {
+            DDAudioFloor.cancel("landscape-lock")
+        }
+        realignGeneration &+= 1
+        turnGeneration = nil
+        dragBaseID = nil
+        dragStartY = nil
+        dragSamples.removeAll(keepingCapacity: true)
+        stop()
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+        target = nil
+        targetID = nil
+        expected = nil
+        if let cancelled = advanceCancelled {
+            advanceCancelled = nil
+            // Layout reconciliation can run inside updateUIView.
+            DispatchQueue.main.async { cancelled() }
+        }
+    }
     func detach() {
         // 收尾中被拆（切频道 / 换界面模式）：这次交接不会再有提交，按取消把权还给原页，别让两页一直禁声
         if link != nil || target != nil { DDAudioFloor.cancel("detach") }
@@ -495,9 +631,8 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         if scroll.delegate === self {
             scroll.delegate = original
             // Restore the currently bound page, not an unfinished gesture's old destination.
-            if !scroll.isDragging, let id = currentID(), let index = ids().firstIndex(of: id) {
-                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x,
-                    y: CGFloat(index) * scroll.bounds.height - scroll.adjustedContentInset.top), animated: false)
+            if !turnState().locked, !scroll.isDragging, let id = currentID(), let index = ids().firstIndex(of: id) {
+                Self.anchor(scroll, at: index)
             }
         }
     }

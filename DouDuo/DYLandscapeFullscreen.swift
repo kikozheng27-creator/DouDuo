@@ -20,8 +20,13 @@ final class DYOrientationController {
 
     private func mask(idiom: UIUserInterfaceIdiom, session: DYLandscapeSession?) -> UIInterfaceOrientationMask {
         let eligibility = session?.eligibility ?? .forDisplay(isDuo: DYDuoMetrics.isDuoHardware, hingeClosed: nil)
-        return Self.uiMask(isPad: idiom == .pad, mode: idiom == .phone ? mode : .off,
+        return Self.uiMask(isPad: idiom == .pad, mode: idiom == .phone ? maskMode(in: session) : .off,
                            eligibility: eligibility, orientation: session?.orientation)
+    }
+
+    private func maskMode(in session: DYLandscapeSession?) -> DYLandscapeMode {
+        if mode == .off, session?.shortPagingOwner != nil, session?.rotation.target == .portrait { return .portraitLock }
+        return mode
     }
 
     private static func uiMask(isPad: Bool, mode: DYLandscapeMode, eligibility: DYLandscapeEligibility,
@@ -81,14 +86,17 @@ final class DYOrientationController {
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.stopMotion(reason: "inactive")
+                    guard let self else { return }
+                    for session in self.registeredSessions { self.shortPresentationBecameInactive(in: session) }
+                    self.stopMotion(reason: "inactive")
                 }
             })
         }
         observers.append(center.addObserver(forName: UIScene.willDeactivateNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
-                guard let scene = note.object as? UIWindowScene, self?.motionSubscriber?.scene === scene else { return }
-                self?.stopMotion(reason: "inactive")
+                guard let self, let scene = note.object as? UIWindowScene else { return }
+                if let session = self.registeredSession(for: scene) { self.shortPresentationBecameInactive(in: session) }
+                if self.motionSubscriber?.scene === scene { self.stopMotion(reason: "inactive") }
             }
         })
         observers.append(center.addObserver(forName: DDPlayback.coverChanged, object: nil, queue: .main) { [weak self] note in
@@ -123,8 +131,12 @@ final class DYOrientationController {
         scene.flatMap { sessions.object(forKey: $0) }
     }
 
-    private func canRotate(_ session: DYLandscapeSession) -> Bool {
+    fileprivate func canRotate(_ session: DYLandscapeSession) -> Bool {
         session.scene?.traitCollection.userInterfaceIdiom == .phone && session.eligibility.allowsLandscape
+    }
+
+    private func refreshShortEntryAvailability(in session: DYLandscapeSession) {
+        session.allowsShortEntry = mode == .experiment && canRotate(session)
     }
 
     func bind(_ session: DYLandscapeSession, to window: UIWindow?) {
@@ -135,6 +147,7 @@ final class DYOrientationController {
         }
         if session.scene === scene {
             session.window = window
+            refreshShortEntryAvailability(in: session)
             refreshForeground()
             return
         }
@@ -143,6 +156,7 @@ final class DYOrientationController {
         session.scene = scene
         session.window = window
         sessions.setObject(session, forKey: scene)
+        refreshShortEntryAvailability(in: session)
         setCover(playbackCoverToken, presented: DDPlayback.shared.coverHold, in: session)
         session.geometryObservation = scene.observe(\.effectiveGeometry, options: [.new]) { [weak self, weak session, weak scene] _, _ in
             DispatchQueue.main.async {
@@ -162,11 +176,19 @@ final class DYOrientationController {
         if let scene, registeredSession(for: scene) === session {
             sessions.removeObject(forKey: scene)
         }
+        session.sceneIdentity = UUID()
         session.scene = nil
         session.window = nil
         session.geometryObservation = nil
+        session.windowSafeFrame = nil
+        refreshShortEntryAvailability(in: session)
+        session.resetShortChrome()
+        #if DEBUG
+        session.shortFrameProbe?.finish(reason: "unbind")
+        #endif
         session.presentationCheck?.cancel()
         session.presentationCheck = nil
+        session.cancelPresentationDismissalCheck()
         cancelRequest(session)
         if motionSubscriber === session { stopMotion(reason: "unbind") }
         if session.freezeWide { session.armed = false }
@@ -214,6 +236,7 @@ final class DYOrientationController {
 
     private func modeChanged() {
         for session in registeredSessions {
+            refreshShortEntryAvailability(in: session)
             cancelRequest(session)
             #if DEBUG
             session.manualBaseline = nil
@@ -232,34 +255,92 @@ final class DYOrientationController {
 
     func setCover(_ token: UUID, presented: Bool, in session: DYLandscapeSession) {
         let wasCovered = session.hasExternalCover
+        let hadCoverTokens = session.coordinator.hasCoverTokens
         let effect = session.updateCoordinator { $0.setCover(token, presented: presented) }
-        guard wasCovered != session.hasExternalCover || effect != .none else { return }
+        let tokensChanged = hadCoverTokens != session.coordinator.hasCoverTokens
+        guard wasCovered != session.hasExternalCover || tokensChanged || effect != .none else { return }
         apply(effect, in: session, reason: "cover")
+        if tokensChanged {
+            if presented { session.cancelPresentationDismissalCheck() }
+            else { checkPresentationDismissal(in: session) }
+        }
         refreshForeground()
     }
 
-    func registerLive(_ snapshot: DYLiveLandscapeContext, token: UUID, in session: DYLandscapeSession) {
-        if session.liveContext.register(snapshot, token: token) { reconcileLiveContext(session) }
+    func register(_ snapshot: DYLandscapeRegistration.Snapshot, token: UUID, in session: DYLandscapeSession) {
+        if session.registration.register(snapshot, token: token) { reconcileContext(session) }
     }
 
-    func updateLive(_ snapshot: DYLiveLandscapeContext, token: UUID, in session: DYLandscapeSession) {
-        if session.liveContext.update(snapshot, token: token) { reconcileLiveContext(session) }
+    func update(_ snapshot: DYLandscapeRegistration.Snapshot, replacing owner: DYLandscapeRegistration.Owner,
+                in session: DYLandscapeSession) {
+        if session.registration.update(snapshot, replacing: owner) { reconcileContext(session) }
     }
 
-    func clearLive(token: UUID, in session: DYLandscapeSession) {
-        if session.liveContext.clear(token: token) { reconcileLiveContext(session) }
+    func clear(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession) {
+        if session.registration.clear(owner) { reconcileContext(session) }
     }
 
-    func exitLiveManually(token: UUID, roomID: String, in session: DYLandscapeSession) {
-        let effect = session.updateCoordinator { $0.pressBack(token: token, roomID: roomID) }
+    func pressBack(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession) {
+        #if DEBUG
+        if owner.kind == .shortVideo, session.displaysFullscreen(owner) {
+            DYLandscapeTrace.startShortRotation(entering: false, in: session)
+        }
+        #endif
+        let effect = session.updateCoordinator { $0.pressBack(owner) }
+        #if DEBUG
+        if owner.kind == .shortVideo, effect == .none { session.shortFrameProbe?.finish(reason: "denied") }
+        #endif
         apply(effect, in: session, reason: "back")
         refreshForeground()
     }
 
-    private func reconcileLiveContext(_ session: DYLandscapeSession) {
-        let live = session.liveContext
-        let effect = session.updateCoordinator { $0.contextChanged(live) }
-        apply(effect, in: session, reason: "live-context")
+    private func reconcileContext(_ session: DYLandscapeSession) {
+        let registration = session.registration
+        let effect = session.updateCoordinator { $0.contextChanged(registration) }
+        apply(effect, in: session, reason: "context")
+        refreshForeground()
+    }
+
+    func enterShort(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession,
+                    onAccepted: () -> Void) {
+        #if DEBUG
+        var accepted = false
+        defer {
+            if !accepted { session.shortFrameProbe?.finishEntry(reason: "denied") }
+        }
+        #endif
+        guard canRotate(session), session.actualPortrait,
+              let scene = session.scene, registeredSession(for: scene) === session else { return }
+        let registration = session.registration
+        let foreground = scene.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
+        let presented = presentedController(in: session) != nil || DDPlayback.shared.coverHold
+        let effect = session.updateCoordinator {
+            $0.enterShort(owner, mode: mode, eligibility: session.eligibility, registration: registration,
+                          foreground: foreground, presented: presented)
+        }
+        guard effect != .none else { return }
+        #if DEBUG
+        accepted = true
+        #endif
+        onAccepted()
+        apply(effect, in: session, reason: "short-button")
+        refreshForeground()
+    }
+
+    func exitShort(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession) {
+        let effect = session.updateCoordinator { $0.exitShort(owner) }
+        apply(effect, in: session, reason: "short-feed-change")
+        refreshForeground()
+    }
+
+    func exitShortForShare(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession,
+                           onAccepted: (DYShortLandscapeShareIntent) -> Void) {
+        guard session.isPresenterIdle, session.registration.canEnterShort(owner) else { return }
+        let identity = session.sceneIdentity
+        let effect = session.updateCoordinator { $0.beginShortShare(owner, scene: identity) }
+        guard effect != .none, let exit = session.shortShareExit else { return }
+        onAccepted(exit.intent)
+        apply(effect, in: session, reason: "short-share")
         refreshForeground()
     }
 
@@ -268,6 +349,7 @@ final class DYOrientationController {
         let next = observed ? closed : nil
         guard DYDuoMetrics.isDuoHardware, previous != next else { return }
         session.hingeClosed = next
+        refreshShortEntryAvailability(in: session)
         #if DEBUG
         ddWrite("DDLAND hinge scene=\(session.number) eligibility=\(session.eligibility.rawValue)")
         #endif
@@ -348,7 +430,7 @@ final class DYOrientationController {
         startMotion(for: session)
     }
 
-    private func presentedController(in session: DYLandscapeSession) -> UIViewController? {
+    fileprivate func presentedController(in session: DYLandscapeSession) -> UIViewController? {
         session.window?.rootViewController?.presentedViewController
     }
 
@@ -366,27 +448,58 @@ final class DYOrientationController {
 
     private func shouldSample(_ session: DYLandscapeSession) -> Bool {
         mode == .experiment && !DDPlayback.shared.coverHold &&
-            session.coordinator.shouldSample(mode: mode, live: session.liveContext,
+            (session.shortPagingOwner == nil || session.shortChromeOwner == session.shortPagingOwner) &&
+            session.coordinator.shouldSample(mode: mode, registration: session.registration,
                                              presented: presentedController(in: session) != nil)
     }
 
     private func reconcilePresentedCover(in session: DYLandscapeSession) {
         let presented = presentedController(in: session)
         guard presented != nil || session.coordinator.hasPresentedController else { return }
-        DYLiveLandscapeCoordinator.reconcilePresentedCover(
-            presentationChain(startingAt: presented), liveDialog: session.liveContext.liveDialog,
+        DYLandscapeCoordinator.reconcilePresentedCover(
+            presentationChain(startingAt: presented), liveDialog: session.registration.liveDialog,
             update: session.updateCoordinator,
             apply: { effect in self.apply(effect, in: session, reason: "presented-cover") }
         )
 
-        // Unwrapped UIKit presentations have no SwiftUI dismissal callback.
-        guard presented != nil, session.presentationCheck == nil,
-              mode == .experiment, session.liveFullscreenOwner != nil || session.liveContext.hasEnteredRoom else { return }
+        // Unwrapped UIKit presentations have no SwiftUI dismissal signal.
+        guard presented != nil, session.presentationCheck == nil, mode == .experiment,
+              session.coordinator.owner != nil || session.shortShareExit != nil || session.registration.hasEnteredRoom else { return }
         session.presentationCheck = Task { @MainActor [weak self, weak session] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard let self, let session else { return }
             session.presentationCheck = nil
             self.refreshForeground()
+        }
+    }
+
+    fileprivate func coverPresentationDidDismiss(in session: DYLandscapeSession) {
+        guard !session.coordinator.hasCoverTokens else { return }
+        checkPresentationDismissal(in: session)
+        refreshForeground()
+    }
+
+    private func checkPresentationDismissal(in session: DYLandscapeSession) {
+        session.cancelPresentationDismissalCheck()
+        // Reconcile this scene even when it isn't the one chosen by refreshForeground().
+        reconcilePresentedCover(in: session)
+        guard session.scene != nil, presentedController(in: session) != nil else { return }
+        let generation = session.presentationDismissalGeneration
+        session.presentationDismissalCheck = Task { @MainActor [weak self, weak session] in
+            // The last real cover ended, but UIKit may still be animating the dismissal.
+            // Bound the follow-up to six seconds if an unrelated presenter remains.
+            for _ in 0..<120 {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self, let session, session.presentationDismissalGeneration == generation else { return }
+                self.reconcilePresentedCover(in: session)
+                if self.presentedController(in: session) == nil {
+                    session.presentationDismissalCheck = nil
+                    self.refreshForeground()
+                    return
+                }
+            }
+            guard let session, session.presentationDismissalGeneration == generation else { return }
+            session.presentationDismissalCheck = nil
         }
     }
 
@@ -487,9 +600,9 @@ final class DYOrientationController {
         #endif
         let presented = presentedController(in: session) != nil
         let eligibility = session.eligibility
-        let live = session.liveContext
+        let registration = session.registration
         let effect = session.updateCoordinator {
-            $0.sample(attitude, mode: mode, eligibility: eligibility, live: live, presented: presented)
+            $0.sample(attitude, mode: mode, eligibility: eligibility, registration: registration, presented: presented)
         }
         #if DEBUG
         traceGravityDecision(attitude, in: session, effect: effect)
@@ -508,12 +621,12 @@ final class DYOrientationController {
     }
 
     private func traceGravityDecision(_ attitude: DYDeviceAttitude, in session: DYLandscapeSession,
-                                      effect: DYLiveLandscapeCoordinator.Effect = .none, stage: String = "sample") {
+                                      effect: DYLandscapeCoordinator.Effect = .none, stage: String = "sample") {
         let state = session.coordinator
         let rotation = state.rotation
         let target = rotation.target?.interfaceOrientation.rawValue ?? 0
         let effective = session.scene?.effectiveGeometry.interfaceOrientation.rawValue ?? 0
-        let canEnter = session.liveContext.entryOwner != nil
+        let canEnter = session.registration.entryOwner != nil
         let presented = presentedController(in: session) != nil
         let covered = state.isCovered || DDPlayback.shared.coverHold
         let decision = "scene=\(session.number) stage=\(stage) attitude=\(attitude.rawValue) armed=\(state.armed) "
@@ -547,6 +660,10 @@ final class DYOrientationController {
         #endif
         session.armed = false
         if motionSubscriber === session { classifier = DYGravityClassifier() }
+        session.resetShortChrome()
+        #if DEBUG
+        session.shortFrameProbe?.finish(reason: "reset")
+        #endif
         session.clearRotation()
         if let scene = session.scene { invalidateOrientations(in: scene) }
         if motionSubscriber === session, !shouldSample(session) { stopMotion(reason: "rotation-reset") }
@@ -558,7 +675,7 @@ final class DYOrientationController {
         issue(request, in: session, reason: reason)
     }
 
-    private func apply(_ effect: DYLiveLandscapeCoordinator.Effect, in session: DYLandscapeSession, reason: String) {
+    private func apply(_ effect: DYLandscapeCoordinator.Effect, in session: DYLandscapeSession, reason: String) {
         switch effect {
         case .none:
             break
@@ -577,20 +694,23 @@ final class DYOrientationController {
             session.manualProbe = false
             #endif
             cancelGeometryCheck(session)
+            if mode == .off || session.shortEntryResolution?.outcome == .denied, let scene = session.scene {
+                invalidateOrientations(in: scene)
+            }
             #if DEBUG
             DYLandscapeTrace.rotation("portrait-settled", in: session)
             #endif
         }
     }
 
-    private func issue(_ request: DYLiveLandscapeCoordinator.Request, in session: DYLandscapeSession, reason: String) {
+    private func issue(_ request: DYLandscapeCoordinator.Request, in session: DYLandscapeSession, reason: String) {
         guard let scene = session.scene, canRotate(session) else {
             resetRotation(session)
             return
         }
         cancelGeometryCheck(session)
         session.freezeToken += 1
-        let mask = Self.uiMask(isPad: false, mode: mode, eligibility: session.eligibility, orientation: session.orientation)
+        let mask = Self.uiMask(isPad: false, mode: maskMode(in: session), eligibility: session.eligibility, orientation: session.orientation)
         let generation = request.generation
         let active = scene.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
         #if DEBUG
@@ -607,6 +727,9 @@ final class DYOrientationController {
         }
         session.needsGeometryRequest = false
         invalidateOrientations(in: scene)
+        #if DEBUG
+        DYLandscapeTrace.shortRotationRequest(request, in: session)
+        #endif
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self, weak session] error in
             let code = (error as NSError).code
             DispatchQueue.main.async {
@@ -630,7 +753,7 @@ final class DYOrientationController {
         geometryDidChange(session, generation: generation)
     }
 
-    private func requestFailed(_ session: DYLandscapeSession, request: DYLiveLandscapeCoordinator.Request, reason: String) {
+    private func requestFailed(_ session: DYLandscapeSession, request: DYLandscapeCoordinator.Request, reason: String) {
         #if DEBUG
         let target = request.target.interfaceOrientation.rawValue
         #endif
@@ -640,6 +763,9 @@ final class DYOrientationController {
             #endif
             return
         }
+        #if DEBUG
+        if session.rotation.isRequesting { session.shortFrameProbe?.failure(generation: request.generation) }
+        #endif
         guard session.scene?.activationState == .foregroundActive, UIApplication.shared.applicationState == .active else {
             #if DEBUG
             ddWrite("DDLAND deferred-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason)")
@@ -654,31 +780,42 @@ final class DYOrientationController {
             return
         }
         let actual = session.scene?.effectiveGeometry.interfaceOrientation.landscapeTarget
-        let live = session.liveContext
+        let registration = session.registration
         let enforcePortrait = shouldEnforcePortrait(in: session)
+        let wasShort = session.shortPagingOwner != nil
         let effect = session.updateCoordinator {
             $0.requestFailed(request, actual: actual, at: ProcessInfo.processInfo.systemUptime,
-                             enforcePortrait: enforcePortrait, live: live)
+                             enforcePortrait: enforcePortrait, registration: registration)
         }
         #if DEBUG
         ddWrite("DDLAND request-error scene=\(session.number) gen=\(request.generation) target=\(target) reason=\(reason) effect=\(effect)")
         DYLandscapeTrace.rotation("error", in: session)
         #endif
         apply(effect, in: session, reason: "geometry-error")
+        reconcileShortChrome(in: session)
+        if wasShort { stopMotionAfterShortExit(in: session) }
+    }
+
+    private func stopMotionAfterShortExit(in session: DYLandscapeSession) {
+        if motionSubscriber === session, session.shortPagingOwner == nil, !shouldSample(session) {
+            stopMotion(reason: "short-exit")
+        }
     }
 
     private func shouldEnforcePortrait(in session: DYLandscapeSession) -> Bool {
         #if DEBUG
         if session.manualProbe { return false }
         #endif
-        return canRotate(session) && mode != .off
+        return canRotate(session) && (mode != .off || session.shortPagingOwner != nil)
     }
 
     private func geometryDidChange(_ session: DYLandscapeSession, generation: Int? = nil) {
         if let generation, !session.rotation.accepts(request: generation) { return }
         let scene = session.scene
+        session.syncWindowSafeFrame()
         let effective = scene?.effectiveGeometry.interfaceOrientation ?? .unknown
         #if DEBUG
+        DYLandscapeTrace.shortRotationEffective(effective, in: session)
         if session.effective != effective {
             session.effective = effective
             DYLandscapeTrace.rotation("effective", in: session)
@@ -688,14 +825,88 @@ final class DYOrientationController {
         let process = scene?.activationState == .foregroundActive &&
             UIApplication.shared.applicationState == .active && !session.needsGeometryRequest
         let enforcePortrait = shouldEnforcePortrait(in: session)
-        let live = session.liveContext
+        let registration = session.registration
+        let wasShort = session.shortPagingOwner != nil
         let effect = session.updateCoordinator {
             $0.observe(effective.landscapeTarget, at: ProcessInfo.processInfo.systemUptime,
-                       process: process, enforcePortrait: enforcePortrait, live: live)
+                       process: process, enforcePortrait: enforcePortrait, registration: registration)
         }
-        guard process else { return }
+        guard process else {
+            reconcileShortChrome(in: session)
+            return
+        }
         if effect == .none { cancelGeometryCheck(session) }
         apply(effect, in: session, reason: "geometry")
+        reconcileShortChrome(in: session)
+        if wasShort { stopMotionAfterShortExit(in: session) }
+    }
+
+    private func shortPresentationBecameInactive(in session: DYLandscapeSession) {
+        session.cancelShortChromeUpdate()
+        #if DEBUG
+        session.shortFrameProbe?.finish(reason: "inactive")
+        #endif
+    }
+
+    private func shortChromeIsActive(in session: DYLandscapeSession) -> Bool {
+        session.scene?.activationState == .foregroundActive &&
+            UIApplication.shared.applicationState == .active && !session.needsGeometryRequest
+    }
+
+    private func desiredShortChrome(in session: DYLandscapeSession) -> DYLandscapeRegistration.Owner? {
+        guard let owner = session.shortPagingOwner,
+              session.scene?.effectiveGeometry.interfaceOrientation.isLandscape == true,
+              session.displaysFullscreen(owner) else { return nil }
+        // Keep mounted chrome during the return animation, but never mount it while exiting.
+        guard session.orientation != nil || session.shortChromeOwner == owner else { return nil }
+        return owner
+    }
+
+    private func reconcileShortChrome(in session: DYLandscapeSession) {
+        let target = desiredShortChrome(in: session)
+        guard shortChromeIsActive(in: session) else {
+            session.cancelShortChromeUpdate()
+            if target == nil { session.shortChromeOwner = nil }
+            return
+        }
+        guard session.shortChromeOwner != target else {
+            session.cancelShortChromeUpdate()
+            return
+        }
+        let generation = session.requestGeneration
+        if session.shortChromeUpdate?.owner == target,
+           session.shortChromeUpdate?.generation == generation { return }
+        session.cancelShortChromeUpdate()
+        let update = DYLandscapeSession.ShortChromeUpdate(owner: target, generation: generation)
+        session.shortChromeUpdate = update
+
+        // Effective geometry can change while UIKit is still animating the resized feed.
+        DispatchQueue.main.async { [weak self, weak session] in
+            guard let self, let session, session.shortChromeUpdate == update else { return }
+            let finish: @MainActor () -> Void = { [weak self, weak session] in
+                guard let self, let session else { return }
+                self.completeShortChrome(update, in: session)
+            }
+            let transition = session.window?.rootViewController?.transitionCoordinator
+            if transition?.animate(alongsideTransition: nil, completion: { _ in finish() }) == true { return }
+            // UIKit does not expose a coordinator for every window resize.
+            session.shortChromeFallback = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                finish()
+            }
+        }
+    }
+
+    private func completeShortChrome(_ update: DYLandscapeSession.ShortChromeUpdate, in session: DYLandscapeSession) {
+        guard session.shortChromeUpdate == update else { return }
+        session.cancelShortChromeUpdate()
+        guard session.requestGeneration == update.generation, shortChromeIsActive(in: session),
+              desiredShortChrome(in: session) == update.owner else {
+            reconcileShortChrome(in: session)
+            return
+        }
+        session.shortChromeOwner = update.owner
+        if update.owner != nil { refreshForeground() }
     }
 
     private func scheduleGeometryCheck(_ session: DYLandscapeSession, deadline: TimeInterval, now: TimeInterval) {
@@ -761,6 +972,8 @@ extension DYOrientationController: ObservableObject {}
 
 @MainActor @Observable
 final class DYLandscapeSession {
+    private static let shortExitNotification = Notification.Name("DYLandscapeSession.shortExit")
+    static let shortExitRequested = NotificationCenter.default.publisher(for: shortExitNotification)
     private static let feedThawNotification = Notification.Name("DYLandscapeSession.feedThaw")
     // Deliver after the rotation state has been updated.
     static let feedThawed = NotificationCenter.default.publisher(for: feedThawNotification)
@@ -772,19 +985,107 @@ final class DYLandscapeSession {
     fileprivate(set) var attitude = DYDeviceAttitude.unknown
     fileprivate(set) var motionSamples = 0
     @ObservationIgnored fileprivate var lastTracedRequestGeneration = -1
+    @ObservationIgnored fileprivate var shortFrameProbe: DYShortRotationFrameProbe?
     @ObservationIgnored fileprivate var gravityTraceByStage: [String: (decision: String, time: TimeInterval)] = [:]
     var manualBaseline: DYDeviceAttitude?
     fileprivate var manualProbe = false
     #endif
-    fileprivate var liveContext = DYLiveLandscapeRegistration()
-    fileprivate private(set) var coordinator = DYLiveLandscapeCoordinator()
+    fileprivate var registration = DYLandscapeRegistration()
+    fileprivate private(set) var coordinator = DYLandscapeCoordinator()
     fileprivate var presentationCheck: Task<Void, Never>?
+    @ObservationIgnored fileprivate var presentationDismissalCheck: Task<Void, Never>?
+    @ObservationIgnored fileprivate var presentationDismissalGeneration = 0
     var hasExternalCover: Bool { coordinator.hasExternalCover }
-    fileprivate var liveFullscreenOwner: DYLiveLandscapeRegistration.Owner? { coordinator.owner }
     fileprivate var needsGeometryRequest = false
 
-    func displaysLiveFullscreen(token: UUID, roomID: String?) -> Bool {
-        coordinator.displaysLiveFullscreen(token: token, roomID: roomID)
+    fileprivate func cancelPresentationDismissalCheck() {
+        presentationDismissalGeneration += 1
+        presentationDismissalCheck?.cancel()
+        presentationDismissalCheck = nil
+    }
+
+    fileprivate(set) var sceneIdentity = UUID()
+    fileprivate(set) var allowsShortEntry = false
+    fileprivate(set) var shortChromeOwner: DYLandscapeRegistration.Owner?
+    struct ShortChromeUpdate: Equatable {
+        let owner: DYLandscapeRegistration.Owner?
+        let generation: Int
+        private let token = UUID()
+    }
+
+    @ObservationIgnored fileprivate var shortChromeUpdate: ShortChromeUpdate?
+    @ObservationIgnored fileprivate var shortChromeFallback: Task<Void, Never>?
+
+    fileprivate func cancelShortChromeUpdate() {
+        shortChromeFallback?.cancel()
+        shortChromeFallback = nil
+        shortChromeUpdate = nil
+    }
+
+    fileprivate func resetShortChrome() {
+        cancelShortChromeUpdate()
+        shortChromeOwner = nil
+    }
+
+    var fullscreenOwner: DYLandscapeRegistration.Owner? { coordinator.owner }
+    fileprivate(set) var windowSafeFrame: CGRect?
+
+    fileprivate func syncWindowSafeFrame() {
+        let next = window?.safeAreaLayoutGuide.layoutFrame
+        if windowSafeFrame != next { windowSafeFrame = next }
+    }
+
+    var actualPortrait: Bool { coordinator.effective == .portrait }
+    var shortPagingOwner: DYLandscapeRegistration.Owner? { coordinator.shortPagingOwner }
+    var shortEntryGeneration: Int { coordinator.shortEntryGeneration }
+    var shortEntryResolution: DYLandscapeCoordinator.ShortEntryResolution? { coordinator.shortEntryResolution }
+    var shortShareExit: DYLandscapeCoordinator.ShortShareExit? { coordinator.shortShareExit }
+
+    func shortCapsule(for owner: DYLandscapeRegistration.Owner, hasInput: Bool) -> DYShortLandscapeCapsuleDecision {
+        .init(context: registration.shortContext(for: owner), allowsEntry: allowsShortEntry,
+              actualPortrait: actualPortrait, rotating: freezeWide || shortChromeOwner == owner,
+              sceneCovered: coordinator.isCovered, hasInput: hasInput)
+    }
+
+    var isPresenterIdle: Bool {
+        !coordinator.isCovered && window?.rootViewController?.presentedViewController == nil &&
+            !DDPlayback.shared.coverHold
+    }
+
+    func displaysFullscreen(_ owner: DYLandscapeRegistration.Owner) -> Bool {
+        coordinator.displaysFullscreen(owner)
+    }
+
+    func isShortPagingLocked(for token: UUID?) -> Bool {
+        guard let token else { return false }
+        return shortPagingOwner?.token == token
+    }
+
+    func shareStatus(_ intent: DYShortLandscapeShareIntent,
+                     currentOwner: DYLandscapeRegistration.Owner?) -> DYShortLandscapeShareIntent.Status {
+        intent.status(scene: sceneIdentity, currentOwner: currentOwner, exit: shortShareExit,
+                      actualPortrait: scene?.effectiveGeometry.interfaceOrientation == .portrait &&
+                          scene?.activationState == .foregroundActive && UIApplication.shared.applicationState == .active,
+                      presenterIdle: isPresenterIdle)
+    }
+
+    func clearShortShare(_ intent: DYShortLandscapeShareIntent) {
+        updateCoordinator { $0.clearShortShare(intent) }
+    }
+
+    @ObservationIgnored private var shortUnlockWaiters: [UUID: AsyncStream<DYLandscapeCoordinator.ShortExitOutcome>.Continuation] = [:]
+
+    func waitForShortPagingUnlock(owner: DYLandscapeRegistration.Owner,
+                                  generation: Int) async -> DYLandscapeCoordinator.ShortExitOutcome {
+        guard generation == shortEntryGeneration, !Task.isCancelled else { return .failed }
+        if let outcome = coordinator.shortExitOutcome { return outcome }
+        guard shortPagingOwner == owner else { return .failed }
+        let id = UUID()
+        let (updates, continuation) = AsyncStream<DYLandscapeCoordinator.ShortExitOutcome>.makeStream()
+        shortUnlockWaiters[id] = continuation
+        defer { shortUnlockWaiters[id] = nil }
+        for await outcome in updates { return outcome }
+        return .failed
     }
 
     weak var scene: UIWindowScene?
@@ -817,11 +1118,30 @@ final class DYLandscapeSession {
         updateCoordinator { $0.invalidateRequest() }
     }
 
-    fileprivate func updateCoordinator<Result>(_ update: (inout DYLiveLandscapeCoordinator) -> Result) -> Result {
+    fileprivate func updateCoordinator<Result>(_ update: (inout DYLandscapeCoordinator) -> Result) -> Result {
         let wasFrozen = freezeWide
+        let previousShortOwner = shortPagingOwner
+        let previousTarget = rotation.target
         var next = coordinator
         let result = update(&next)
         if next != coordinator { coordinator = next }
+        if let previousShortOwner, previousTarget != .portrait,
+           rotation.target == .portrait || previousShortOwner != shortPagingOwner {
+            cancelShortChromeUpdate()
+            // Deliver synchronously so the player drops its zoom before UIKit rotates the window.
+            #if DEBUG
+            shortFrameProbe?.finishEntry(reason: "exit")
+            #endif
+            NotificationCenter.default.post(name: Self.shortExitNotification, object: self,
+                                            userInfo: ["owner": previousShortOwner])
+        }
+        if let outcome = next.shortExitOutcome, !shortUnlockWaiters.isEmpty {
+            for waiter in shortUnlockWaiters.values {
+                waiter.yield(outcome)
+                waiter.finish()
+            }
+            shortUnlockWaiters.removeAll()
+        }
         if wasFrozen && !freezeWide {
             NotificationCenter.default.post(name: Self.feedThawNotification, object: self)
         }
@@ -874,6 +1194,8 @@ private struct DYLandscapeCoverSignal: ViewModifier {
 }
 
 private struct DYLandscapeCoverPresentation<Item: Identifiable, Page: View>: ViewModifier {
+    @Environment(\.dyLandscapeSession) private var session
+    @State private var lease = DYLandscapeCoverLease()
     @State private var displayed = false
     @Binding var item: Item?
     let fullScreen: Bool
@@ -883,7 +1205,9 @@ private struct DYLandscapeCoverPresentation<Item: Identifiable, Page: View>: Vie
     func body(content: Content) -> some View {
         let dismissed = {
             displayed = false
+            lease.update(item != nil, in: session)
             onDismiss?()
+            if let session { DYOrientationController.shared.coverPresentationDidDismiss(in: session) }
         }
         Group {
             if fullScreen {
@@ -892,7 +1216,9 @@ private struct DYLandscapeCoverPresentation<Item: Identifiable, Page: View>: Vie
                 content.sheet(item: $item, onDismiss: dismissed, content: presentedPage)
             }
         }
-        .dyLandscapeCoverSignal(item != nil || displayed)
+        .onChange(of: item != nil || displayed, initial: true) { _, covered in
+            lease.update(covered, in: session)
+        }
     }
 
     private func presentedPage(_ item: Item) -> some View {
@@ -978,7 +1304,13 @@ private struct DYLandscapeSceneHost: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let session, let window else { return }
                 DYOrientationController.shared.bind(session, to: window)
+                session.syncWindowSafeFrame()
             }
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            DispatchQueue.main.async { [weak self] in self?.session?.syncWindowSafeFrame() }
         }
     }
 }
@@ -1008,6 +1340,55 @@ enum DYLandscapeTrace {
         return number
     }
 
+    static func startShortRotation(entering: Bool, in session: DYLandscapeSession) {
+        guard isEnabled else { return }
+        session.shortFrameProbe?.finish(reason: "superseded")
+        session.shortFrameProbe = DYShortRotationFrameProbe(scene: session.number, entering: entering)
+    }
+
+    static func shortRotationRequest(_ request: DYLandscapeCoordinator.Request, in session: DYLandscapeSession) {
+        session.shortFrameProbe?.request(request)
+    }
+
+    static func shortRotationEffective(_ orientation: UIInterfaceOrientation, in session: DYLandscapeSession) {
+        session.shortFrameProbe?.effective(orientation)
+    }
+
+    static func shortOverlayChanged(visible: Bool, in session: DYLandscapeSession?) {
+        session?.shortFrameProbe?.overlay(visible: visible)
+    }
+
+    struct ShortCapsuleSnapshot: Equatable {
+        let decision: DYShortLandscapeCapsuleDecision
+        let presentationsCovered: Bool
+        let tokenCovered: Bool
+        let coverHold: Bool
+        let uikitPresented: Bool
+
+        @MainActor init(_ decision: DYShortLandscapeCapsuleDecision, in session: DYLandscapeSession) {
+            self.decision = decision
+            presentationsCovered = session.coordinator.hasPresentedController
+            tokenCovered = session.coordinator.hasCoverTokens
+            coverHold = DDPlayback.shared.coverHold
+            uikitPresented = DYOrientationController.shared.presentedController(in: session) != nil
+        }
+    }
+
+    static func shortCapsuleChanged(_ snapshot: ShortCapsuleSnapshot, in session: DYLandscapeSession) {
+        let decision = snapshot.decision
+        let context = decision.context
+        let controller = DYOrientationController.shared
+        ddWrite("DDLAND short-capsule scene=\(session.number) offered=\(decision.offered) "
+                + "setting=\(controller.enabled) experiment=\(controller.debugMode == .experiment) eligible=\(controller.canRotate(session)) "
+                + "allowsEntry=\(decision.allowsEntry) portrait=\(decision.actualPortrait) rotating=\(decision.rotating) "
+                + "current=\(context != nil) active=\(context?.active == true) interactive=\(context?.interactive == true) "
+                + "hostCovered=\(context?.covered == true) sceneCovered=\(decision.sceneCovered) "
+                + "presentationsCovered=\(snapshot.presentationsCovered) tokenCovered=\(snapshot.tokenCovered) "
+                + "coverHold=\(snapshot.coverHold) uikitPresented=\(snapshot.uikitPresented) "
+                + "clean=\(context?.cleanScreen == true) comments=\(context?.commentsOpen == true) input=\(decision.hasInput) "
+                + "landscapeVideo=\(context?.isLandscape == true) images=\(context?.hasImages == true) live=\(context?.isLive == true)")
+    }
+
     static func traceAfterRotation(in session: DYLandscapeSession) {
         guard isEnabled else { return }
         let generation = session.requestGeneration
@@ -1024,7 +1405,9 @@ enum DYLandscapeTrace {
         ddWrite("DDLAND rotation scene=\(session.number) gen=\(session.requestGeneration) phase=\(phase) actual=\(session.scene?.effectiveGeometry.interfaceOrientation.rawValue ?? 0)")
         NotificationCenter.default.post(name: rotationNotification, object: session,
                                         userInfo: ["phase": phase])
-        DYPagingSpeedHost.traceRotation(phase, in: session)
+        if session.shortFrameProbe?.isMeasuring != true {
+            DYPagingSpeedHost.traceRotation(phase, in: session)
+        }
         guard phase != "before" else { return }
         DispatchQueue.main.async { [weak session] in
             guard let session, let window = session.scene?.keyWindow else { return }
@@ -1039,4 +1422,98 @@ enum DYLandscapeTrace {
         return note.userInfo?["phase"] as? String
     }
 }
+
+@MainActor
+private final class DYShortRotationFrameProbe {
+    private let scene: Int
+    private let entering: Bool
+    private let tapped = CACurrentMediaTime()
+    private var requested: CFTimeInterval?
+    private var effectiveAt: CFTimeInterval?
+    private var overlayAt: CFTimeInterval?
+    private var generation: Int?
+    private var lastFrame: CFTimeInterval
+    private var maxGap: CFTimeInterval = 0
+    private var over33ms = 0
+    private var link: CADisplayLink?
+
+    var isMeasuring: Bool { link != nil }
+
+    @MainActor
+    private final class DisplayTarget: NSObject {
+        weak var probe: DYShortRotationFrameProbe?
+
+        @objc func tick(_ link: CADisplayLink) {
+            guard let probe else { link.invalidate(); return }
+            probe.frame()
+        }
+    }
+
+    init(scene: Int, entering: Bool) {
+        self.scene = scene
+        self.entering = entering
+        lastFrame = tapped
+        let target = DisplayTarget()
+        target.probe = self
+        let link = CADisplayLink(target: target, selector: #selector(DisplayTarget.tick(_:)))
+        self.link = link
+        link.add(to: .main, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
+            self?.finish(reason: "timeout")
+        }
+    }
+
+    private func frame() {
+        let now = CACurrentMediaTime()
+        let gap = now - lastFrame
+        lastFrame = now
+        maxGap = max(maxGap, gap)
+        if gap > 0.033 { over33ms += 1 }
+    }
+
+    func request(_ request: DYLandscapeCoordinator.Request) {
+        guard isMeasuring, requested == nil, request.target.isLandscape == entering else { return }
+        requested = CACurrentMediaTime()
+        generation = request.generation
+    }
+
+    func effective(_ orientation: UIInterfaceOrientation) {
+        guard isMeasuring, requested != nil, effectiveAt == nil,
+              entering ? orientation.isLandscape : orientation == .portrait else { return }
+        effectiveAt = CACurrentMediaTime()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            self?.finish(reason: "settled")
+        }
+    }
+
+    func overlay(visible: Bool) {
+        guard isMeasuring, visible == entering, overlayAt == nil else { return }
+        overlayAt = CACurrentMediaTime()
+    }
+
+    func failure(generation: Int) {
+        if self.generation == generation { finish(reason: "request-failed") }
+    }
+
+    func finishEntry(reason: String) {
+        if entering { finish(reason: reason) }
+    }
+
+    func finish(reason: String) {
+        guard let link else { return }
+        frame()
+        link.invalidate()
+        self.link = nil
+        func timestamp(_ value: CFTimeInterval?) -> String {
+            value.map { String(format: "%.4f", $0) } ?? "-"
+        }
+        let direction = entering ? "enter" : "back"
+        let overlayEvent = entering ? "overlayShown" : "overlayHidden"
+        let maxGapMs = String(format: "%.2f", maxGap * 1_000)
+        ddWrite("DDLAND short-frames scene=\(scene) direction=\(direction) gen=\(generation.map(String.init) ?? "-") "
+                + "tap=\(timestamp(tapped)) request=\(timestamp(requested)) effective=\(timestamp(effectiveAt)) "
+                + "\(overlayEvent)=\(timestamp(overlayAt)) maxGapMs=\(maxGapMs) over33ms=\(over33ms) reason=\(reason)")
+    }
+}
+
 #endif

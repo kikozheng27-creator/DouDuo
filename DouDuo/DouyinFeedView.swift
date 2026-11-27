@@ -2008,8 +2008,17 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
     @State private var wideHostVisible = false
-    @Environment(\.dyLandscapeSession) private var landscapeSession
-    @State private var liveControlsVisible: Bool?
+    @Environment(\.dyLandscapeSession) var landscapeSession
+    @Environment(\.scenePhase) var shortScenePhase
+    @State var shortLandscape = DYShortLandscapeHostState()
+    @State private var landscapeBars: [DYLandscapeRegistration.Owner: Bool] = [:]
+    private var landscapeControlsVisible: Bool? { landscapeControlsVisibility(landscapeBars) }
+
+    var shortHostSelected: Bool { tab == .recommend }
+    var shortPresenterBusy: Bool { web != nil || overlayOpen || showSettings || showAppLogin || showMessages }
+    var shortCleanScreen: Bool { cleanScreen }
+    var shortCommentsOpen: Bool { commentsOpen }
+    var shortVideoInteractive: Bool { !shortCommentsOpen && !shortCleanScreen && !showSearch }
 
     private var immersiveOn: Bool {
         DYImmersiveState.shared.on && tab != .live && !(tab == .recommend && current?.live != nil)
@@ -2022,7 +2031,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             layoutRoot
                 .ignoresSafeArea(edges: [.top, .horizontal])
                 .environment(\.dyRootRailTab, (railMode && tab != .live) ? tab : nil)
-            if !railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !immersiveOn {
+            if !hidesShortChrome, !railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !immersiveOn {
                 VStack(spacing: 6) {
                     topBar
                 }
@@ -2038,13 +2047,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         .overlayPreferenceValue(DYFeedRailPreference.self) { entries in
-            if railMode, !commentsOpen {
+            if !hidesShortChrome, railMode, !commentsOpen {
                 let entry = entries.first { $0.tab == tab && (tab != .recommend || $0.id == currentID) }
                 rootActionRail(entry, selector: false)
             }
         }
         .overlay {
-            if railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen {
+            if !hidesShortChrome, railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen {
                 if tab == .live, layoutAModuleAnchor.active, feedHost.width > 1 {
                     layoutAModuleButton.modifier(DYRailInputLock())
                 } else if tab == .live, !live.entered {
@@ -2056,7 +2065,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }
         // 放在全部菜单栏 overlay 之后，确保发送键视觉和触摸层级都在最前。
         .overlayPreferenceValue(DYFeedComposerPreference.self) { entries in
-            if let composer = entries.first(where: { $0.tab == tab && (tab != .recommend || $0.id == currentID) }) {
+            if !hidesShortChrome,
+               let composer = entries.first(where: { $0.tab == tab && (tab != .recommend || $0.id == currentID) }) {
                 composer.content
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
@@ -2095,10 +2105,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .coordinateSpace(.named("douduo.feed"))
         .environment(\.dyCommentsOpen, commentsOpen)
         // 外屏叠放评论时状态栏让位（与经典首页同口径）
-        .onPreferenceChange(DYLiveSystemBarsKey.self) { liveControlsVisible = $0 }
+        .onPreferenceChange(DYLandscapeSystemBarsKey.self) { landscapeBars = $0 }
         .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
                                      usesHorizontalStatus: horizontalCommentStatus,
-                                     liveControlsVisible: tab == .live ? liveControlsVisible : nil))
+                                     liveControlsVisible: landscapeControlsVisible))
         // 直播间返回键只保留 DYLiveRoomPage 里那一颗画面内「返回」胶囊：
         // 主视图不挂 NavigationStack / toolbar，避免 Duo 系统侧栏再渲染一个重复的返回按钮。
     }
@@ -2258,13 +2268,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             // 列表非空时把 nil 顶回上一个；刷新 / 重载会先清空列表再置 nil，不受影响。
             if new == nil, let old, feed.items.contains(where: { $0.id == old }) { currentID = old; return }
             // 2A 提前起播时收尾动画还没停：等它停了再同步滚动位置，免得和收尾动画抢位置
-            let wait = DYPagingDelegate.settleEndsAt - CACurrentMediaTime()
-            if wait > 0 {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64((wait + 0.02) * 1_000_000_000))
-                    if currentID == new { scrollID = new }
-                }
-            } else { scrollID = new }
+            syncRecommendationScroll(to: new)
             // 滑动起播那一帧的主线程耗时：超 16ms 就是肉眼可见的顿挫，分段记下来定位
             let t0 = CACurrentMediaTime()
             DYSwipeProbe.mark("curID(\(new?.suffix(4) ?? "-"))")
@@ -2330,7 +2334,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     }
 
     var body: some View {
-        loadedFeed
+        withShortLandscape(loadedFeed)
         .modifier(DYAIHostLifetime(host: aiHost,
                                    selection: .init(channel: tab, awemeID: commentItem?.id)))
         .onReceive(aiHost.openAI) { id in
@@ -2348,6 +2352,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .environment(\.dyOpenSettings, { showSettings = true })
         .dyLandscapeSheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
+            syncShortContext()
             if feed.offlinePlayback { Task { await updateOfflineFeed(true, refresh: true) } }
         }) {
             DYSettingsScreen(onCacheCleared: { focusCurrent() },
@@ -2952,7 +2957,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             } else {
                 // 四种界面共用同一个分页器（含「更快」收尾），见 DYFeedPager.swift
                 DYFeedPager(items: feed.items, currentID: $currentID, scrollID: $scrollID,
-                            userScrolling: $userScrolling, scrollEndTask: $scrollEndTask) { item, isCurrentItem in
+                            userScrolling: $userScrolling, scrollEndTask: $scrollEndTask,
+                            landscapeHostToken: shortLandscape.token) { item, isCurrentItem in
                     if let live = item.live {
                         DYFeedLivePage(item: item, live: live,
                                        isCurrent: isCurrentItem && web == nil && tab == .recommend && !overlayOpen && !showSettings,
@@ -2996,7 +3002,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            moreExtras: extras,
                            onEnded: { playNext(after: item.id) },
                            chromeModeSelection: tab == .recommend ? Binding(
-                               get: { chromeModeRaw }, set: switchChromeMode) : nil)
+                               get: { chromeModeRaw }, set: switchChromeMode) : nil,
+                           shortLandscape: shortLandscapeActions(for: item.id))
             .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
     }
@@ -3248,6 +3255,7 @@ struct DYVideoPage: View {
     var onNavigateLeft: (() -> Void)? = nil
     var onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
+    let shortLandscape: DYShortLandscapeActions?
     let chromeModeSelection: Binding<String>?
     init(item: DYAweme, isCurrent: Bool, insets: EdgeInsets, resume: Double?, liked: Bool, collected: Bool,
          onLike: @escaping () -> Void, onCollect: @escaping () -> Void, onDoubleTap: @escaping () -> Void,
@@ -3258,7 +3266,7 @@ struct DYVideoPage: View {
          onShowFollowing: (() -> Void)? = nil, onNavigateLeft: (() -> Void)? = nil, onBack: (() -> Void)? = nil,
          onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil,
          onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil,
-         chromeModeSelection: Binding<String>? = nil) {
+         chromeModeSelection: Binding<String>? = nil, shortLandscape: DYShortLandscapeActions? = nil) {
         self.item = item; self.isCurrent = isCurrent; self.insets = insets; self.resume = resume
         self.liked = liked; self.collected = collected
         self.onLike = onLike; self.onCollect = onCollect; self.onDoubleTap = onDoubleTap
@@ -3272,6 +3280,7 @@ struct DYVideoPage: View {
         self.onChannelDrag = onChannelDrag
         self.onChannelDragEnd = onChannelDragEnd
         self.chromeModeSelection = chromeModeSelection
+        self.shortLandscape = shortLandscape
     }
 
     var body: some View {
@@ -3282,14 +3291,14 @@ struct DYVideoPage: View {
                     onDoubleTap: onDoubleTap, onComments: onComments, onAuthor: onAuthor,
                     onSavePosition: onSavePosition, preloader: preloader, bridge: bridge, onToast: onToast,
                     onDislike: onDislike, onEnded: onEnded, onShowFollowing: onShowFollowing, onNavigateLeft: onNavigateLeft,
-                    onChannelDrag: onChannelDrag, onChannelDragEnd: onChannelDragEnd)
+                    onChannelDrag: onChannelDrag, onChannelDragEnd: onChannelDragEnd, shortLandscape: shortLandscape)
             } else {
                 DYUpstreamVideoPage(item: item, isCurrent: isCurrent && !searchCoversVideo && !filterPresented, insets: insets, resume: resume,
                     liked: liked, collected: collected, onLike: onLike, onCollect: onCollect,
                     onDoubleTap: onDoubleTap, onComments: onComments, onSearch: onSearch, onAuthor: onAuthor,
                     onSavePosition: onSavePosition, preloader: preloader, bridge: bridge, onToast: onToast,
                     onDislike: onDislike, moreExtras: moreExtras, onEnded: onEnded, onBack: onBack ?? standaloneBack,
-                    chromeModeSelection: chromeModeSelection)
+                    chromeModeSelection: chromeModeSelection, shortLandscape: shortLandscape)
             }
         }
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
@@ -3445,8 +3454,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
     @State private var wideHostVisible = false
-    @Environment(\.dyLandscapeSession) private var landscapeSession
-    @State private var liveControlsVisible: Bool?
+    @Environment(\.dyLandscapeSession) var landscapeSession
+    @Environment(\.scenePhase) var shortScenePhase
+    @State var shortLandscape = DYShortLandscapeHostState()
+    @State private var landscapeBars: [DYLandscapeRegistration.Owner: Bool] = [:]
+    private var landscapeControlsVisible: Bool? { landscapeControlsVisibility(landscapeBars) }
     @State private var topChrome = CGRect.zero
     /// Duo 横置（合屏外屏或完全展开内屏；半折不算）。
     @State private var duoLandscape = false
@@ -3463,7 +3475,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private var sidePanelOpen: Bool {
         !showSearch && (residentComments || (supportsSidePanel && (authorTarget != nil || (showComments && !presentsLandscapeComments))))
     }
-    private var hidesVideoChrome: Bool { (!showSearch && (showComments || residentComments || authorTarget != nil)) || liveRoomOpen }
+    private var hidesVideoChrome: Bool { hidesShortChrome || (!showSearch && (showComments || residentComments || authorTarget != nil)) || liveRoomOpen }
     private var innerPortrait: Bool { stacksLandscapeComments && !hingeClosed }
     private var compactDuoHeader: Bool { hingeClosed || innerPortrait }
     private var anchorsHeaderToWindow: Bool { horizontalCommentStatus || compactDuoHeader }
@@ -3666,13 +3678,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             // 列表非空时把 nil 顶回上一个；刷新 / 重载会先清空列表再置 nil，不受影响。
             if new == nil, let old, feed.items.contains(where: { $0.id == old }) { currentID = old; return }
             // 2A 提前起播时收尾动画还没停：等它停了再同步滚动位置，免得和收尾动画抢位置
-            let wait = DYPagingDelegate.settleEndsAt - CACurrentMediaTime()
-            if wait > 0 {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64((wait + 0.02) * 1_000_000_000))
-                    if currentID == new { scrollID = new }
-                }
-            } else { scrollID = new }
+            syncRecommendationScroll(to: new)
             // 滑动起播那一帧的主线程耗时：超 16ms 就是肉眼可见的顿挫，分段记下来定位
             let t0 = CACurrentMediaTime()
             DYSwipeProbe.mark("curID(\(new?.suffix(4) ?? "-"))")
@@ -3717,6 +3723,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .environment(\.dyOpenSettings, { showSettings = true })
         .dyLandscapeSheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
+            syncShortContext()
             if feed.offlinePlayback { Task { await updateOfflineFeed(true, refresh: true) } }
         }) {
             DYSettingsScreen(onCacheCleared: { focusCurrent() },
@@ -3768,7 +3775,24 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                                 (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)))
     }
 
+    var shortHostSelected: Bool { mainTab == .home && tab == .recommend }
+    var shortPresenterBusy: Bool { web != nil || overlayOpen || showSettings || showAppLogin || authorTarget != nil }
+    var shortCleanScreen: Bool { cleanScreen }
+    var shortCommentsOpen: Bool { showComments || residentComments }
+    var shortVideoInteractive: Bool {
+        !shortCommentsOpen && !shortCleanScreen && !showSearch &&
+            !playbackSuspended && !channelSettling && channelNeighbor == nil
+    }
+
     private var systemTabs: some View {
+        withShortLandscape(classicTabs, usesClassicPanel: true)
+            .environment(\.dyForwardOpenChat, { receipt in
+                forwardedChat = receipt
+                mainTab = .messages
+            })
+    }
+
+    private var classicTabs: some View {
         TabView(selection: Binding(get: { mainTab }, set: { mainTab = $0 })) {
             Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
                 DYMineScreen(bridge: bridge,
@@ -3804,7 +3828,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
                         // Non-folding devices use the custom header. An empty native
                         // navigation bar would intercept its taps and cover Search.
-                        .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
+                        .toolbarVisibility(hidesShortChrome || liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
                         .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .bottomBar)
                         .toolbarColorScheme(.dark, for: .navigationBar, .bottomBar)
                         .toolbarMinimizationBehavior(.never, for: .navigationBar)
@@ -3815,7 +3839,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
                         .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
                                                      usesHorizontalStatus: horizontalCommentStatus,
-                                                     liveControlsVisible: tab == .live ? liveControlsVisible : nil))
+                                                     liveControlsVisible: landscapeControlsVisible))
                 }
                 .tint(nil)
             }
@@ -3825,7 +3849,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             mainTab = .messages
         })
         .overlay(alignment: .bottom) {
-            if !DYClassicBarState.shared.hidden.contains(mainTab) {
+            if !hidesShortChrome, !DYClassicBarState.shared.hidden.contains(mainTab) {
                 DYClassicBottomBarHost(tab: mainTab, unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
                                    onSelect: { target in
                                        mainTab = target
@@ -3841,9 +3865,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .tint(theme.accent.color(for: scheme))
         .toolbarColorScheme(mainTab == .home ? .dark : nil, for: .tabBar)
         // The tab container owns the system status bar when the toolbar axis changes.
-        .onPreferenceChange(DYLiveSystemBarsKey.self) { liveControlsVisible = $0 }
+        .onPreferenceChange(DYLandscapeSystemBarsKey.self) { landscapeBars = $0 }
         .dyFeedSystemBars(hidesCommentStatus: mainTab == .home && hidesCommentStatus,
-                          liveControlsVisible: mainTab == .home && tab == .live ? liveControlsVisible : nil)
+                          liveControlsVisible: mainTab == .home ? landscapeControlsVisible : nil)
         .overlay {
             if !hidesVideoChrome, !cleanScreen, let openAIAction {
                 DYAIBubbleOverlay(anchors: aiBubbleAnchors, onOpenAI: openAIAction)
@@ -3954,6 +3978,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private func selectTab(_ target: DYTab) {
         DYLiveModel.log("DDTAB select target=\(target) from=\(tab) screen=classic settling=\(channelSettling) width=\(Int(channelWidth))")
         guard tab != target, !channelSettling else { return }
+        if shortPagingLocked {
+            Task {
+                guard await waitForShortLandscapeExit() else { return }
+                selectTab(target)
+            }
+            return
+        }
         showComments = false
         authorTarget = nil
         guard channelWidth > 1 else {
@@ -3976,7 +4007,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     private func applyChannelDrag(translation: CGFloat, width: CGFloat) {
-        guard !channelSettling else { return }
+        guard !shortPagingLocked, !channelSettling else { return }
         let width = width > 1 ? width : channelWidth
         guard width > 1 else { return }
         let drag = DYClassicChannelDrag.update(tab: tab, translation: translation, width: width)
@@ -3986,7 +4017,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     private func endChannelDrag(translation: CGFloat, predicted: CGFloat, width: CGFloat, cancelled: Bool) {
-        guard !channelSettling else { return }
+        guard !shortPagingLocked, !channelSettling else { return }
         let width = width > 1 ? width : channelWidth
         if DYClassicChannelDrag.opensAuthor(authorEdge: channelAuthorEdge, translation: translation,
                                             predicted: predicted, width: width, cancelled: cancelled) {
@@ -4009,14 +4040,17 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     private func commitChannelDrag(to dest: DYTab, duration: TimeInterval = 0.22) {
-        guard !channelSettling, dest != tab else { cancelChannelDrag(); return }
+        guard !shortPagingLocked, !channelSettling, dest != tab else { cancelChannelDrag(); return }
         let tabs = DYClassicChannelDrag.order
         let forward = (tabs.firstIndex(of: dest) ?? 0) > (tabs.firstIndex(of: tab) ?? 0)
         channelSettling = true
         withAnimation(.easeOut(duration: duration)) { channelFraction = forward ? -1 : 1 }
         let wait = UInt64(duration * 1000) + 30
+        let source = tab
+        let attachment = shortLandscape.attachment
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(wait))
+            do { try await Task.sleep(for: .milliseconds(wait)) } catch { return }
+            guard shortLandscape.attachment == attachment, tab == source, channelNeighbor == dest else { return }
             finishChannel(at: dest)
         }
     }
@@ -4027,30 +4061,35 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         withAnimation(.easeOut(duration: 0.22)) { channelFraction = 0 }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(230))
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                channelFraction = 0
-                channelNeighbor = nil
-                channelAuthorEdge = false
-                channelSettling = false
-            }
+            resetChannelDrag()
+        }
+    }
+
+    private func resetChannelDrag() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            channelFraction = 0
+            channelNeighbor = nil
+            channelAuthorEdge = false
+            channelSettling = false
         }
     }
 
     private func finishChannel(at target: DYTab) {
-        playbackSuspended = true
+        if !shortPagingLocked { playbackSuspended = true }
+        let source = tab
+        let attachment = shortLandscape.attachment
         Task { @MainActor in
+            defer {
+                playbackSuspended = false
+                if channelNeighbor == target { resetChannelDrag() }
+            }
+            guard await waitForShortLandscapeExit(), shortLandscape.attachment == attachment,
+                  tab == source, channelNeighbor == target else { return }
             var transaction = Transaction()
             transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                tab = target
-                channelFraction = 0
-                channelNeighbor = nil
-                channelAuthorEdge = false
-                channelSettling = false
-            }
-            playbackSuspended = false
+            withTransaction(transaction) { tab = target }
         }
     }
 
@@ -4117,9 +4156,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .offset(y: anchorsHeaderToWindow ? -header.frame(in: .global).minY : 0)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("douyin.feed.header")
-                .opacity(cleanScreen || liveRoomOpen || presentsLandscapeComments ? 0 : 1)
-                .allowsHitTesting(!cleanScreen && !liveRoomOpen && !(compactDuoHeader && showComments))
-                .accessibilityHidden(cleanScreen || liveRoomOpen || presentsLandscapeComments)
+                .opacity(hidesShortChrome || cleanScreen || liveRoomOpen || presentsLandscapeComments ? 0 : 1)
+                .allowsHitTesting(!hidesShortChrome && !cleanScreen && !liveRoomOpen && !(compactDuoHeader && showComments))
+                .accessibilityHidden(hidesShortChrome || cleanScreen || liveRoomOpen || presentsLandscapeComments)
             }
             .ignoresSafeArea(.container, edges: anchorsHeaderToWindow ? .top : [])
         }
@@ -4251,7 +4290,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 // 四种界面共用同一个分页器（含「更快」收尾），见 DYFeedPager.swift
                 DYFeedPager(items: feed.items, currentID: $currentID, scrollID: $scrollID,
                             userScrolling: $userScrolling, scrollEndTask: $scrollEndTask,
-                            pageAxes: [.horizontal, .vertical]) { item, isCurrentItem in
+                            pageAxes: [.horizontal, .vertical],
+                            landscapeHostToken: shortLandscape.token) { item, isCurrentItem in
                     if let live = item.live {
                         DYFeedLivePage(item: item, live: live,
                                        isCurrent: audible && isCurrentItem && web == nil && !overlayOpen && !showSettings,
@@ -4295,7 +4335,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                            onChannelDrag: interactive ? { dx, width in applyChannelDrag(translation: dx, width: width) } : nil,
                            onChannelDragEnd: interactive ? { dx, predicted, width, cancelled in
                                endChannelDrag(translation: dx, predicted: predicted, width: width, cancelled: cancelled)
-                           } : nil)
+                           } : nil,
+                           shortLandscape: shortLandscapeActions(for: item.id))
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
     }
 
@@ -4371,6 +4412,13 @@ struct DYUpstreamVideoPage: View {
     private var showsOnlyBack: Bool { cleanScreen && commentsOpen && onBack != nil }
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    let shortLandscape: DYShortLandscapeActions?
+    private var shortFullscreen: Bool {
+        guard let shortLandscape else { return false }
+        return landscapeSession?.shortChromeOwner == shortLandscape.owner
+    }
+
     let item: DYAweme
     let isCurrent: Bool
     let insets: EdgeInsets
@@ -4420,7 +4468,8 @@ struct DYUpstreamVideoPage: View {
          preloader: DYPreloader, bridge: DouyinBridge? = nil, onToast: ((String) -> Void)? = nil,
          onDislike: (() -> Void)? = nil, moreExtras: AnyView = AnyView(EmptyView()),
          onEnded: (() -> Void)? = nil, onBack: (() -> Void)? = nil,
-         chromeModeSelection: Binding<String>? = nil) {
+         chromeModeSelection: Binding<String>? = nil, shortLandscape: DYShortLandscapeActions? = nil) {
+        self.shortLandscape = shortLandscape
         self.item = item; self.isCurrent = isCurrent; self.insets = insets; self.resume = resume
         self.liked = liked; self.collected = collected
         self.onLike = onLike; self.onCollect = onCollect; self.onDoubleTap = onDoubleTap
@@ -4466,7 +4515,11 @@ struct DYUpstreamVideoPage: View {
                                     videoAspect: item.height > 0 ? item.width / item.height : 0,
                                     headEndSeconds: nil,
                                     continuationURL: nil,
-                                    boost: boost)
+                                    boost: boost,
+                                    shortLandscape: shortLandscape.map {
+                                        DYShortLandscapeVideo(actions: $0, liked: liked, collected: collected,
+                                                              hasInput: dm.showInput, toggleLike: onLike, toggleCollect: onCollect)
+                                    })
                     .environment(\.duoCleanScreen, cleanScreen)
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
@@ -4484,7 +4537,7 @@ struct DYUpstreamVideoPage: View {
                                })
             }
 
-            if heart && !cleanScreen {
+            if !shortFullscreen && heart && !cleanScreen {
                 Image(systemName: "heart.fill")
                     .font(.system(size: theme.typography.pointSize(.splash)))
                     .scaleEffect(1.7)
@@ -4494,7 +4547,7 @@ struct DYUpstreamVideoPage: View {
                     .allowsHitTesting(false)
             }
 
-            if commentsOpen && !showsOnlyBack {
+            if shortFullscreen || (commentsOpen && !showsOnlyBack) {
                 // 评论打开：视频上的按钮 / 信息全部收起，评论在最顶层
             } else if chromeMode.usesRail {
                 // 简洁 / 极简：整组按钮跟着系统侧栏边缘走
@@ -4532,15 +4585,15 @@ struct DYUpstreamVideoPage: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if !cleanScreen, dm.showInput, rootRailTab == nil || onBack != nil {
+            if !shortFullscreen, !cleanScreen, dm.showInput, rootRailTab == nil || onBack != nil {
                 DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 12) + 6)
             }
         }
-        .preference(key: DYFeedInputActivePreference.self, value: isCurrent && !cleanScreen && dm.showInput)
+        .preference(key: DYFeedInputActivePreference.self, value: !shortFullscreen && isCurrent && !cleanScreen && dm.showInput)
         .preference(key: DYFeedWorkControlsPreference.self, value: isCurrent && onBack == nil)
         .preference(key: DYFeedComposerPreference.self, value: composerEntry)
         .preference(key: DYFeedRailPreference.self, value: railEntry(fg))
-        .preference(key: DYTouchpadActionsKey.self, value: isCurrent && onBack == nil ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg))) : nil)
+        .preference(key: DYTouchpadActionsKey.self, value: !shortFullscreen && isCurrent && onBack == nil ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg))) : nil)
         .animation(.snappy, value: heart)
         .onChange(of: isCurrent) { _, c in
             if !c { closeDanmakuInput() }
@@ -4564,13 +4617,13 @@ struct DYUpstreamVideoPage: View {
     }
 
     private var composerEntry: [DYFeedComposerEntry] {
-        guard isCurrent, !cleanScreen, dm.showInput, onBack == nil, let rootRailTab else { return [] }
+        guard !shortFullscreen, isCurrent, !cleanScreen, dm.showInput, onBack == nil, let rootRailTab else { return [] }
         return [DYFeedComposerEntry(id: item.id, tab: rootRailTab,
                                    content: AnyView(DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, 8)))]
     }
 
     private func railEntry(_ fg: Color) -> [DYFeedRailEntry] {
-        guard isCurrent, onBack == nil, let rootRailTab else { return [] }
+        guard !shortFullscreen, isCurrent, onBack == nil, let rootRailTab else { return [] }
         return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(actions(fg)))]
     }
 
@@ -4926,6 +4979,13 @@ struct DYClassicVideoPage: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dyExpandVideoCaption) private var expandVideoCaption
     @Environment(\.dyInlineCommentVisible) private var inlineCommentVisible
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    let shortLandscape: DYShortLandscapeActions?
+    private var shortFullscreen: Bool {
+        guard let shortLandscape else { return false }
+        return landscapeSession?.shortChromeOwner == shortLandscape.owner
+    }
+
     let item: DYAweme
     let isCurrent: Bool
     let insets: EdgeInsets
@@ -4977,7 +5037,9 @@ struct DYClassicVideoPage: View {
          onEnded: (() -> Void)? = nil,
          onShowFollowing: (() -> Void)? = nil, onNavigateLeft: (() -> Void)? = nil,
          onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil,
-         onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil) {
+         onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil,
+         shortLandscape: DYShortLandscapeActions? = nil) {
+        self.shortLandscape = shortLandscape
         self.item = item; self.isCurrent = isCurrent; self.insets = insets; self.resume = resume
         self.liked = liked; self.collected = collected
         self.onLike = onLike; self.onCollect = onCollect; self.onDoubleTap = onDoubleTap
@@ -5029,7 +5091,11 @@ struct DYClassicVideoPage: View {
                                     onContextMenu: { if !cleanScreen { showOptions = true } },
                                     boost: boost,
                                     onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
-                                    onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
+                                    onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd,
+                                    shortLandscape: shortLandscape.map {
+                                        DYShortLandscapeVideo(actions: $0, liked: liked, collected: collected,
+                                                              hasInput: dm.showInput, toggleLike: onLike, toggleCollect: onCollect)
+                                    })
                     .environment(\.duoContentInsets, contentInsets)
                     .environment(\.dyUsesClassicVideoLayout, true)
             } else if usesOfflineFile {
@@ -5048,7 +5114,7 @@ struct DYClassicVideoPage: View {
                                })
             }
 
-            if heart && !cleanScreen {
+            if !shortFullscreen && heart && !cleanScreen {
                 Image(systemName: "heart.fill")
                     .font(.system(size: theme.typography.pointSize(.splash)))
                     .scaleEffect(1.7)
@@ -5058,7 +5124,7 @@ struct DYClassicVideoPage: View {
                     .allowsHitTesting(false)
             }
 
-            if !cleanScreen && !inlineCommentVisible {
+            if !shortFullscreen && !cleanScreen && !inlineCommentVisible {
                 info(fg)
                     .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .leading)
                     .padding(.trailing, bottomBar > 0 ? railWidth + chromeSidePadding * 2 : 0)
@@ -5069,7 +5135,7 @@ struct DYClassicVideoPage: View {
             }
         }
         .overlay(alignment: .trailing) {
-            if !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
+            if !shortFullscreen && !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
                 let rail = actionCapsule(fg, anchors: systemBars && isCurrent ? bubbleAnchors : nil)
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
@@ -5088,11 +5154,11 @@ struct DYClassicVideoPage: View {
             }
         }
         .preference(key: DYActiveVideoActionsKey.self,
-                    value: systemBars && isCurrent && !inlineNavigation ? toolbarActions(fg) : nil)
+                    value: !shortFullscreen && systemBars && isCurrent && !inlineNavigation ? toolbarActions(fg) : nil)
         .preference(key: DYTouchpadActionsKey.self,
-                    value: isCurrent && !inlineNavigation ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
+                    value: !shortFullscreen && isCurrent && !inlineNavigation ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
         .overlay(alignment: .bottom) {
-            if dm.showInput { DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 0) + 4) }
+            if !shortFullscreen && dm.showInput { DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 0) + 4) }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: liked) { old, new in !old && new }
         .dyBottomSheet(isPresented: $showShare, kind: .share) {

@@ -17,31 +17,31 @@ let generation = UUID()
 let load = DYLiveLandscapeContext.Load(generation: generation, id: 1)
 let replacement = DYLiveLandscapeContext.Load(generation: generation, id: 2)
 let nextGeneration = DYLiveLandscapeContext.Load(generation: UUID(), id: 1)
-let wide = CGSize(width: 120, height: 100)
-let tall = CGSize(width: 100, height: 120)
-let nearSquare = CGSize(width: 119, height: 100)
+let wide = DYLandscapeSize(width: 120, height: 100)
+let tall = DYLandscapeSize(width: 100, height: 120)
+let nearSquare = DYLandscapeSize(width: 119, height: 100)
 
 func context(room: String? = "room", selected: Bool = true, entered: Bool = true,
              visible: Bool = true, covered: Bool = false, pip: Bool = false, ready: Bool = true,
              current: DYLiveLandscapeContext.Load? = load, measured: DYLiveLandscapeContext.Load? = load,
-             size: CGSize = wide) -> DYLiveLandscapeContext {
+             size: DYLandscapeSize = wide) -> DYLiveLandscapeContext {
     DYLiveLandscapeContext(roomID: room, selected: selected, entered: entered, visible: visible,
                            covered: covered, pipOwnsPlayback: pip, ready: ready,
                            currentLoad: current, measuredLoad: measured, videoSize: size)
 }
 
-var registration = DYLiveLandscapeRegistration()
-precondition(!registration.register(context(selected: false), token: host))
+var registration = DYLandscapeRegistration()
+precondition(!registration.register(.live(context(selected: false)), token: host))
 precondition(!registration.shouldSample(fullscreen: nil))
-precondition(registration.register(context(), token: host))
+precondition(registration.register(.live(context()), token: host))
 let owner = registration.entryOwner!
-precondition(owner == .init(token: host, roomID: "room"))
+precondition(owner == .init(token: host, id: "room", kind: .live))
 precondition(registration.shouldSample(fullscreen: nil))
-precondition(!registration.update(context(), token: host))
+precondition(!registration.update(.live(context()), replacing: owner))
 
-func verify(_ snapshot: DYLiveLandscapeContext, entry: Bool, retention: DYLiveLandscapeRegistration.Retention) {
+func verify(_ snapshot: DYLiveLandscapeContext, entry: Bool, retention: DYLandscapeRegistration.Retention) {
     var state = registration
-    precondition(state.update(snapshot, token: host))
+    precondition(state.update(.live(snapshot), replacing: owner))
     precondition((state.entryOwner != nil) == entry)
     precondition(state.shouldSample(fullscreen: nil) == entry)
     precondition(state.retention(for: owner) == retention)
@@ -57,29 +57,30 @@ verify(context(current: replacement, measured: replacement), entry: true, retent
 verify(context(current: replacement, measured: replacement, size: tall), entry: false, retention: .portraitStream)
 verify(context(size: nearSquare), entry: false, retention: .keep)
 verify(context(size: .zero), entry: false, retention: .keep)
-verify(context(size: CGSize(width: CGFloat.infinity, height: 100)), entry: false, retention: .keep)
+verify(context(size: DYLandscapeSize(width: CGFloat.infinity, height: 100)), entry: false, retention: .keep)
 verify(context(pip: true), entry: false, retention: .keep)
 verify(context(pip: true, size: tall), entry: false, retention: .keep)
 verify(context(size: tall), entry: false, retention: .portraitStream)
 verify(context(visible: false, covered: true), entry: false, retention: .covered)
 verify(context(covered: true, pip: true, ready: false), entry: false, retention: .covered)
-verify(context(visible: false), entry: false, retention: .roomChanged)
-verify(context(entered: false), entry: false, retention: .roomChanged)
-verify(context(selected: false), entry: false, retention: .roomChanged)
-verify(context(room: "new"), entry: true, retention: .roomChanged)
-verify(context(room: nil), entry: false, retention: .roomChanged)
+verify(context(visible: false), entry: false, retention: .itemChanged)
+verify(context(entered: false), entry: false, retention: .itemChanged)
+verify(context(selected: false), entry: false, retention: .itemChanged)
+verify(context(room: "new"), entry: true, retention: .itemChanged)
+verify(context(room: nil), entry: false, retention: .itemChanged)
 
-precondition(registration.register(context(room: "new"), token: newHost))
-precondition(!registration.update(context(), token: host))
-precondition(!registration.clear(token: host))
-precondition(registration.retention(for: owner) == .roomChanged)
-precondition(registration.entryOwner == .init(token: newHost, roomID: "new"))
-precondition(registration.clear(token: newHost))
-precondition(!registration.update(context(), token: newHost))
+precondition(registration.register(.live(context(room: "new")), token: newHost))
+precondition(!registration.update(.live(context()), replacing: owner))
+precondition(!registration.clear(owner))
+precondition(registration.retention(for: owner) == .itemChanged)
+let newOwner = DYLandscapeRegistration.Owner(token: newHost, id: "new", kind: .live)
+precondition(registration.entryOwner == newOwner)
+precondition(registration.clear(newOwner))
+precondition(!registration.update(.live(context()), replacing: newOwner))
 precondition(!registration.shouldSample(fullscreen: nil))
 
-precondition(registration.register(context(), token: host))
-precondition(registration.update(context(ready: false), token: host))
+precondition(registration.register(.live(context()), token: host))
+precondition(registration.update(.live(context(ready: false)), replacing: owner))
 precondition(registration.shouldSample(fullscreen: owner))
 precondition(DYLandscapePolicy.decision(mode: .experiment, eligibility: .outerConfirmed,
     orientation: .left, attitude: .portrait, armed: true) == .exit)
@@ -87,7 +88,7 @@ precondition(DYLandscapePolicy.decision(mode: .off, eligibility: .outerConfirmed
     orientation: nil, attitude: .landscapeLeft, armed: true) == .none)
 precondition(!DYLandscapePolicy.rearmed(false, after: .landscapeLeft))
 precondition(DYLandscapePolicy.rearmed(false, after: .portrait))
-typealias Coordinator = DYLiveLandscapeCoordinator
+typealias Coordinator = DYLandscapeCoordinator
 typealias Target = DYLandscapeRotation.Target
 
 func request(_ effect: Coordinator.Effect, targeting target: Target) -> Coordinator.Request {
@@ -99,17 +100,17 @@ func request(_ effect: Coordinator.Effect, targeting target: Target) -> Coordina
 
 func sample(_ attitude: DYDeviceAttitude, _ coordinator: inout Coordinator,
             mode: DYLandscapeMode = .experiment, presented: Bool = false) -> Coordinator.Effect {
-    coordinator.sample(attitude, mode: mode, eligibility: .outerConfirmed, live: registration, presented: presented)
+    coordinator.sample(attitude, mode: mode, eligibility: .outerConfirmed, registration: registration, presented: presented)
 }
 
 func geometry(_ actual: Target?, _ coordinator: inout Coordinator, at time: TimeInterval,
-              live: DYLiveLandscapeRegistration? = nil) -> Coordinator.Effect {
-    coordinator.observe(actual, at: time, process: true, enforcePortrait: true, live: live ?? registration)
+              live: DYLandscapeRegistration? = nil) -> Coordinator.Effect {
+    coordinator.observe(actual, at: time, process: true, enforcePortrait: true, registration: live ?? registration)
 }
 
 func failure(_ issued: Coordinator.Request, _ coordinator: inout Coordinator, actual: Target? = .landscape(.right),
-             at time: TimeInterval = 2, live: DYLiveLandscapeRegistration? = nil) -> Coordinator.Effect {
-    coordinator.requestFailed(issued, actual: actual, at: time, enforcePortrait: true, live: live ?? registration)
+             at time: TimeInterval = 2, live: DYLandscapeRegistration? = nil) -> Coordinator.Effect {
+    coordinator.requestFailed(issued, actual: actual, at: time, enforcePortrait: true, registration: live ?? registration)
 }
 
 func presentation(_ chain: [UUID], dialog: DYLiveLandscapeDialog? = nil, _ coordinator: inout Coordinator) -> [Coordinator.Effect] {
@@ -121,7 +122,7 @@ func presentation(_ chain: [UUID], dialog: DYLiveLandscapeDialog? = nil, _ coord
 }
 
 func showsBackButton(_ coordinator: Coordinator, roomID: String? = "room") -> Bool {
-    coordinator.displaysLiveFullscreen(token: host, roomID: roomID)
+    coordinator.displaysFullscreen(.init(token: host, id: roomID, kind: .live))
 }
 
 func enteredLandscape() -> Coordinator {
@@ -134,12 +135,12 @@ func enteredLandscape() -> Coordinator {
     return coordinator
 }
 
-precondition(registration.update(context(), token: host))
+precondition(registration.update(.live(context()), replacing: owner))
 var debugTraceLines: [String] = []
 let adapter = LandscapeAdapterFixture()
 let portraitSession = DYLandscapeSession()
 portraitSession.scene = TestScene()
-portraitSession.liveContext = registration
+portraitSession.registration = registration
 precondition(geometry(.portrait, &portraitSession.coordinator, at: 0) == .none)
 _ = request(sample(.landscapeLeft, &portraitSession.coordinator), targeting: .landscape(.right))
 let portraitRequest = request(
@@ -164,7 +165,7 @@ adapter.hingeChanged(closed: true, observed: true, in: coldSession)
 precondition(coldSession.hingeClosed == true)
 var coldLaunch = coldSession.coordinator
 precondition(geometry(.portrait, &coldLaunch, at: 0) == .none && !coldLaunch.rotation.freezeWide)
-precondition(!coldLaunch.shouldSample(mode: .experiment, live: DYLiveLandscapeRegistration(), presented: false))
+precondition(!coldLaunch.shouldSample(mode: .experiment, registration: DYLandscapeRegistration(), presented: false))
 // P1 receives no portrait samples before the room becomes eligible. Its first
 // stable gravity reading can be landscape if the user tilts during loading.
 var loadingTilt = DYGravityClassifier()
@@ -255,27 +256,27 @@ _ = request(sample(.landscapeLeft, &covered), targeting: .landscape(.right))
 
 var failed = enteredLandscape()
 precondition(failed.armed)
-let firstBack = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+let firstBack = request(failed.pressBack(owner), targeting: .portrait)
 precondition(!failed.armed, "Back disarms immediately")
 precondition(failure(firstBack, &failed) == .refreshMask(retryAt: nil))
 precondition(failure(firstBack, &failed) == .none, "errors from the first attempt are stale")
 precondition(failed.owner == owner && showsBackButton(failed))
-let secondBack = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+let secondBack = request(failed.pressBack(owner), targeting: .portrait)
 precondition(failure(secondBack, &failed) == .refreshMask(retryAt: nil))
 precondition(failed.owner == owner && showsBackButton(failed), "both portrait failures preserve the visible Back button")
 precondition(!showsBackButton(failed, roomID: "new") && !showsBackButton(failed, roomID: nil))
-_ = request(failed.pressBack(token: host, roomID: "room"), targeting: .portrait)
+_ = request(failed.pressBack(owner), targeting: .portrait)
 precondition(geometry(.portrait, &failed, at: 4) == .portraitSettled && failed.owner == nil)
 
 var deferred = enteredLandscape()
-let beforeBackground = request(deferred.pressBack(token: host, roomID: "room"), targeting: .portrait)
+let beforeBackground = request(deferred.pressBack(owner), targeting: .portrait)
 let afterForeground = deferred.resumeRequest()!
 precondition(afterForeground.target == .portrait && afterForeground != beforeBackground)
 precondition(failure(beforeBackground, &deferred) == .none)
 precondition(failure(afterForeground, &deferred) == .refreshMask(retryAt: nil))
 precondition(showsBackButton(deferred))
 
-func verifyInvalidRegistration(_ invalid: DYLiveLandscapeRegistration, prospectiveRoom: String?) {
+func verifyInvalidRegistration(_ invalid: DYLandscapeRegistration, prospectiveRoom: String?) {
     var coordinator = enteredLandscape()
     let first = request(coordinator.contextChanged(invalid), targeting: .portrait)
     precondition(!showsBackButton(coordinator, roomID: prospectiveRoom))
@@ -299,16 +300,16 @@ func verifyInvalidRegistration(_ invalid: DYLiveLandscapeRegistration, prospecti
 }
 
 var replacedRoom = registration
-precondition(replacedRoom.update(context(room: "new"), token: host))
+precondition(replacedRoom.update(.live(context(room: "new")), replacing: owner))
 verifyInvalidRegistration(replacedRoom, prospectiveRoom: "new")
 var inactiveTab = registration
-precondition(inactiveTab.clear(token: host))
+precondition(inactiveTab.clear(owner))
 verifyInvalidRegistration(inactiveTab, prospectiveRoom: nil)
 
 func verifyBackRestartsPortraitRecovery(afterFailures count: Int) {
     var coordinator = enteredLandscape()
     var hiddenRoom = registration
-    precondition(hiddenRoom.update(context(visible: false), token: host))
+    precondition(hiddenRoom.update(.live(context(visible: false)), replacing: owner))
     var pending = request(coordinator.contextChanged(hiddenRoom), targeting: .portrait)
     let failureTimes: [TimeInterval] = [2, 3, 5, 8]
     let retryTimes: [TimeInterval] = [2.5, 4, 7]
@@ -320,7 +321,7 @@ func verifyBackRestartsPortraitRecovery(afterFailures count: Int) {
         }
     }
     precondition(coordinator.rotation.phase == .waitingForPortrait && showsBackButton(coordinator))
-    let manual = request(coordinator.pressBack(token: host, roomID: "room"), targeting: .portrait)
+    let manual = request(coordinator.pressBack(owner), targeting: .portrait)
     precondition(manual != pending, "Back issues a fresh request")
     precondition(failure(manual, &coordinator, at: 10, live: hiddenRoom) == .refreshMask(retryAt: 10.5),
                  "Back resets the failure budget")
@@ -354,7 +355,7 @@ precondition(geometry(.landscape(.left), &flip, at: 3) == .none && showsBackButt
 let alert = UUID()
 var fallbackWithoutOwner = Coordinator()
 precondition(geometry(.portrait, &fallbackWithoutOwner, at: 0) == .none)
-precondition(!fallbackWithoutOwner.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(!fallbackWithoutOwner.shouldSample(mode: .experiment, registration: registration, presented: true))
 precondition(sample(.landscapeLeft, &fallbackWithoutOwner, presented: true) == .none)
 precondition(presentation([alert], &fallbackWithoutOwner) == [.none])
 precondition(sample(.landscapeLeft, &fallbackWithoutOwner) == .none && fallbackWithoutOwner.owner == nil)
@@ -362,7 +363,7 @@ precondition(presentation([], &fallbackWithoutOwner) == [.none])
 _ = request(sample(.landscapeLeft, &fallbackWithoutOwner), targeting: .landscape(.right))
 
 var fallback = enteredLandscape()
-precondition(!fallback.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(!fallback.shouldSample(mode: .experiment, registration: registration, presented: true))
 precondition(sample(.landscapeRight, &fallback, presented: true) == .none, "an unwrapped modal blocks flipping")
 let submitted = presentation([alert], &fallback)
 precondition(submitted.count == 1, "the fallback delivers its effect to the scene adapter")
@@ -373,10 +374,10 @@ precondition(presentation([], &fallback) == [.none])
 let pipNotice = UUID()
 var localDialog = enteredLandscape()
 precondition(presentation([pipNotice], dialog: .pictureInPicture, &localDialog) == [.none])
-precondition(!localDialog.shouldSample(mode: .experiment, live: registration, presented: true))
+precondition(!localDialog.shouldSample(mode: .experiment, registration: registration, presented: true))
 precondition(presentation([pipNotice], &localDialog) == [.none], "binding clears before the same instance dismisses")
 precondition(presentation([], &localDialog) == [.none] && showsBackButton(localDialog))
-precondition(localDialog.shouldSample(mode: .experiment, live: registration, presented: false))
+precondition(localDialog.shouldSample(mode: .experiment, registration: registration, presented: false))
 precondition(presentation([pipNotice], dialog: .pictureInPicture, &localDialog) == [.none])
 _ = request(presentation([pipNotice, alert], dialog: .pictureInPicture, &localDialog)[0], targeting: .portrait)
 
@@ -423,6 +424,8 @@ func ddWrite(_ message: String) { debugTraceLines.append(message) }
 enum DYLandscapeTrace {
     static func rotation(_ reason: String, in session: DYLandscapeSession) {}
     static func traceAfterRotation(in session: DYLandscapeSession) {}
+    static func shortRotationRequest(_ request: Coordinator.Request, in session: DYLandscapeSession) {}
+    static func shortRotationEffective(_ orientation: UIInterfaceOrientation, in session: DYLandscapeSession) {}
 }
 enum UIInterfaceOrientation: Int {
     case unknown, portrait, landscapeLeft, landscapeRight
@@ -450,7 +453,7 @@ final class DYLandscapeSession {
     var hingeClosed: Bool?
     var requiresPortraitOnClose = false
     var scene: TestScene?
-    var liveContext = DYLiveLandscapeRegistration()
+    var registration = DYLandscapeRegistration()
     var coordinator = Coordinator()
     var needsGeometryRequest = false
     var effective = UIInterfaceOrientation.unknown
@@ -459,6 +462,8 @@ final class DYLandscapeSession {
     var requestGeneration: Int { rotation.requestGeneration }
     var rotation: DYLandscapeRotation { coordinator.rotation }
     var orientation: DYLandscapeSide? { rotation.orientation }
+    var shortPagingOwner: DYLandscapeRegistration.Owner? { coordinator.shortPagingOwner }
+    func syncWindowSafeFrame() {}
     var freezeWide: Bool { rotation.freezeWide }
     var eligibility: DYLandscapeEligibility {
         .forDisplay(isDuo: DYDuoMetrics.isDuoHardware, hingeClosed: hingeClosed)
@@ -483,6 +488,7 @@ final class LandscapeAdapterFixture {
     }
     static func uiMask(isPad: Bool, mode: DYLandscapeMode, eligibility: DYLandscapeEligibility,
                        orientation: DYLandscapeSide?) -> TestMask { TestMask(rawValue: 1) }
+    func maskMode(in session: DYLandscapeSession?) -> DYLandscapeMode { mode }
     func canRotate(_ session: DYLandscapeSession) -> Bool { true }
     func resetRotation(_ session: DYLandscapeSession) { preconditionFailure("expected a rotatable scene") }
     func requestFailed(_ session: DYLandscapeSession, request: Coordinator.Request, reason: String) {}
@@ -491,6 +497,9 @@ final class LandscapeAdapterFixture {
     func cancelGeometryCheck(_ session: DYLandscapeSession) {}
     func invalidateOrientations(in scene: TestScene) {}
     func refreshForeground() {}
+    func refreshShortEntryAvailability(in session: DYLandscapeSession) {}
+    func reconcileShortChrome(in session: DYLandscapeSession) {}
+    func stopMotionAfterShortExit(in session: DYLandscapeSession) {}
 """ + "".join(map(extract, ("func hingeChanged(", "private func issue(", "private func geometryDidChange("))) + "}\n" + "".join(
         map(extract, ("private extension UIInterfaceOrientation", "private extension DYLandscapeRotation.Target"))
     )
@@ -524,7 +533,7 @@ def verify_landscape_ui(feed, page, overlay):
     header = swift_block(overlay, "private var header:")
     assert "HStack(alignment: .center" in header
     assert header.index('Label("返回"') < header.index("Text(owner)") < header.index("DYLivePiPStatusBadge(status: pipStatus)")
-    assert "landscapePiPStatus: token != nil && active && model.entered ? model.manualPiPIndicator : nil" in feed
+    assert "landscapePiPStatus: owner != nil && active && model.entered ? model.manualPiPIndicator : nil" in feed
     assert "pipStatus: landscapePiPStatus" in swift_block(page, "if fullscreen, let exitLandscape")
     video_badge = "DYLivePiPStatusBadge(status: model.manualPiPIndicator)"
     assert feed.count(video_badge) == 1 and video_badge in swift_block(feed, "if !landscapeFullscreen {")
@@ -636,12 +645,12 @@ def verify_sources():
     bind = swift_block(controller, "func bind(")
     assert "let scene = window.windowScene" in bind and "session.window = window" in bind
     apply_fallback = swift_block(controller, "private func reconcilePresentedCover")
-    assert "DYLiveLandscapeCoordinator.reconcilePresentedCover(" in apply_fallback
+    assert "DYLandscapeCoordinator.reconcilePresentedCover(" in apply_fallback
     assert 'self.apply(effect, in: session, reason: "presented-cover")' in apply_fallback
     cover_signal = swift_block(controller, "func setCover(")
     assert "$0.setCover(token, presented: presented)" in cover_signal and "apply(effect, in: session" in cover_signal
     assert "self.setCover(self.playbackCoverToken" in swift_block(controller, "addObserver(forName: DDPlayback.coverChanged")
-    assert "coordinator.displaysLiveFullscreen(token: token, roomID: roomID)" in swift_block(controller, "func displaysLiveFullscreen")
+    assert "coordinator.displaysFullscreen(owner)" in swift_block(controller, "func displaysFullscreen")
     assert "accepts(request: request.generation)" in swift_block(controller, "private func requestFailed")
     assert "$0.observe(effective.landscapeTarget" in swift_block(controller, "private func geometryDidChange")
     assert "$0.requestFailed(request, actual: actual" in swift_block(controller, "private func requestFailed")
@@ -652,17 +661,18 @@ def verify_sources():
         assert "return reconcile(" in swift_block(policy, marker)
     cover = swift_block(controller, "private struct DYLandscapeCoverPresentation")
     assert "fullScreenCover(item: $item" in cover and "sheet(item: $item" in cover
-    assert ".dyLandscapeCoverSignal(item != nil || displayed)" in cover
+    assert ".onChange(of: item != nil || displayed, initial: true)" in cover
+    assert "lease.update(item != nil, in: session)" in swift_block(cover, "let dismissed =")
     assert "canPresentExternalCover" not in controller
     playback_settings = settings[settings.index('Toggle("环境光"'):settings.index('Text("播放")')]
     assert 'Toggle("外屏横屏全屏"' in playback_settings and "setEnabled($0)" in playback_settings
     for action in ("register", "update", "clear"):
-        block = swift_block(controller, f"func {action}Live(")
-        assert f"liveContext.{action}(" in block and "token: token" in block
-        assert "reconcileLiveContext(session)" in block
-    assert "$0.contextChanged(live)" in swift_block(controller, "private func reconcileLiveContext")
-    manual = swift_block(controller, "func exitLiveManually")
-    assert "$0.pressBack(token: token, roomID: roomID)" in manual and 'reason: "back"' in manual
+        block = swift_block(controller, f"func {action}(")
+        assert f"registration.{action}(" in block
+        assert "reconcileContext(session)" in block
+    assert "$0.contextChanged(registration)" in swift_block(controller, "private func reconcileContext")
+    manual = swift_block(controller, "func pressBack")
+    assert "$0.pressBack(owner)" in manual and 'reason: "back"' in manual
     gravity = swift_block(controller, "private func handleGravity")
     assert "presentedController(in: session) != nil" in gravity and "presented: presented" in gravity
 
@@ -691,7 +701,7 @@ def verify_sources():
 
     feed = swift_block(room, "struct DYLiveFeed: View")
     assert "covered: landscapeSession?.hasExternalCover == true" in feed
-    assert "displaysLiveFullscreen(token: landscapeToken, roomID: model.currentID)" in feed
+    assert "displaysFullscreen(.init(token: landscapeOwner.token, id: roomID, kind: .live))" in feed
     assert "liveDialog: liveLandscapeDialog" in feed
     dialog = swift_block(feed, "private var liveLandscapeDialog")
     assert "model.manualPiPNotice != nil && landscapeFullscreen ? .pictureInPicture : nil" in dialog
@@ -699,7 +709,7 @@ def verify_sources():
     sync_context = swift_block(feed, "private func syncLandscapeContext")
     assert "guard landscapeHostVisible, landscapeSelected else" in sync_context
     for action in ("register", "update", "clear"):
-        assert f"controller.{action}Live(" in sync_context
+        assert f"controller.{action}(" in sync_context
     assert feed.count("DYLiveVideoHost(") == feed.count("DYLivePiPVideoSurface(") == 1
     assert "VLCPlayerSurface(" not in feed
     assert "if model.mountsPiPLayer" in feed and "if !model.usesAVPlayerSurface" in feed
@@ -739,7 +749,7 @@ def verify_sources():
     assert "if !editing, !model.usesAVPlayerSurface, model.playbackOverlay != .none" in overlay
     for forbidden in ("vlc.", "VLCPlayerSurface", ".onTapGesture(count:", "model.pause(", "model.leaveRoom"):
         assert forbidden not in overlay
-    assert '.preference(key: DYLiveSystemBarsKey.self, value: controlsVisible)' in overlay
+    assert '.preference(key: DYLandscapeSystemBarsKey.self, value: [landscapeOwner: controlsVisible])' in overlay
     assert "editing || menuOpen || model.manualPiPNotice != nil" in overlay
     assert "Task.sleep(for: .seconds(3))" in swift_block(overlay, ".task(id: autoHideRevision)")
     assert "controlRevision &+= 1" in swift_block(overlay, "func noteInteraction")
@@ -761,7 +771,7 @@ def verify_sources():
     assert "if liveChat { pruneLiveHistory(at: t) }" in read("DYDanmakuEngine")
 
     hosts = read("DouyinFeedView")
-    assert hosts.count(".onPreferenceChange(DYLiveSystemBarsKey.self)") == 2
+    assert hosts.count(".onPreferenceChange(DYLandscapeSystemBarsKey.self)") == 2
     assert "landscapeSelected: interactive && mainTab == .home" in hosts
     assert ".dyLandscapeFullScreenCover(isPresented: $showMessages" in hosts
     login_sheet = ".sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }"

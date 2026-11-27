@@ -265,7 +265,8 @@ extension PlayerPage {
                          onSwipeLeft: (() -> Void)? = nil, onSwipeRight: (() -> Void)? = nil,
                          onContextMenu: (() -> Void)? = nil, boost: DYBoostControl? = nil,
                          onHorizontalDrag: ((CGFloat, CGFloat) -> Void)? = nil,
-                         onHorizontalDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil) -> PlayerPage {
+                         onHorizontalDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil,
+                         shortLandscape: DYShortLandscapeVideo? = nil) -> PlayerPage {
         PlayerPage(id: id, url: url, knownDuration: durationSec, isActive: isActive, bottomInset: bottomInset,
                    resumePosition: resumePosition, preparedPlayer: preparedPlayer, returnPlayer: returnPlayer, onEnded: onEnded,
                    onDoubleTap: onDoubleTap, onSavePosition: onSavePosition, fillWidth: fillWidth,
@@ -276,7 +277,8 @@ extension PlayerPage {
                    navigationSwipes: onSwipeLeft != nil || onSwipeRight != nil || onContextMenu != nil || onHorizontalDrag != nil,
                    onSwipeLeft: onSwipeLeft, onSwipeRight: onSwipeRight,
                    onContextMenu: onContextMenu, boost: boost,
-                   onHorizontalDrag: onHorizontalDrag, onHorizontalDragEnd: onHorizontalDragEnd)
+                   onHorizontalDrag: onHorizontalDrag, onHorizontalDragEnd: onHorizontalDragEnd,
+                   shortLandscape: shortLandscape)
     }
 }
 
@@ -477,12 +479,52 @@ struct PlayerPage: View {
     var boost: DYBoostControl? = nil
     var onHorizontalDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onHorizontalDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
+    var shortLandscape: DYShortLandscapeVideo? = nil
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var landscapeControls = DYShortLandscapeControlsState()
+    @State private var landscapeZoom = DYShortLandscapeZoom.identity
+    @State private var landscapeTransformStart: (zoom: DYShortLandscapeZoom, anchor: CGPoint)?
+    @State private var pinchStartedFullscreen = false
+    @State private var awaitingAutoAdvance: DYRecommendationAdvance?
+    @State private var endDuringShortEntry: Int?
+
+    private var shortFullscreen: Bool {
+        guard let owner = shortLandscape?.actions.owner else { return false }
+        return landscapeSession?.displaysFullscreen(owner) == true
+    }
+
+    private var showsShortChrome: Bool {
+        guard let owner = shortLandscape?.actions.owner else { return false }
+        return landscapeSession?.shortChromeOwner == owner
+    }
+
+    private var shortCapsule: DYShortLandscapeCapsuleDecision? {
+        guard let shortLandscape, let landscapeSession else { return nil }
+        return landscapeSession.shortCapsule(for: shortLandscape.actions.owner, hasInput: shortLandscape.hasInput)
+    }
+
+    #if DEBUG
+    private var shortCapsuleTrace: DYLandscapeTrace.ShortCapsuleSnapshot? {
+        guard let shortCapsule, let landscapeSession else { return nil }
+        return .init(shortCapsule, in: landscapeSession)
+    }
+    #endif
+
+    private var canZoomShortFullscreen: Bool { shortFullscreen && showsShortChrome && landscapeSession?.orientation != nil }
+
+    // End callbacks outlive SwiftUI body values. Read the scene's live paging lock.
+    private var ownsShortPaging: Bool {
+        guard let owner = shortLandscape?.actions.owner else { return false }
+        return landscapeSession?.shortPagingOwner == owner
+    }
+
     /// 简洁 / 极简模式：隐藏底部进度条，进度改画在模块入口外圈
     @AppStorage("douyin_chrome_mode_v1") private var chromeModeRaw = "classic"
     private var progressOnRail: Bool {
         offlineContext?.inLibrary != true && (chromeModeRaw == "minimal" || chromeModeRaw == "rail")
     }
-    private var showsProgressBar: Bool { isActive && !cleanScreen && !progressOnRail }
+    private var showsProgressBar: Bool { !showsShortChrome && isActive && !cleanScreen && !progressOnRail }
 
     /// 本次拖动 / 横滑当前所在的章节（跨章震动用）
     @State private var seekChapterIndex: Int? = nil
@@ -586,8 +628,6 @@ struct PlayerPage: View {
     /// 页面是否还挂着：延后执行的建播放器要先看它（页面被回收后不能再领预热池的播放器）
     @State private var pageLife = PageLife()
     #if DEBUG
-    @Environment(\.dyLandscapeSession) private var landscapeSession
-
     private func traceLandscapePage(_ phase: String) {
         guard DYLandscapeTrace.isEnabled else { return }
         let seq = DYLandscapeTrace.number(for: pageLife)
@@ -605,7 +645,15 @@ struct PlayerPage: View {
     /// 评论打开且外屏要把横屏视频移到评论上方：四种界面都一样
     private var showsVideoAboveComments: Bool { isActive && commentVideoFrame != nil }
 
-    private var fillsVideoPlane: Bool { fillWidth && !showsVideoAboveComments }
+    // Landscape recommendation videos are already fitted in portrait. Keep that
+    // gravity across the button rotation so UIKit only resizes the same surface.
+    private var fitsLandscapeVideo: Bool {
+        shortLandscape != nil && DYLandscapePolicy.isLandscape(width: videoAspect, height: 1) &&
+            (landscapeSession?.allowsShortEntry == true || ownsShortPaging || showsShortChrome)
+    }
+
+    private var fillsVideoPlane: Bool { fillWidth && !fitsLandscapeVideo && !showsVideoAboveComments }
+    private var displayedVideoScale: CGFloat { videoScale * landscapeZoom.scale }
     /// 实际播放速度（含按住的临时 2 倍）：播放器、音频引擎、弹幕时钟和倍速角标都认这一个值
     private var actualRate: Double { rateBoost ? 2 : effectiveRate }
     private var playRate: Float { Float(actualRate) }
@@ -640,6 +688,7 @@ struct PlayerPage: View {
     }
 
     private func restorePosition(_ seconds: Double, using player: AVPlayer) {
+        clearAwaitingAutoAdvance()
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         guard offlineContext?.inLibrary == true else {
             // 重建接手（开关侧栏评论）要精确落点：默认容差会吸到前一个关键帧，关评论时往回跳好几秒
@@ -698,10 +747,11 @@ struct PlayerPage: View {
                                     .frame(width: fitted.width, height: fitted.height)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
-                            .scaleEffect(showsVideoAboveComments ? 1 : videoScale)
+                            .scaleEffect(showsVideoAboveComments ? 1 : displayedVideoScale)
+                            .offset(x: landscapeZoom.x, y: landscapeZoom.y)
                             .modifier(DYClosedPortraitAlignment(viewport: geometry.size,
                                                                videoAspect: videoAspect, fills: fillsVideoPlane))
-                        if !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
+                        if !showsShortChrome && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
                             Image(systemName: "play.fill").font(.system(size: 52 * ui)).foregroundStyle(.white.opacity(0.75))
                         }
                     }
@@ -729,7 +779,8 @@ struct PlayerPage: View {
                             .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
                     }
                     }
-                    .scaleEffect(showsVideoAboveComments ? 1 : videoScale)
+                    .scaleEffect(showsVideoAboveComments ? 1 : displayedVideoScale)
+                    .offset(x: landscapeZoom.x, y: landscapeZoom.y)
                     .allowsHitTesting(false)
                         // 仅系统铰链 closed 时左贴边；展开、半折、分屏均保持原来的居中。
                         .modifier(DYClosedPortraitAlignment(viewport: outer.size,
@@ -740,10 +791,14 @@ struct PlayerPage: View {
                 }
             }
             if !cleanScreen && isActive && !touchpadEngaged && (!danmaku.isEmpty || dmStress) {
-                DYDanmakuLayer(items: danmaku, clock: dmClock, topInset: topInset)
+                DYDanmakuLayer(items: danmaku, clock: dmClock, topInset: showsShortChrome ? max(56, topInset) : topInset)
             }
             // 手势层铺满整页（含视频上下黑边）：横滑快进 / 单击 / 双击 / 长按，竖滑漏给分页
-            if player != nil || vlc != nil { gestures(seekBandHeight: seekBandHeight) }
+            if player != nil || vlc != nil {
+                GeometryReader { geometry in
+                    gestures(seekBandHeight: seekBandHeight, viewport: geometry.size)
+                }
+            }
             #if DEBUG
             Text(String(format: "%.2f", videoScale)).font(.caption2).opacity(0.01)
                 .accessibilityIdentifier("douyin.video.zoom")
@@ -768,7 +823,7 @@ struct PlayerPage: View {
             if seeking && !cleanScreen {
                 seekHUD(chapterTitle: chapterIndex.map { usableChapters[$0].title })
             }
-            if !usesClassicVideoLayout && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
+            if !showsShortChrome && !usesClassicVideoLayout && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
                 Image(systemName: "play.fill").font(.system(size: 52 * ui)).foregroundStyle(.white.opacity(0.9))
                     .themeShadow(.mediaLabel)
                     .allowsHitTesting(false)
@@ -796,7 +851,58 @@ struct PlayerPage: View {
                 }
             }
         }
+        .overlay {
+            if let shortLandscape {
+                if showsShortChrome {
+                    GeometryReader { viewport in
+                        DYShortLandscapeOverlay(video: shortLandscape, safeInsets: landscapeInsets(in: viewport),
+                                                controls: landscapeControls, clock: clock,
+                                                duration: duration > 0 ? duration : knownDuration, playing: isPlaying,
+                                                seeking: seeking, zoomed: landscapeZoom.scale > 1, resetZoom: resetLandscapeZoom,
+                                                exit: {
+                                                    if let landscapeSession {
+                                                        DYOrientationController.shared.pressBack(shortLandscape.actions.owner, in: landscapeSession)
+                                                    }
+                                                }, togglePlay: togglePlay, seek: seekTo)
+                            #if DEBUG
+                            .onAppear { DYLandscapeTrace.shortOverlayChanged(visible: true, in: landscapeSession) }
+                            .onDisappear(perform: { DYLandscapeTrace.shortOverlayChanged(visible: false, in: landscapeSession) })
+                            #endif
+                    }
+                } else if shortCapsule?.offered == true, let landscapeSession {
+                    DYShortLandscapeEntry(videoAspect: videoAspect, fillWidth: fillsVideoPlane,
+                                          bottomControls: max(bottomInset, chromeInsets.bottom) + 112 * ui,
+                                          windowSafeFrame: landscapeSession.windowSafeFrame, enter: shortLandscape.actions.enter)
+                }
+            }
+        }
         .clipped()
+        #if DEBUG
+        .onChange(of: shortCapsuleTrace, initial: true) { previous, snapshot in
+            if let snapshot, let landscapeSession,
+               snapshot.decision.context != nil || previous?.decision.context != nil {
+                DYLandscapeTrace.shortCapsuleChanged(snapshot, in: landscapeSession)
+            }
+        }
+        #endif
+        .onChange(of: showsShortChrome) { _, fullscreen in
+            if fullscreen { landscapeControls.show() }
+            resetBandSeek()
+        }
+        .onReceive(DYLandscapeSession.shortExitRequested) { note in
+            guard let owner = shortLandscape?.actions.owner, let landscapeSession,
+                  note.object as? DYLandscapeSession === landscapeSession,
+                  note.userInfo?["owner"] as? DYLandscapeRegistration.Owner == owner else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            landscapeTransformStart = nil
+            withTransaction(transaction) { landscapeZoom = .identity }
+        }
+        .onChange(of: landscapeSession?.shortEntryResolution) { _, resolution in
+            if let resolution {
+                resolveShortEntry(resolution, allowsAutoNext: UserDefaults.standard.bool(forKey: "douyin_autoplay_v1"))
+            }
+        }
         .task(id: offlinePosition) {
             offlineBadgeVisible = offlinePosition != nil
             guard offlineBadgeVisible else { return }
@@ -949,6 +1055,7 @@ struct PlayerPage: View {
         // onReceive 每次都用当前这一版视图跑，且不会让 PlayerPage 整页重算。
         .onReceive(clock.$current) { _ in pushRailProgress(); syncTouchpad() }
         .onChange(of: touchpadEngaged) { _, _ in syncTouchpad() }
+        .onChange(of: ownsShortPaging) { _, _ in syncTouchpad() }
         .onChange(of: isPlaying) { _, _ in syncTouchpad() }
         .onChange(of: userPaused) { _, paused in
             DYPlaybackVisibility.shared.report(playbackID, active: isActive, userPaused: paused)
@@ -988,6 +1095,7 @@ struct PlayerPage: View {
             if vlc == nil, isPlaying, !rateBoost { seamAudio.setRate(Float(effectiveRate)) }
         }
         .onChange(of: isActive) { _, active in
+            clearAwaitingAutoAdvance()
             playbackIsActive = active
             if active { syncTouchpad() } else { releaseTouchpad() }
             if !active { DDNowPlaying.release(playbackID, whilePlaying: false); handoffPosition = nil }
@@ -1009,7 +1117,11 @@ struct PlayerPage: View {
                     v.resume()
                     isPlaying = true
                     watchVLC(v)
-                } else { v.pause(); isPlaying = false; savePosition(v.current) }
+                } else {
+                    isPlaying = false
+                    v.pause()
+                    savePosition(v.current)
+                }
                 return
             }
             if !active && hdPlayer != nil { revertToHD() }   // 秒开中途滑走：留下高清那个，回来接着用
@@ -1127,6 +1239,17 @@ struct PlayerPage: View {
         }
     }
 
+    private func landscapeInsets(in geometry: GeometryProxy) -> EdgeInsets {
+        guard let safe = landscapeSession?.windowSafeFrame, !safe.isEmpty else { return geometry.safeAreaInsets }
+        let viewport = geometry.frame(in: .global)
+        let left = max(0, safe.minX - viewport.minX)
+        let right = max(0, viewport.maxX - safe.maxX)
+        return EdgeInsets(top: max(0, safe.minY - viewport.minY),
+                          leading: layoutDirection == .rightToLeft ? right : left,
+                          bottom: max(0, viewport.maxY - safe.maxY),
+                          trailing: layoutDirection == .rightToLeft ? left : right)
+    }
+
     // MARK: 手势（视频区和半折叠触控板共用）
 
     private func unlockBoost() {
@@ -1189,6 +1312,10 @@ struct PlayerPage: View {
     /// 当前条把操作交给半折叠触控板，触控板显示时把弹幕推过去
     private func syncTouchpad() {
         guard isActive else { return }
+        if ownsShortPaging {
+            releaseTouchpad()
+            return
+        }
         let link = DYTouchpadLink.shared
         if link.player?.owner != playbackID {
             link.attach(.init(owner: playbackID,
@@ -1213,16 +1340,18 @@ struct PlayerPage: View {
 
     // MARK: 手势（UIKit 宿主：起手定方向，竖向优先让给分页）
 
-    private func gestures(seekBandHeight: CGFloat?) -> some View {
+    private func gestures(seekBandHeight: CGFloat?, viewport: CGSize) -> some View {
         PlayerGestureView(
-            onSingleTap: { togglePlay() },
-            onDoubleTap: { _, _ in onDoubleTap?() },
+            onSingleTap: { if shortFullscreen { landscapeControls.toggle() } else { togglePlay() } },
+            onDoubleTap: { _, _ in
+                if shortFullscreen { togglePlay() } else { onDoubleTap?() }
+            },
             onLongPress: { pressing in handleLongPress(pressing) },
             // 下滑：锁住本条视频的 2 倍速（不写设置、不影响下一条）
             onLongPressLock: { lockedBoost = true },
             // 上滑：立刻取消倍速，回到设置里的速度
             onLongPressUnlock: { unlockBoost() },
-            onContextMenu: onContextMenu,
+            onContextMenu: shortFullscreen ? nil : onContextMenu,
             onSeekBegan: { beginSeekGesture() },
             onSeekChanged: { dx, w in changeSeekGesture(dx, w) },
             onSeekEnded: { endSeekGesture() },
@@ -1231,27 +1360,71 @@ struct PlayerPage: View {
             onBandSeekChanged: duration > 0 ? updateBandSeek : nil,
             onBandSeekEnded: endBandSeek,
             onBandSeekCancelled: resetBandSeek,
-            onHorizontalSwipe: navigationSwipes && onHorizontalDrag == nil ? { left in
+            onHorizontalSwipe: !shortFullscreen && navigationSwipes && onHorizontalDrag == nil ? { left in
                 if left { onSwipeLeft?() } else { onSwipeRight?() }
             } : nil,
-            onHorizontalDrag: onHorizontalDrag,
-            onHorizontalDragEnd: onHorizontalDragEnd,
+            // The recognizer suppresses its edge gesture when a horizontal drag route is supplied.
+            onHorizontalDrag: shortFullscreen ? { dx, width in
+                if !seeking { beginSeekGesture() }
+                changeSeekGesture(dx, width)
+            } : onHorizontalDrag,
+            onHorizontalDragEnd: shortFullscreen ? { _, _, _, cancelled in
+                if cancelled { resetBandSeek() } else { endSeekGesture() }
+            } : onHorizontalDragEnd,
+            onPinchBegan: { pinchStartedFullscreen = shortFullscreen || showsShortChrome },
             onPinchChanged: { scale in
-                videoScale = min(1.2, max(0.8, scale))
+                if !pinchStartedFullscreen && !shortFullscreen { videoScale = min(1.2, max(0.8, scale)) }
             },
             onPinchEnded: { scale in
-                // 用识别器的最终 scale 提交全局铺满偏好，松手后缩放回到 1。
-                DYVideoFit.applyPinchEnd(magnitude: scale, endedNormally: true, notify: onFillWidthChange)
+                if !pinchStartedFullscreen && !shortFullscreen {
+                    DYVideoFit.applyPinchEnd(magnitude: scale, endedNormally: true, notify: onFillWidthChange)
+                }
+                pinchStartedFullscreen = false
                 withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
             },
             onPinchCancelled: {
+                pinchStartedFullscreen = false
                 withAnimation(.snappy(duration: 0.22)) { videoScale = DYVideoFit.releasedScale }
+            },
+            onFullscreenTransform: canZoomShortFullscreen ? { state, magnification, centroid in
+                updateLandscapeZoom(state, magnification: magnification, centroid: centroid, viewport: viewport)
+            } : nil,
+            onFullscreenTransformClaimed: {
+                resetBandSeek()
+                if rateBoost || lockedBoost { unlockBoost() }
             }
         )
     }
 
+    private func updateLandscapeZoom(_ state: UIGestureRecognizer.State, magnification: CGFloat,
+                                     centroid: CGPoint, viewport: CGSize) {
+        guard canZoomShortFullscreen else { return }
+        switch state {
+        case .began:
+            landscapeTransformStart = (landscapeZoom, centroid)
+        case .changed, .ended:
+            guard let start = landscapeTransformStart else { return }
+            let fitted = DYVideoFit.contentSize(container: viewport, videoAspect: videoAspect, fillWidth: fillsVideoPlane)
+            landscapeZoom = start.zoom.transformed(magnification: magnification, anchor: start.anchor,
+                                                  centroid: centroid, video: fitted, viewport: viewport)
+            if state == .ended { landscapeTransformStart = nil }
+        case .cancelled, .failed:
+            if let start = landscapeTransformStart { landscapeZoom = start.zoom }
+            landscapeTransformStart = nil
+        default:
+            break
+        }
+    }
+
+    private func resetLandscapeZoom() {
+        landscapeTransformStart = nil
+        withAnimation(.snappy(duration: 0.22)) { landscapeZoom = .identity }
+    }
+
     @ViewBuilder private func playbackBadge(offlinePosition: Int?) -> some View {
-        if !cleanScreen {
+        if showsShortChrome {
+            if actualRate != 1 { playbackSpeedBadge }
+        } else if !cleanScreen {
             if !rateBoost, !seeking, offlineBadgeVisible || voiceOver,
                let position = offlinePosition, let offlineContext {
                 DYOfflinePlaybackIndicator(position: position, total: offlineContext.total)
@@ -1478,15 +1651,14 @@ struct PlayerPage: View {
     }
 
     private func bindSeamlessAudio(to p: AVPlayer, initialPos: Double?, active: Bool, playing: Bool) {
+        if playing { clearAwaitingAutoAdvance() }
         seamAudio.onBackgroundEnded = { [weak p] in
             guard let p, player === p, canControlPlayback, isPlaying else { return }
             noteSavedPlayback(completed: true)
-            if completeOfflinePlayback() { return }
-            if let onEnded { onEnded() }
-            else {
-                p.seek(to: .zero)
-                seamAudio.loopToZero(rate: playRate, muted: outMuted)
-            }
+            guard !advanceAfterPlaybackEnd() else { return }
+            clearAwaitingAutoAdvance()
+            p.seek(to: .zero)
+            seamAudio.loopToZero(rate: playRate, muted: outMuted)
         }
         let nativeAudio = DYAutoPiP.bindsNativeAudio(preference: autoPiP, cleanScreen: cleanScreen)
         seamAudio.bind(player: p, initialPosition: initialPos, isActive: active, isPlaying: playing, rate: playRate, muted: outMuted,
@@ -1495,6 +1667,7 @@ struct PlayerPage: View {
     }
 
     private func setup(prepared: AVPlayer? = nil) {
+        clearAwaitingAutoAdvance()
         let localURL = offlineContext?.localOnly == true ? offlineContext?.localURL() : nil
         if offlineContext?.localOnly == true, localURL == nil {
             if playbackIsActive { offlineContext?.onFailure() }
@@ -2070,6 +2243,7 @@ struct PlayerPage: View {
         // 只补救持有出声权的那一页：撤了权的旧页 / 还没提交的目标页不许被这条路拉起来出声
         guard DDAudioFloor.may(id) else { return }
         guard p.rate == 0, p.currentItem?.status == .readyToPlay else { return }
+        clearAwaitingAutoAdvance()
         DDAudioSessionGate.forceActive()
         if seamAudio.mode == .fallbackAVPlayer || seamAudio.mode == .noAudio {
             p.isMuted = seamAudio.mode == .noAudio || outMuted
@@ -2143,7 +2317,8 @@ struct PlayerPage: View {
         ddWrite("DDBG pauseForBackground id=\(id) vlc=\(vlc != nil) av=\(player != nil) rate=\(player?.rate ?? -9) t=\(String(format: "%.1f", player?.currentTime().seconds ?? -1)) active=\(isActive)")
         #endif
         if let v = vlc, v.isPlaying {
-            v.pause(); isPlaying = false
+            isPlaying = false
+            v.pause()
             savePosition(v.current)
         }
         if let p = player {
@@ -2170,12 +2345,13 @@ struct PlayerPage: View {
               pictureInPicture.active, player != nil, vlc == nil else { return }
         DDAudioSessionGate.ensureActive()
         synchronizePictureInPicturePlayback(true)
-        seamAudio.play(rate: playRate, muted: muted)
+        seamAudio.play(rate: playRate, muted: outMuted)
     }
 
     /// 返回时把小窗中的播放状态同步给内联控件和弹幕时钟。
     private func synchronizePictureInPicturePlayback(_ playing: Bool) {
         guard canControlPlayback, let player, vlc == nil else { return }
+        if playing { clearAwaitingAutoAdvance() }
         userPaused = !playing
         isPlaying = playing
         let seconds = player.currentTime().seconds
@@ -2200,6 +2376,7 @@ struct PlayerPage: View {
             return
         }
         guard DYResumePolicy.shouldResumeAfterBackground(userPaused: userPaused) else { return }
+        clearAwaitingAutoAdvance()
         if let v = vlc {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -2230,6 +2407,7 @@ struct PlayerPage: View {
 
     /// VLC 软解接管（AVPlayer 两次起不来 / 状态 failed）
     private func startVLC(resumeAt: Double? = nil) {
+        clearAwaitingAutoAdvance()
         cancelUpgrade()
         teardownPlayerOnly()
         // 首帧降级（resumeAt 有值）时整条已在本地缓存就读本地，不再联网
@@ -2264,8 +2442,8 @@ struct PlayerPage: View {
             DispatchQueue.main.async {
                 guard let v, vlc === v, canControlPlayback, isPlaying else { return }
                 noteSavedPlayback(completed: true)
-                if completeOfflinePlayback() { return }
-                if let onEnded { onEnded() } else { v.seekTo(0); v.resume() }
+                guard !advanceAfterPlaybackEnd() else { return }
+                loopVLCToStart(v)
             }
         }
         vlc = v
@@ -2303,6 +2481,68 @@ struct PlayerPage: View {
         isPlaying = false
         v.mediaPlayer.pause()
         offlineContext?.onFailure()
+    }
+
+    private func advanceAfterPlaybackEnd(allowsAutoNext: Bool = true) -> Bool {
+        if ownsShortPaging {
+            if shortFullscreen { return false }
+            if landscapeSession?.orientation != nil {
+                endDuringShortEntry = landscapeSession?.shortEntryGeneration
+            }
+            return true
+        }
+        if let pending = shortLandscape?.actions.pendingAdvance(), pending === awaitingAutoAdvance { return true }
+        if !completeOfflinePlayback() {
+            guard allowsAutoNext, let onEnded else { return false }
+            onEnded()
+        }
+        awaitingAutoAdvance = shortLandscape?.actions.pendingAdvance()
+        return true
+    }
+
+    private func clearAwaitingAutoAdvance() {
+        awaitingAutoAdvance = nil
+        endDuringShortEntry = nil
+    }
+
+    private func resolveShortEntry(_ resolution: DYLandscapeCoordinator.ShortEntryResolution, allowsAutoNext: Bool) {
+        guard let owner = shortLandscape?.actions.owner, resolution.owner == owner,
+              landscapeSession?.shortEntryResolution == resolution,
+              canControlPlayback, isPlaying, !userPaused else { return }
+        let generation = resolution.generation
+        guard endDuringShortEntry == generation ||
+                awaitingAutoAdvance?.wasCancelledForFullscreen(owner: owner, generation: generation) == true else { return }
+        clearAwaitingAutoAdvance()
+        switch resolution.outcome {
+        case .denied:
+            // Re-run the ordinary EOF decision, including offline continuation and current autoplay settings.
+            _ = advanceAfterPlaybackEnd(allowsAutoNext: allowsAutoNext)
+        case .arrived:
+            if let v = vlc { loopVLCToStart(v) }
+            else if let p = player { loopAVToStart(p) }
+        }
+    }
+
+    private func loopVLCToStart(_ v: VLCPlayerController) {
+        clearAwaitingAutoAdvance()
+        v.seekTo(0)
+        v.resume()
+    }
+
+    private func loopAVToStart(_ p: AVPlayer) {
+        clearAwaitingAutoAdvance()
+        let item = p.currentItem
+        p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak p] finished in
+            DispatchQueue.main.async { [self] in
+                guard finished, let p, canControlPlayback, isPlaying, !userPaused,
+                      player === p, p.currentItem === item else { return }
+                if seamAudio.isEngaged {
+                    seamAudio.loopToZero(rate: playRate, muted: outMuted)
+                } else {
+                    p.rate = playRate
+                }
+            }
+        }
     }
 
     private func completeOfflinePlayback() -> Bool {
@@ -2392,30 +2632,18 @@ struct PlayerPage: View {
                 DYLiveModel.log("DDEND id=\(id.suffix(4)) autoNext=\(onEnded != nil) active=\(playbackIsActive)")
                 if offlineContext?.localOnly != true, continueFromRemote(p) { return }
                 noteSavedPlayback(completed: true)
-                if completeOfflinePlayback() { return }
-                if let onEnded {
-                    onEnded()
-                } else {
-                    // 抖音同款：单条循环
-                    p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                        DispatchQueue.main.async {
-                            guard canControlPlayback, isPlaying, player === p else { return }
-                            if seamAudio.isEngaged {
-                                seamAudio.loopToZero(rate: playRate, muted: outMuted)
-                            } else if isPlaying {
-                                p.rate = playRate
-                            }
-                        }
-                    }
-                }
+                guard !advanceAfterPlaybackEnd() else { return }
+                loopAVToStart(p)
             }
         }
     }
 
     private func teardownPlayerOnly() {
         ffWatch.detach()
+        clearAwaitingAutoAdvance()
         stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
         pictureInPicture.invalidate()
+        isPlaying = false
         seamAudio.reset()
         if let t = timeToken { player?.removeTimeObserver(t); timeToken = nil }
         if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
@@ -2494,8 +2722,16 @@ struct PlayerPage: View {
         guard canControlPlayback else { return }
         defer { lastNowPlaying = -10; refreshNowPlaying(vlc?.current ?? seamAudio.currentMediaTime ?? player?.currentTime().seconds ?? current) }   // 锁屏上的播放/暂停状态马上跟上
         if let v = vlc {
-            if isPlaying { v.pause() } else { v.resume() }
-            isPlaying = v.isPlaying; userPaused = !isPlaying
+            if isPlaying {
+                isPlaying = false
+                userPaused = true
+                v.pause()
+            } else {
+                clearAwaitingAutoAdvance()
+                v.resume()
+                isPlaying = v.isPlaying
+                userPaused = !isPlaying
+            }
             dmClock.userToggle(v.current, playing: v.isPlaying, rate: 1)
             if userPaused && offlineContext?.inLibrary == true { savePosition(v.current) }
             return
@@ -2507,6 +2743,7 @@ struct PlayerPage: View {
             userPaused = true
             seamAudio.pause()
         } else {
+            clearAwaitingAutoAdvance()
             userPaused = false
             isPlaying = true
             seamAudio.play(rate: playRate, muted: outMuted)
@@ -2528,6 +2765,7 @@ struct PlayerPage: View {
 
     private func seekTo(_ pos: Double) {
         guard canControlPlayback else { return }
+        clearAwaitingAutoAdvance()
         DYLiveModel.log("DDSEEK id=\(id.suffix(4)) to=\(String(format: "%.1f", pos))/\(String(format: "%.1f", duration)) playing=\(isPlaying) seam=\(seamAudio.isEngaged) autoNext=\(onEnded != nil)")
         dmClock.seek(pos, playing: isPlaying, rate: Double(playRate))
         if let v = vlc {
@@ -2581,8 +2819,10 @@ struct PlayerPage: View {
     }
 
     private func teardown() {
+        clearAwaitingAutoAdvance()
         primeObs?.invalidate(); primeObs = nil
         stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
+        isPlaying = false
         pictureInPicture.invalidate()
         // 秒开陪跑中 / 走 VLC / 头部接续的不归还：手里的不是一份干净的原始播放器
         let returnable = !isActive && hdPlayer == nil && vlc == nil && nextPlayer == nil && headEndSeconds == nil
@@ -2614,7 +2854,6 @@ struct PlayerPage: View {
         }
         player = nil
         imgGen?.cancelAllCGImageGeneration(); imgGen = nil
-        isPlaying = false
     }
 
     private func fmt(_ s: Double) -> String {
