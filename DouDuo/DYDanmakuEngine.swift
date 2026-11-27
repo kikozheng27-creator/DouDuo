@@ -357,6 +357,7 @@ struct DYDanmakuLiveSurface: UIViewRepresentable {
     let lanes: Int
     let density: DYDanmakuPolicy.Density
     let deduplicate: Bool
+    /// 直播横屏聊天弹幕（墙钟驱动）才传 true；默认 false，上游半折叠触控板弹幕等调用方不用改
     var liveChat = false
 
     func makeUIView(context: Context) -> DYDanmakuEngineView { DYDanmakuEngineView() }
