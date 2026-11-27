@@ -46,6 +46,8 @@ struct PlayerGestureView: UIViewRepresentable {
     /// The fullscreen pair owns touches for both zoom and pan, even when the distance is unchanged.
     var onFullscreenTransform: ((UIGestureRecognizer.State, CGFloat, CGPoint) -> Void)? = nil
     var onFullscreenTransformClaimed: () -> Void = {}
+    var gesturesEnabled = true
+    var allowsGesture: () -> Bool = { true }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -101,13 +103,13 @@ struct PlayerGestureView: UIViewRepresentable {
         v.addGestureRecognizer(long)
         v.addGestureRecognizer(pan)
         v.addGestureRecognizer(edge)
-        c.updateFullscreenTransformMode()
+        c.updateInteractionMode()
         return v
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.parent = self   // 刷新闭包，回调读到最新 @State
-        context.coordinator.updateFullscreenTransformMode()
+        context.coordinator.updateInteractionMode()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -118,6 +120,7 @@ struct PlayerGestureView: UIViewRepresentable {
         weak var long: UILongPressGestureRecognizer?
         weak var pinch: UIPinchGestureRecognizer?
         weak var fullscreenTransform: FullscreenTransformRecognizer?
+        private var interactionEnabled = true
         private var ownsFullscreenTransform = false
         private var bandSeek = false
         private var pressStartY: CGFloat = 0
@@ -130,17 +133,18 @@ struct PlayerGestureView: UIViewRepresentable {
 
         @objc func handleSingle(_ g: UITapGestureRecognizer) {
             // UIKit may deliver a tap when a recognized hold ends.
-            if ownsFullscreenTransform || longActive || Date().timeIntervalSince(lastLongEnd) < 0.8 { return }
+            guard parent.allowsGesture(), !ownsFullscreenTransform, !longActive,
+                  Date().timeIntervalSince(lastLongEnd) >= 0.8 else { return }
             parent.onSingleTap()
         }
 
         @objc func handleDouble(_ g: UITapGestureRecognizer) {
-            guard !ownsFullscreenTransform, let v = view else { return }
+            guard parent.allowsGesture(), !ownsFullscreenTransform, let v = view else { return }
             parent.onDoubleTap(g.location(in: v).x, v.bounds.width)
         }
 
         @objc func handleLong(_ g: UILongPressGestureRecognizer) {
-            guard !ownsFullscreenTransform else { return }
+            guard parent.allowsGesture(), !ownsFullscreenTransform else { return }
             if parent.onFullscreenTransform != nil, g.numberOfTouches > 1,
                g.state == .began || g.state == .changed { return }
             switch g.state {
@@ -183,7 +187,7 @@ struct PlayerGestureView: UIViewRepresentable {
 
         private func finishLongPress(_ gesture: UILongPressGestureRecognizer, notify: Bool = true) {
             gesture.allowableMovement = 12
-            frozenScroll?.panGestureRecognizer.isEnabled = true
+            if let frozenScroll, frozenScroll.isScrollEnabled { frozenScroll.panGestureRecognizer.isEnabled = true }
             frozenScroll = nil
             pressLocked = false
             if longActive { lastLongEnd = Date() }
@@ -198,8 +202,26 @@ struct PlayerGestureView: UIViewRepresentable {
             if let fullscreenTransform, fullscreenTransform.isEnabled != enabled { fullscreenTransform.isEnabled = enabled }
         }
 
+        func updateInteractionMode() {
+            guard let view else { return }
+            if interactionEnabled != parent.gesturesEnabled {
+                interactionEnabled = parent.gesturesEnabled
+                view.isUserInteractionEnabled = parent.gesturesEnabled
+                if !parent.gesturesEnabled {
+                    if let long, longActive { finishLongPress(long, notify: false) }
+                    restoreAfterPinch()
+                    ownsFullscreenTransform = false
+                    bandSeek = false
+                }
+                // UIKit cancels active recognizers when disabled. The live guard
+                // also blocks callbacks delivered before SwiftUI updates this view.
+                view.gestureRecognizers?.forEach { $0.isEnabled = parent.gesturesEnabled }
+            }
+            if parent.gesturesEnabled { updateFullscreenTransformMode() }
+        }
+
         func claimFullscreenTransform() {
-            guard !ownsFullscreenTransform else { return }
+            guard parent.allowsGesture(), !ownsFullscreenTransform else { return }
             ownsFullscreenTransform = true
             if let long, longActive { finishLongPress(long, notify: false) }
             long?.isEnabled = false
@@ -216,11 +238,12 @@ struct PlayerGestureView: UIViewRepresentable {
         }
 
         @objc func handleFullscreenTransform(_ gesture: FullscreenTransformRecognizer) {
-            guard ownsFullscreenTransform else { return }
+            guard parent.allowsGesture(), ownsFullscreenTransform else { return }
             parent.onFullscreenTransform?(gesture.state, gesture.magnification, gesture.centroid)
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard parent.allowsGesture() else { return }
             switch gesture.state {
             case .began:
                 // A second finger cancels any single-finger boost/navigation.
@@ -249,12 +272,12 @@ struct PlayerGestureView: UIViewRepresentable {
         private func restoreAfterPinch() {
             long?.isEnabled = true
             pan?.isEnabled = true
-            frozenScroll?.panGestureRecognizer.isEnabled = true
+            if let frozenScroll, frozenScroll.isScrollEnabled { frozenScroll.panGestureRecognizer.isEnabled = true }
             frozenScroll = nil
         }
 
         @objc func handleEdge(_ g: UIScreenEdgePanGestureRecognizer) {
-            guard let v = view else { return }
+            guard parent.allowsGesture(), let v = view else { return }
             let dx = g.translation(in: v).x
             switch g.state {
             case .began:
@@ -268,7 +291,7 @@ struct PlayerGestureView: UIViewRepresentable {
         }
 
         @objc func handlePan(_ g: UIPanGestureRecognizer) {
-            guard !ownsFullscreenTransform, let v = view else { return }
+            guard parent.allowsGesture(), !ownsFullscreenTransform, let v = view else { return }
             if bandSeek {
                 switch g.state {
                 case .began, .changed:
@@ -320,7 +343,7 @@ struct PlayerGestureView: UIViewRepresentable {
         // 否则都判为快进，避免快进时带点下滑分量被误识别成切视频。
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-            guard !ownsFullscreenTransform else { return false }
+            guard parent.allowsGesture(), !ownsFullscreenTransform else { return false }
             if g is UIPinchGestureRecognizer { return true }
             if let pinch, pinch.state == .began || pinch.state == .changed { return false }
             if g === long {

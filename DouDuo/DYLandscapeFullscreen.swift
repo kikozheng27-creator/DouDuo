@@ -188,6 +188,7 @@ final class DYOrientationController {
         #endif
         session.presentationCheck?.cancel()
         session.presentationCheck = nil
+        session.abandonShortCommentSends()
         session.cancelPresentationDismissalCheck()
         cancelRequest(session)
         if motionSubscriber === session { stopMotion(reason: "unbind") }
@@ -282,13 +283,15 @@ final class DYOrientationController {
 
     func pressBack(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession) {
         #if DEBUG
-        if owner.kind == .shortVideo, session.displaysFullscreen(owner) {
+        let tracesShortExit = owner.kind == .shortVideo && session.displaysFullscreen(owner) &&
+            session.shortDrawer(for: owner) == nil
+        if tracesShortExit {
             DYLandscapeTrace.startShortRotation(entering: false, in: session)
         }
         #endif
         let effect = session.updateCoordinator { $0.pressBack(owner) }
         #if DEBUG
-        if owner.kind == .shortVideo, effect == .none { session.shortFrameProbe?.finish(reason: "denied") }
+        if tracesShortExit, effect == .none { session.shortFrameProbe?.finish(reason: "denied") }
         #endif
         apply(effect, in: session, reason: "back")
         refreshForeground()
@@ -333,14 +336,15 @@ final class DYOrientationController {
         refreshForeground()
     }
 
-    func exitShortForShare(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession,
-                           onAccepted: (DYShortLandscapeShareIntent) -> Void) {
+    func exitShortForPresentation(_ owner: DYLandscapeRegistration.Owner, in session: DYLandscapeSession,
+                                  from drawer: DYShortLandscapeDrawer?,
+                                  onAccepted: (DYShortLandscapePresentationIntent) -> Void) {
         guard session.isPresenterIdle, session.registration.canEnterShort(owner) else { return }
         let identity = session.sceneIdentity
-        let effect = session.updateCoordinator { $0.beginShortShare(owner, scene: identity) }
-        guard effect != .none, let exit = session.shortShareExit else { return }
+        let effect = session.updateCoordinator { $0.beginShortPresentation(owner, scene: identity, from: drawer) }
+        guard effect != .none, let exit = session.shortPresentationExit else { return }
         onAccepted(exit.intent)
-        apply(effect, in: session, reason: "short-share")
+        apply(effect, in: session, reason: "short-presentation")
         refreshForeground()
     }
 
@@ -464,7 +468,7 @@ final class DYOrientationController {
 
         // Unwrapped UIKit presentations have no SwiftUI dismissal signal.
         guard presented != nil, session.presentationCheck == nil, mode == .experiment,
-              session.coordinator.owner != nil || session.shortShareExit != nil || session.registration.hasEnteredRoom else { return }
+              session.needsPresentationPolling else { return }
         session.presentationCheck = Task { @MainActor [weak self, weak session] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             guard let self, let session else { return }
@@ -1039,7 +1043,84 @@ final class DYLandscapeSession {
     var shortPagingOwner: DYLandscapeRegistration.Owner? { coordinator.shortPagingOwner }
     var shortEntryGeneration: Int { coordinator.shortEntryGeneration }
     var shortEntryResolution: DYLandscapeCoordinator.ShortEntryResolution? { coordinator.shortEntryResolution }
-    var shortShareExit: DYLandscapeCoordinator.ShortShareExit? { coordinator.shortShareExit }
+    var shortPresentationExit: DYLandscapeCoordinator.ShortPresentationExit? { coordinator.shortPresentationExit }
+    @ObservationIgnored private var shortShareExpiry: Task<Void, Never>?
+    @ObservationIgnored private var shortShareDeadline: ContinuousClock.Instant?
+
+    var needsPresentationPolling: Bool {
+        coordinator.owner?.kind == .live || coordinator.tracksShortPresentationCover ||
+            shortPresentationExit != nil || registration.hasEnteredRoom
+    }
+
+    func scheduleShortShareExpiry(_ intent: DYShortLandscapePresentationIntent, timeout: Duration = .seconds(6)) {
+        shortShareExpiry?.cancel()
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        shortShareDeadline = deadline
+        shortShareExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let self, shortPresentationExit?.intent == intent else { return }
+            clearShortPresentation(intent)
+        }
+    }
+
+    private struct ShortCommentSend {
+        let generation: UUID
+        let timeout: Task<Void, Never>
+        let onAbandoned: () -> Void
+    }
+    private var shortCommentSends: [DYLandscapeRegistration.Owner: ShortCommentSend] = [:]
+
+    func isShortCommentSending(for owner: DYLandscapeRegistration.Owner) -> Bool {
+        shortCommentSends[owner] != nil
+    }
+
+    func beginShortCommentSend(from drawer: DYShortLandscapeDrawer, timeout: Duration = .seconds(30),
+                               onAbandoned: @escaping () -> Void) -> UUID? {
+        let owner = drawer.owner
+        guard coordinator.shortDrawer == drawer, shortCommentSends[owner] == nil else { return nil }
+        let generation = UUID()
+        let expiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            self?.endShortCommentSend(for: owner, generation: generation, abandoned: true)
+        }
+        shortCommentSends[owner] = .init(generation: generation, timeout: expiry, onAbandoned: onAbandoned)
+        return generation
+    }
+
+    func isCurrentShortCommentSend(for owner: DYLandscapeRegistration.Owner, generation: UUID) -> Bool {
+        shortCommentSends[owner]?.generation == generation
+    }
+
+    func endShortCommentSend(for owner: DYLandscapeRegistration.Owner, generation: UUID, abandoned: Bool = false) {
+        guard let send = shortCommentSends[owner], send.generation == generation else { return }
+        shortCommentSends[owner] = nil
+        send.timeout.cancel()
+        if abandoned { send.onAbandoned() }
+    }
+
+    func abandonShortCommentSend(for owner: DYLandscapeRegistration.Owner) {
+        guard let generation = shortCommentSends[owner]?.generation else { return }
+        endShortCommentSend(for: owner, generation: generation, abandoned: true)
+    }
+
+    func abandonShortCommentSends() {
+        for owner in Array(shortCommentSends.keys) { abandonShortCommentSend(for: owner) }
+    }
+
+    func shortDrawer(for owner: DYLandscapeRegistration.Owner) -> DYShortLandscapeDrawer? {
+        coordinator.shortDrawer.flatMap { $0.owner == owner ? $0 : nil }
+    }
+
+    func openShortDrawer(for owner: DYLandscapeRegistration.Owner) {
+        guard shortChromeOwner == owner, rotation.target != .portrait,
+              registration.canEnterShort(owner), isPresenterIdle else { return }
+        updateCoordinator { $0.openShortDrawer(for: owner) }
+    }
+
+    func closeShortDrawer(_ drawer: DYShortLandscapeDrawer) {
+        guard coordinator.shortDrawer == drawer else { return }
+        updateCoordinator { _ = $0.closeShortDrawer(for: drawer.owner) }
+    }
 
     func shortCapsule(for owner: DYLandscapeRegistration.Owner, hasInput: Bool) -> DYShortLandscapeCapsuleDecision {
         .init(context: registration.shortContext(for: owner), allowsEntry: allowsShortEntry,
@@ -1052,6 +1133,11 @@ final class DYLandscapeSession {
             !DDPlayback.shared.coverHold
     }
 
+    var isForegroundPortrait: Bool {
+        scene?.effectiveGeometry.interfaceOrientation == .portrait &&
+            scene?.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
+    }
+
     func displaysFullscreen(_ owner: DYLandscapeRegistration.Owner) -> Bool {
         coordinator.displaysFullscreen(owner)
     }
@@ -1061,16 +1147,16 @@ final class DYLandscapeSession {
         return shortPagingOwner?.token == token
     }
 
-    func shareStatus(_ intent: DYShortLandscapeShareIntent,
-                     currentOwner: DYLandscapeRegistration.Owner?) -> DYShortLandscapeShareIntent.Status {
-        intent.status(scene: sceneIdentity, currentOwner: currentOwner, exit: shortShareExit,
-                      actualPortrait: scene?.effectiveGeometry.interfaceOrientation == .portrait &&
-                          scene?.activationState == .foregroundActive && UIApplication.shared.applicationState == .active,
-                      presenterIdle: isPresenterIdle)
+    func presentationStatus(_ intent: DYShortLandscapePresentationIntent,
+                     currentOwner: DYLandscapeRegistration.Owner?) -> DYShortLandscapePresentationIntent.Status {
+        if !intent.fromDrawer, let shortShareDeadline, ContinuousClock.now >= shortShareDeadline { return .invalid }
+        return intent.status(scene: sceneIdentity, currentOwner: currentOwner, exit: shortPresentationExit,
+                             actualPortrait: isForegroundPortrait,
+                             presenterIdle: isPresenterIdle)
     }
 
-    func clearShortShare(_ intent: DYShortLandscapeShareIntent) {
-        updateCoordinator { $0.clearShortShare(intent) }
+    func clearShortPresentation(_ intent: DYShortLandscapePresentationIntent) {
+        updateCoordinator { $0.clearShortPresentation(intent) }
     }
 
     @ObservationIgnored private var shortUnlockWaiters: [UUID: AsyncStream<DYLandscapeCoordinator.ShortExitOutcome>.Continuation] = [:]
@@ -1121,16 +1207,33 @@ final class DYLandscapeSession {
     fileprivate func updateCoordinator<Result>(_ update: (inout DYLandscapeCoordinator) -> Result) -> Result {
         let wasFrozen = freezeWide
         let previousShortOwner = shortPagingOwner
+        let previousIntent = shortPresentationExit?.intent
         let previousTarget = rotation.target
+        let previousDrawer = coordinator.shortDrawer
         var next = coordinator
         let result = update(&next)
         if next != coordinator { coordinator = next }
+        if previousIntent != shortPresentationExit?.intent {
+            shortShareExpiry?.cancel()
+            shortShareExpiry = nil
+            shortShareDeadline = nil
+            if let intent = shortPresentationExit?.intent, !intent.fromDrawer {
+                scheduleShortShareExpiry(intent)
+            }
+            if !needsPresentationPolling {
+                presentationCheck?.cancel()
+                presentationCheck = nil
+            }
+        }
+        let rotatesAwayFromDrawer = previousDrawer != nil && next.shortDrawer == nil && previousTarget != rotation.target
         if let previousShortOwner, previousTarget != .portrait,
-           rotation.target == .portrait || previousShortOwner != shortPagingOwner {
+           rotation.target == .portrait || previousShortOwner != shortPagingOwner || rotatesAwayFromDrawer {
             cancelShortChromeUpdate()
-            // Deliver synchronously so the player drops its zoom before UIKit rotates the window.
+            // Drop the drawer placement and zoom before UIKit rotates the window.
             #if DEBUG
-            shortFrameProbe?.finishEntry(reason: "exit")
+            if rotation.target == .portrait || previousShortOwner != shortPagingOwner {
+                shortFrameProbe?.finishEntry(reason: "exit")
+            }
             #endif
             NotificationCenter.default.post(name: Self.shortExitNotification, object: self,
                                             userInfo: ["owner": previousShortOwner])

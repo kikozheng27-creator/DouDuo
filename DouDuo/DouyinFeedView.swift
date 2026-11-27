@@ -4517,7 +4517,7 @@ struct DYUpstreamVideoPage: View {
                                     continuationURL: nil,
                                     boost: boost,
                                     shortLandscape: shortLandscape.map {
-                                        DYShortLandscapeVideo(actions: $0, liked: liked, collected: collected,
+                                        DYShortLandscapeVideo(actions: $0, item: item, liked: liked, collected: collected,
                                                               hasInput: dm.showInput, toggleLike: onLike, toggleCollect: onCollect)
                                     })
                     .environment(\.duoCleanScreen, cleanScreen)
@@ -5093,7 +5093,7 @@ struct DYClassicVideoPage: View {
                                     onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
                                     onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd,
                                     shortLandscape: shortLandscape.map {
-                                        DYShortLandscapeVideo(actions: $0, liked: liked, collected: collected,
+                                        DYShortLandscapeVideo(actions: $0, item: item, liked: liked, collected: collected,
                                                               hasInput: dm.showInput, toggleLike: onLike, toggleCollect: onCollect)
                                     })
                     .environment(\.duoContentInsets, contentInsets)
@@ -5532,7 +5532,55 @@ private struct DYWindowCommentCloseButton: UIViewRepresentable {
     }
 }
 
+@MainActor
+final class DYShortCommentDraftRecovery {
+    private(set) var closed = false
+
+    func close() { closed = true }
+
+    func restoreRejected(awemeID: String, job: DYPendingSend, text: String) {
+        let key = DYCommentDraftStore.id(awemeID, top: job.top, to: job.replyTo)
+        guard closed, DYCommentDraftStore.load(key) == nil else { return }
+        DYCommentDraftStore.save(key, text: text)
+    }
+}
+
+struct DYCommentDeliveryLease {
+    let isCurrent: () -> Bool
+    let finish: () -> Void
+}
+
 struct DYCommentPanel: View {
+    enum PortraitRequest {
+        case relatedSearch(String)
+        case viewImage(DYPhotoViewerTarget)
+        case composer(Continuation)
+    }
+
+    struct Continuation {
+        enum Action {
+            case login, pickImage
+            case resend(String)
+            case delete(DYComment, parent: String?)
+        }
+
+        let action: Action
+        let replyTo: DYComment?
+        let replyParent: String?
+        let imageDraft: DYCommentImageDraft?
+        let imageUploaded: DYImageXUploadResult?
+        let pending: [String: DYPendingSend]
+        let comments: DYCommentMemory.Entry?
+        let commentCacheRevision: DYCommentMemory.Revision?
+    }
+
+    private struct DrawerReplyPage {
+        let id = UUID()
+        let parent: DYComment
+        let listReplyTo: DYComment?
+        let listReplyParent: String?
+    }
+
     @Environment(\.dyAIHost) private var aiHost
     @Environment(\.dyAIExplicitEntry) private var aiExplicitEntry
     @State private var usesFocusedComment = true
@@ -5560,6 +5608,26 @@ struct DYCommentPanel: View {
     let fillsPane: Bool
     let trailingInset: CGFloat
     let horizontalStatus: Bool
+    @Environment(\.dyLandscapeSession) private var landscapeSession
+    private let landscapeDrawer: DYShortLandscapeDrawer?
+    private let drawerWidth: CGFloat
+    private let drawerSafeInsets: EdgeInsets
+    private let presentFromDrawer: ((PortraitRequest) -> Void)?
+    private let portraitAction: Continuation.Action?
+    private var isLandscapeDrawer: Bool { presentFromDrawer != nil }
+    @State private var drawerKeyboard = DYShortCommentKeyboard()
+    @State private var drawerCommentHeadingHeight: CGFloat = 0
+    @State private var drawerRepliesHeadingHeight: CGFloat = 0
+    @State private var drawerDraftRecovery = DYShortCommentDraftRecovery()
+    @State private var expandedActionsID: String?
+    @State private var drawerReplyPage: DrawerReplyPage?
+    @State private var drawerCommentPageHeight: CGFloat?
+    @State private var showPhotoPicker = false
+    @State private var didStartPortraitAction = false
+    @State private var portraitPresenter = DYPortraitCommentPresenter()
+    @State private var portraitActionAttempt = 0
+    @State private var portraitActionTimedOut = false
+    @State private var commentCacheRevision: DYCommentMemory.Revision?
     @State private var items: [DYComment] = []
     @State private var cursor = 0
     @State private var hasMore = true
@@ -5571,6 +5639,7 @@ struct DYCommentPanel: View {
     @State private var replyMore: [String: Bool] = [:]
     @State private var replyLoading: Set<String> = []
     @State private var replyErr: [String: String] = [:]
+    @State private var drawerRequestedReplyCursors: [String: Set<Int>] = [:]
     @State private var draft = ""
     @State private var replyTo: DYComment?
     /// replyTo 是楼中楼时它所在的一级评论 cid（发送走 reply_id=一级、reply_to_reply_id=这条）
@@ -5627,16 +5696,47 @@ struct DYCommentPanel: View {
     private let replyAutoKeyboard = true
 
     init(bridge: DouyinBridge, aweme: DYAweme, onClose: (() -> Void)?, focus: DYCommentFocus? = nil,
-         fillsPane: Bool = false, trailingInset: CGFloat = 0, horizontalStatus: Bool = false) {
+         fillsPane: Bool = false, trailingInset: CGFloat = 0, horizontalStatus: Bool = false,
+         landscapeDrawer: DYShortLandscapeDrawer? = nil, drawerWidth: CGFloat = 0, drawerSafeInsets: EdgeInsets = .init(),
+         presentFromDrawer: ((PortraitRequest) -> Void)? = nil, continuation: Continuation? = nil) {
         self.bridge = bridge; self.aweme = aweme; self.onClose = onClose
         self.fillsPane = fillsPane
         self.trailingInset = trailingInset
         self.horizontalStatus = horizontalStatus
         self.focus = focus?.awemeID == aweme.id ? focus : nil
+        self.presentFromDrawer = presentFromDrawer
+        self.landscapeDrawer = landscapeDrawer
+        self.drawerWidth = drawerWidth
+        self.drawerSafeInsets = drawerSafeInsets
+        portraitAction = continuation?.action
+        if let continuation {
+            _replyTo = State(initialValue: continuation.replyTo)
+            _replyParent = State(initialValue: continuation.replyParent)
+            _imageDraft = State(initialValue: continuation.imageDraft)
+            _imageUploaded = State(initialValue: continuation.imageUploaded)
+            _pending = State(initialValue: continuation.pending)
+            if let comments = continuation.comments {
+                _commentCacheRevision = State(initialValue: continuation.commentCacheRevision)
+                _items = State(initialValue: comments.items)
+                _replies = State(initialValue: comments.replies)
+                _cursor = State(initialValue: comments.cursor)
+                _hasMore = State(initialValue: comments.hasMore)
+                _total = State(initialValue: comments.total)
+                _replyCursor = State(initialValue: comments.replyCursor)
+                _replyMore = State(initialValue: comments.replyMore)
+                _digged = State(initialValue: comments.digged)
+                _diggShown = State(initialValue: comments.diggShown)
+                _restoredFromMemory = State(initialValue: true)
+                _topVisibleID = State(initialValue: comments.topID)
+            }
+        }
     }
 
     @Environment(\.dyExpandedCaptionID) private var expandedCaptionID
-    private var showsCaption: Bool { usesClassicComments && expandedCaptionID == aweme.id }
+    private var showsCaption: Bool {
+        !isLandscapeDrawer && portraitAction == nil && usesClassicComments && expandedCaptionID == aweme.id
+    }
+    private var swipeToClose: (() -> Void)? { isLandscapeDrawer ? nil : onClose }
 
     private var headerTrailingInset: CGFloat {
         horizontalStatus ? max(trailingInset, 184) : trailingInset
@@ -5686,6 +5786,7 @@ struct DYCommentPanel: View {
                             .foregroundStyle(theme.accent.color(for: scheme))
                     }
                     .buttonStyle(.plain)
+                    .disabled(drawerChildBlocked)
                 }
             }
         }
@@ -5788,22 +5889,60 @@ struct DYCommentPanel: View {
         .foregroundStyle(.themeTextPrimary)
         .contentShape(Rectangle())
         .modifier(DYPanelDismissGesture(allowsSwipeRight: true,
-                                        onClose: horizontalStatus && !showsCaption ? nil : onClose))
+                                        onClose: horizontalStatus && !showsCaption ? nil : swipeToClose))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.comments.header")
     }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if isLandscapeDrawer {
+            panelBody.background {
+                DYShortCommentKeyboardReader(keyboard: drawerKeyboard).allowsHitTesting(false)
+            }
+        } else {
+            panelBody
+                .dyReloginSheet(isPresented: $showRelogin, bridge: bridge) { ok in
+                    sendErr = ok ? "已核验账号资料；评论权限未确认，草稿已保留，请勿连续重发" : "未完成账号核验；原登录和草稿未自动清理"
+                }
+                .fullScreenCover(item: $relatedQuery) { query in
+                    DYRelatedSearchScreen(bridge: bridge, word: query.word)
+                }
+                .photosPicker(isPresented: $showPhotoPicker, selection: $pickedPhoto, matching: .images)
+                .onChange(of: pickedPhoto) { _, item in
+                    guard let item else { return }
+                    Task { await loadCommentImage(item) }
+                }
+                .alert("这条可能已经发出去了", isPresented: Binding(get: { confirmResend != nil }, set: { if !$0 { confirmResend = nil } })) {
+                    Button("仍要重发") { if let id = confirmResend { Task { await deliver(id) } }; confirmResend = nil }
+                    Button("先不发", role: .cancel) { confirmResend = nil }
+                } message: { Text("抖音没给明确结果。重发前建议先下拉刷新看看评论区有没有这条，否则可能发两条。") }
+                .alert("删除这条评论？", isPresented: Binding(get: { deletingComment != nil }, set: { if !$0 { deletingComment = nil } })) {
+                    Button("删除", role: .destructive) {
+                        if let c = deletingComment { Task { await deleteComment(c, parent: deletingParent) } }
+                        deletingComment = nil
+                    }
+                    Button("取消", role: .cancel) { deletingComment = nil }
+                } message: { Text("删除后找不回来。") }
+        }
+    }
+
+    private var panelBody: some View {
         Group {
-            if usesClassicComments { classicBody } else { upstreamBody }
+            if isLandscapeDrawer { landscapeDrawerBody }
+            else {
+                Group {
+                    if usesClassicComments { classicBody }
+                    else { upstreamBody }
+                }
+                .modifier(DYCommentHeaderInsetMeasure(inset: $commentHeaderInset))
+            }
         }
-        .modifier(DYCommentHeaderInsetMeasure(inset: $commentHeaderInset))
+        .onAppear {
+            if commentCacheRevision == nil { commentCacheRevision = DYCommentMemory.shared.revision(for: aweme.id) }
+        }
         .onChange(of: showsAI) { _, _ in inputFocused = false }
-        .onDisappear { inputFocused = false }
+        .onDisappear { endPanelSession() }
         .accessibilityValue(usesClassicComments ? "经典评论" : "上游评论")
-        .dyReloginSheet(isPresented: $showRelogin, bridge: bridge) { ok in
-            sendErr = ok ? "已核验账号资料；评论权限未确认，草稿已保留，请勿连续重发" : "未完成账号核验；原登录和草稿未自动清理"
-        }
     }
 
     private var upstreamBody: some View {
@@ -5833,9 +5972,6 @@ struct DYCommentPanel: View {
         }
         .modifier(DYRailReservedNudge(disabled: fillsPane))
         .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
-        .fullScreenCover(item: $relatedQuery) { query in
-            DYRelatedSearchScreen(bridge: bridge, word: query.word)
-        }
         .onDisappear { saveCommentPosition() }
         .onReceive(bridge.$signReady) { ok in signDone(ok) }
     }
@@ -5901,6 +6037,7 @@ struct DYCommentPanel: View {
                                     .foregroundStyle(theme.accent.color(for: scheme))
                             }
                             .buttonStyle(.plain)
+                            .disabled(drawerChildBlocked)
                         }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 10)
@@ -5909,7 +6046,7 @@ struct DYCommentPanel: View {
                 .accessibilityIdentifier("douyin.comments.relatedSearch")
             }
             Divider()
-            inputBar
+            composer
         }
     }
 
@@ -5924,9 +6061,6 @@ struct DYCommentPanel: View {
                 DYDuoMetrics.bottomSafeAreaOverlap(in: geo)
             } action: { bottomSafeArea = $0 }
             .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
-            .fullScreenCover(item: $relatedQuery) { query in
-                DYRelatedSearchScreen(bridge: bridge, word: query.word)
-            }
             .onDisappear { saveCommentPosition() }
             .onReceive(bridge.$signReady) { ok in signDone(ok) }
     }
@@ -5938,92 +6072,320 @@ struct DYCommentPanel: View {
         }
     }
 
+    private var landscapeDrawerBody: some View {
+        GeometryReader { viewport in
+            let overlap = drawerKeyboard.dock.dockedOverlap
+            let docked = overlap > 0
+            let headingHeight = drawerReplyPage == nil ? drawerCommentHeadingHeight : drawerRepliesHeadingHeight
+            let headerBottom = drawerSafeInsets.top + commentHeaderInset + max(DYCommentHeaderInset.closeTarget, headingHeight)
+            DYShortCommentDrawerLayout(drawerWidth: drawerWidth, headerBottom: headerBottom, docked: docked,
+                                       composerWidth: docked ? viewport.size.width : drawerWidth, overlap: overlap) {
+                HStack(spacing: 0) {
+                    // Consume video touches before they reach the player recognizers.
+                    Button(action: tapDrawerBackdrop) {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+                    .simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { value in
+                        let dx = abs(value.translation.width), dy = abs(value.translation.height)
+                        if dy > 44 && dy > dx { onClose?() }
+                    })
+                    Color(uiColor: .secondarySystemBackground)
+                        .frame(width: drawerWidth)
+                        .allowsHitTesting(false)
+                }
+
+                drawerPages
+                    .modifier(DYCommentHeaderInsetMeasure(inset: $commentHeaderInset))
+                    .padding(EdgeInsets(top: drawerSafeInsets.top, leading: 0,
+                                        bottom: 0, trailing: drawerSafeInsets.trailing))
+                    .foregroundStyle(.themeTextPrimary)
+
+                // Keep the same field mounted through focus changes and both comment pages.
+                VStack(spacing: 0) {
+                    Divider()
+                    inputBar(docked: docked, availableHeight: viewport.size.height - overlap - headerBottom)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .padding(.leading, docked ? drawerSafeInsets.leading : 0)
+                .padding(.trailing, drawerSafeInsets.trailing)
+                .padding(.bottom, docked ? 0 : drawerSafeInsets.bottom)
+                .background(docked ? Color(uiColor: .secondarySystemBackground) : Color.ddBackground)
+            }
+            .animation(drawerKeyboard.animation, value: overlap)
+        }
+        .ignoresSafeArea(.keyboard)
+        .onChange(of: inputFocused, initial: true) { _, focused in drawerKeyboard.dock.focusChanged(focused) }
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape) { onClose?() }
+        .accessibilityIdentifier("douyin.comments.panel")
+        .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
+        .onDisappear { saveCommentPosition() }
+        .onReceive(bridge.$signReady) { ok in signDone(ok) }
+    }
+
+    private func dismissDrawerKeyboard() -> Bool {
+        guard inputFocused else { return false }
+        inputFocused = false
+        return true
+    }
+
+    private func tapDrawerBackdrop() {
+        if !dismissDrawerKeyboard() { onClose?() }
+    }
+
+    private var drawerKeyboardDismissTap: some Gesture {
+        TapGesture().onEnded { _ = dismissDrawerKeyboard() }
+    }
+
+    private var drawerPages: some View {
+        GeometryReader { viewport in
+            let height = viewport.size.height
+            ZStack(alignment: .top) {
+                // Keep the list mounted at its previous height so the thread composer can't clamp its scroll offset.
+                VStack(spacing: 0) {
+                    commentHeading
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { drawerCommentHeadingHeight = $0 }
+                        .padding(.top, commentHeaderInset)
+                    classicCommentList
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(drawerKeyboardDismissTap, isEnabled: inputFocused)
+                }
+                .frame(height: drawerReplyPage == nil ? height : (drawerCommentPageHeight ?? height))
+                .opacity(drawerReplyPage == nil ? 1 : 0)
+                .allowsHitTesting(drawerReplyPage == nil)
+                .accessibilityHidden(drawerReplyPage != nil)
+                if let page = drawerReplyPage {
+                    VStack(spacing: 0) {
+                        drawerRepliesHeading
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { drawerRepliesHeadingHeight = $0 }
+                            .padding(.top, commentHeaderInset)
+                        drawerReplies(for: page).id(page.id)
+                    }
+                }
+            }
+            .frame(width: viewport.size.width, height: height, alignment: .top)
+            .clipped()
+            .onChange(of: height, initial: true) { _, measured in
+                if drawerReplyPage == nil { drawerCommentPageHeight = measured }
+            }
+        }
+    }
+
+    private var drawerRepliesHeading: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text("回复").font(.subheadline.weight(.semibold))
+                HStack {
+                    Button(action: returnToDrawerComments) {
+                        Image(systemName: "chevron.backward").font(.subheadline.weight(.semibold))
+                            .frame(width: DYCommentHeaderInset.closeTarget, height: DYCommentHeaderInset.closeTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回评论")
+                    .accessibilityIdentifier("douyin.comments.repliesBack")
+                    Spacer()
+                    closeButton
+                }
+            }
+            .padding(.horizontal, 16)
+            Divider()
+        }
+        .foregroundStyle(.themeTextPrimary)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.comments.header")
+    }
+
+    private func drawerReplies(for page: DrawerReplyPage) -> some View {
+        let parent = page.parent
+        let expectedCursor = replyCursor[parent.id] ?? 0
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                row(parent, parent: nil)
+                Divider()
+                ForEach(replies[parent.id] ?? []) { reply in
+                    row(reply, parent: parent.id)
+                }
+                if replyErr[parent.id] != nil {
+                    Button("回复加载失败，点此重试") {
+                        Task { await loadDrawerReplies(page, expectedCursor: expectedCursor, retry: true) }
+                    }
+                        .font(.footnote)
+                        .disabled(replyLoading.contains(parent.id))
+                        .accessibilityIdentifier("douyin.comments.repliesRetry")
+                } else if replyMore[parent.id] != false {
+                    ProgressView().frame(maxWidth: .infinity)
+                        .onScrollVisibilityChange(threshold: 0.1) { visible in
+                            if visible { Task { await loadDrawerReplies(page, expectedCursor: expectedCursor) } }
+                        }
+                        .id(expectedCursor)
+                } else if replies[parent.id]?.isEmpty != false {
+                    Text("还没有回复").font(.footnote).foregroundStyle(.themeTextSecondary)
+                }
+            }
+            .padding(16)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .contentShape(Rectangle())
+        .highPriorityGesture(drawerKeyboardDismissTap, isEnabled: inputFocused)
+        .accessibilityIdentifier("douyin.comments.repliesList")
+    }
+
+    private func loadDrawerReplies(_ page: DrawerReplyPage, expectedCursor: Int, retry: Bool = false) async {
+        let id = page.parent.id
+        guard drawerReplyPage?.id == page.id, (replyCursor[id] ?? 0) == expectedCursor,
+              !replyLoading.contains(id), replyMore[id] != false else { return }
+        if retry {
+            guard replyErr[id] != nil else { return }
+        } else {
+            guard replyErr[id] == nil, drawerRequestedReplyCursors[id]?.contains(expectedCursor) != true else { return }
+        }
+        await loadReplies(page.parent)
+    }
+
     private var classicComments: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if showsCaption {
-                            VStack(spacing: 0) {
-                                captionHeader.padding(.top, commentHeaderInset)
-                                commentHeading
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.bottom, 8)
-                        }
-                        Group {
-                            if focusMiss {
-                                Text("这条评论已删除或暂不可见").font(.footnote).foregroundStyle(.themeTextSecondary)
-                                    .frame(maxWidth: .infinity)
-                            }
-                            ForEach(items) { c in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    row(c, parent: nil)
-                                    if c.replies > 0 || !(replies[c.id] ?? []).isEmpty { replyBlock(c) }
-                                }
-                                .id(c.id)
-                            }
-                            if let error {
-                                Text(error).font(.caption).foregroundStyle(.themeTextSecondary)
-                                    .frame(maxWidth: .infinity)
-                            }
-                            if hasMore {
-                                commentPagination
-                            } else if items.isEmpty {
-                                Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.trailing, trailingInset)
-                        .padding(.bottom, 16)
-                    }
-                    .scrollTargetLayout()
-                    .padding(.top, showsCaption ? 0 : 16)
-                }
-                .clipped()
-                .modifier(DYScrollTopObserver(atTop: $listAtTop))
-                .modifier(DYPanelDismissGesture(isAtTop: listAtTop, allowsSwipeRight: true, onClose: onClose))
-                .accessibilityIdentifier("douyin.comments.list")
-                .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID, paused: restoringScroll || showsAI))
-                .task(id: pendingRestoreID) {
-                    guard !showsCaption, let id = pendingRestoreID else { return }
-                    await restoreCommentPosition(proxy, to: id)
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .simultaneousGesture(TapGesture().onEnded { if inputFocused, !replyAutoKeyboard { inputFocused = false } })
-                .onChange(of: highlight) { _, h in
-                    guard !showsCaption, let h else { return }
-                    withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
-                }
-            }
-            .id(showsCaption)
-            .transition(.identity)
-            .onChange(of: showsCaption) { _, expanded in
-                guard expanded else { return }
-                restoringScroll = false
-                pendingRestoreID = nil
-                listAtTop = true
-            }
-            VStack(spacing: 0) {
-                Divider()
-                inputBar
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .background(fillsPane ? Color.ddBackground : .clear)
+            classicCommentList
+            classicComposer
         }
+    }
+
+    private var classicCommentList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if showsCaption {
+                        VStack(spacing: 0) {
+                            captionHeader.padding(.top, commentHeaderInset)
+                            commentHeading
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 8)
+                    }
+                    Group {
+                        if focusMiss {
+                            Text("这条评论已删除或暂不可见").font(.footnote).foregroundStyle(.themeTextSecondary)
+                                .frame(maxWidth: .infinity)
+                        }
+                        ForEach(items) { c in
+                            VStack(alignment: .leading, spacing: 10) {
+                                row(c, parent: nil)
+                                if c.replies > 0 || !(replies[c.id] ?? []).isEmpty {
+                                    if isLandscapeDrawer { drawerRepliesButton(c) } else { replyBlock(c) }
+                                }
+                            }
+                            .id(c.id)
+                        }
+                        if let error {
+                            Text(error).font(.caption).foregroundStyle(.themeTextSecondary)
+                                .frame(maxWidth: .infinity)
+                        }
+                        if hasMore {
+                            commentPagination
+                        } else if items.isEmpty {
+                            Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.trailing, trailingInset)
+                    .padding(.bottom, 16)
+                }
+                .scrollTargetLayout()
+                .padding(.top, showsCaption ? 0 : 16)
+            }
+            .clipped()
+            .modifier(DYScrollTopObserver(atTop: $listAtTop))
+            .modifier(DYPanelDismissGesture(isAtTop: listAtTop, allowsSwipeRight: true, onClose: swipeToClose))
+            .accessibilityIdentifier("douyin.comments.list")
+            .modifier(DYCommentTopTracker(ids: items.map(\.id), top: $topVisibleID,
+                                          paused: restoringScroll || showsAI || drawerReplyPage != nil))
+            .task(id: pendingRestoreID) {
+                guard !showsCaption, let id = pendingRestoreID else { return }
+                await restoreCommentPosition(proxy, to: id)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded {
+                if !isLandscapeDrawer, inputFocused, !replyAutoKeyboard { inputFocused = false }
+            })
+            .onChange(of: highlight) { _, h in
+                guard !showsCaption, let h else { return }
+                withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
+            }
+        }
+        .id(showsCaption)
+        .transition(.identity)
+        .onChange(of: showsCaption) { _, expanded in
+            guard expanded else { return }
+            restoringScroll = false
+            pendingRestoreID = nil
+            listAtTop = true
+        }
+    }
+
+    private var classicComposer: some View {
+        VStack(spacing: 0) {
+            Divider()
+            composer
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(fillsPane ? Color.ddBackground : .clear)
+    }
+
+    private func drawerRepliesButton(_ comment: DYComment) -> some View {
+        let confirmed = (replies[comment.id] ?? []).filter { !DYPendingSend.isLocal($0.id) }.count
+        let count = max(comment.replies, confirmed)
+        return Button(count > 0 ? "展开 \(DYFormat.count(count)) 条回复" : "展开回复") {
+            openDrawerReplies(comment, focusComposer: false)
+        }
+        .font(.caption)
+        .buttonStyle(.plain)
+        .foregroundStyle(.themeTextSecondary)
+        .padding(.leading, 42)
+        .accessibilityIdentifier("douyin.replies")
+    }
+
+    private func openDrawerReplies(_ parent: DYComment, focusComposer: Bool) {
+        guard isLandscapeDrawer, drawerReplyPage == nil, !DYPendingSend.isLocal(parent.id) else { return }
+        drawerReplyPage = DrawerReplyPage(parent: parent, listReplyTo: replyTo, listReplyParent: replyParent)
+        expandedActionsID = nil
+        selectDrawerReply(parent, parent: nil)
+        inputFocused = focusComposer && replyAutoKeyboard
+    }
+
+    private func returnToDrawerComments() {
+        guard let page = drawerReplyPage else { return }
+        drawerReplyPage = nil
+        expandedActionsID = nil
+        selectDrawerReply(page.listReplyTo, parent: page.listReplyParent)
+        inputFocused = false
+    }
+
+    private func selectDrawerReply(_ comment: DYComment?, parent: String?) {
+        replyTo = comment
+        replyParent = parent
+        draftKey = currentDraftKey
+        draft = DYCommentDraftStore.load(currentDraftKey) ?? ""
     }
 
     /// 关掉评论区：把已加载的评论、楼中楼和当前位置存下，同一条视频再打开时原样恢复
     private func saveCommentPosition() {
-        guard focus == nil, !items.isEmpty else { return }
+        guard focus == nil, !items.isEmpty, let commentCacheRevision else { return }
         // 没确认的本地评论不进记忆：重开评论区时它会变成一条看起来已发出的普通评论
-        let keep = { (c: DYComment) in !DYPendingSend.isLocal(c.id) }
-        DYCommentMemory.shared.put(aweme.id, .init(
+        DYCommentMemory.shared.put(aweme.id, commentSnapshot { !DYPendingSend.isLocal($0.id) }, revision: commentCacheRevision)
+        DYLiveModel.log("DDCOMMENTMEM save aweme=\(aweme.id.suffix(6)) n=\(items.count) top=\(topVisibleID?.suffix(6) ?? "-")")
+    }
+
+    private func commentSnapshot(keeping keep: (DYComment) -> Bool) -> DYCommentMemory.Entry {
+        .init(
             items: items.filter(keep), cursor: cursor, hasMore: hasMore, total: total,
             replies: replies.mapValues { $0.filter(keep) }, replyCursor: replyCursor, replyMore: replyMore,
-            digged: digged, diggShown: diggShown, topID: topVisibleID))
-        DYLiveModel.log("DDCOMMENTMEM save aweme=\(aweme.id.suffix(6)) n=\(items.count) top=\(topVisibleID?.suffix(6) ?? "-")")
+            digged: digged, diggShown: diggShown, topID: topVisibleID)
     }
 
     /// 打开评论区：数据恢复后滚回上次看到的那条（不带动画）。
@@ -6066,21 +6428,36 @@ struct DYCommentPanel: View {
     }
 
     private func searchRelated(_ word: String) {
+        if isLandscapeDrawer { requestPortrait(.relatedSearch(word)); return }
         guard let openSearch else { relatedQuery = DYRelatedQuery(word: word); return }
         onClose?()
         // Let a compact comment sheet dismiss before the video host presents search.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { openSearch(word) }
     }
 
-    private var inputBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if showAt { atPanel }
+    private var composer: some View {
+        inputBar()
+    }
+
+    private func inputBar(docked: Bool = false, availableHeight: CGFloat = .infinity) -> some View {
+        let lineLimit = docked ? DYShortCommentLayout.composerLines(aboveKeyboard: availableHeight) : 4
+        return VStack(alignment: .leading, spacing: 6) {
+            if showAt && !docked { atPanel }
             if let r = replyTo {
                 HStack {
                     Text("回复 @\(r.name)").font(.caption).foregroundStyle(.themeTextSecondary).lineLimit(1)
                     Spacer()
-                    Button { replyTo = nil; replyParent = nil; inputFocused = false } label: { Image(systemName: "xmark.circle.fill").font(.caption) }
+                    if drawerReplyPage?.parent.id != r.id {
+                        Button {
+                            if let page = drawerReplyPage {
+                                selectDrawerReply(page.parent, parent: nil)
+                            } else if isLandscapeDrawer {
+                                selectDrawerReply(nil, parent: nil)
+                            } else { replyTo = nil; replyParent = nil }
+                            inputFocused = false
+                        } label: { Image(systemName: "xmark.circle.fill").font(.caption) }
                         .buttonStyle(.plain).foregroundStyle(.themeTextSecondary)
+                    }
                 }
             }
             if sendErr == Self.waitSignText {
@@ -6096,28 +6473,15 @@ struct DYCommentPanel: View {
                     ProgressView().controlSize(.mini)
                     Text("处理图片…").font(.caption2).foregroundStyle(.themeTextSecondary)
                 }
-            } else if let img = imageDraft {
-                ZStack(alignment: .topTrailing) {
-                    Image(uiImage: img.preview).resizable().scaledToFill()
-                        .frame(width: 64, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button { clearCommentImage() } label: {
-                        Image(systemName: "xmark.circle.fill").font(.body)
-                            .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
-                    }
-                    .buttonStyle(.plain)
-                    .offset(x: 6, y: -6)
-                    .disabled(sending)
-                    .accessibilityLabel("移除图片")
-                    .accessibilityIdentifier("douyin.comment.image.remove")
-                }
-                .padding(.top, 6)
-                .accessibilityIdentifier("douyin.comment.image.preview")
+            } else if let img = imageDraft, !docked {
+                commentImagePreview(img, size: 64).padding(.top, 6)
+                    .accessibilityIdentifier("douyin.comment.image.preview")
             }
             HStack(spacing: 8) {
                 Button {
                     showEmoji.toggle()
                     showAt = false
+                    if isLandscapeDrawer, showEmoji { inputFocused = false }
                     if showEmoji, emojis.isEmpty { Task { emojis = await bridge.emojiList() } }
                 } label: {
                     Image(systemName: showEmoji ? "keyboard" : "face.smiling")
@@ -6128,6 +6492,7 @@ struct DYCommentPanel: View {
                 Button {
                     showAt.toggle()
                     showEmoji = false
+                    if isLandscapeDrawer, showAt { inputFocused = false }
                     if showAt { Task { await loadFriends() } }
                 } label: {
                     Image(systemName: "at").font(.body.weight(.medium))
@@ -6135,20 +6500,21 @@ struct DYCommentPanel: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("douyin.comment.at")
-                PhotosPicker(selection: $pickedPhoto, matching: .images, photoLibrary: .shared()) {
+                Button { presentComposerAction(.pickImage) } label: {
                     Image(systemName: "photo").font(.body)
                         .foregroundStyle(imageDraft != nil ? theme.accent.color(for: scheme) : .themeTextSecondary)
                 }
                 .buttonStyle(.plain)
-                .disabled(sending)
+                .disabled(sending || drawerChildBlocked)
                 .accessibilityLabel("添加图片")
                 .accessibilityIdentifier("douyin.comment.image")
-                .onChange(of: pickedPhoto) { _, item in
-                    guard let item else { return }
-                    Task { await loadCommentImage(item) }
+                if docked, let img = imageDraft, !imageLoading {
+                    commentImagePreview(img, size: 32)
+                        .accessibilityIdentifier("douyin.comment.image.preview")
                 }
-                TextField(replyTo == nil ? "说点什么…" : "回复 \(replyTo!.name)", text: $draft, axis: .vertical)
-                    .lineLimit(1...4)
+                TextField(replyTo == nil ? "说点什么…" : "回复 \(replyTo!.name)",
+                          text: Binding(get: { draft }, set: { if $0 != draft { editDraftText($0) } }), axis: .vertical)
+                    .lineLimit(1...lineLimit)
                     .focused($inputFocused)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .frame(minHeight: usesClassicComments ? 44 : nil)
@@ -6163,16 +6529,21 @@ struct DYCommentPanel: View {
                     .accessibilityLabel("收起键盘")
                     .accessibilityIdentifier("douyin.comment.dismissKeyboard")
                 }
-                Button { Task { await send() } } label: {
+                Button {
+                    // Official account verification can present directly; the existing UIKit cover exits fullscreen.
+                    let recover = rejectedDrawerDraft(text: draft)
+                    let merge = mergeCacheAfterDrawerSend()
+                    Task { await send(onRejected: recover, onDelivered: merge) }
+                } label: {
                     if sending { ProgressView().controlSize(.small) }
                     else { Image(systemName: "paperplane.fill").font(.body.weight(.semibold)) }
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(hasCommentContent ? theme.accent.color(for: scheme) : Color.secondary)
-                .disabled(!hasCommentContent || sending || imageLoading)
+                .disabled(!hasCommentContent || sending || drawerChildBlocked || imageLoading)
                 .accessibilityIdentifier("douyin.comment.send")
             }
-            if showEmoji {
+            if showEmoji && !docked {
                 if emojis.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
@@ -6183,7 +6554,7 @@ struct DYCommentPanel: View {
                     ScrollView {
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 8) {
                             ForEach(emojis) { e in
-                                Button { draft += e.displayName } label: {
+                                Button { editDraftText(draft + e.displayName) } label: {
                                     CachedAsyncImage(url: e.url.flatMap(URL.init(string:))) { img in
                                         img.resizable().scaledToFit()
                                     } placeholder: { Color.clear }
@@ -6200,7 +6571,7 @@ struct DYCommentPanel: View {
             }
         }
         .padding(.horizontal, 12).padding(.top, usesClassicComments ? 6 : 8)
-        .padding(.bottom, usesClassicComments ? max(18, bottomSafeArea + 4) : 8)
+        .padding(.bottom, usesClassicComments && !isLandscapeDrawer ? max(18, bottomSafeArea + 4) : 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.comments.composer")
         .task { await DYEmojiStore.shared.load(bridge: bridge) }
@@ -6209,22 +6580,143 @@ struct DYCommentPanel: View {
             mySec = me.secUid; myName = me.name; myAvatar = me.avatar
         }
         .task { restoreDraft() }
-        .onChange(of: draft) { _, text in DYCommentDraftStore.save(currentDraftKey, text: text) }
+        .onChange(of: draft) { _, text in
+            if !isLandscapeDrawer { DYCommentDraftStore.save(currentDraftKey, text: text) }
+        }
         .onChange(of: replyTo?.id) { _, _ in switchDraftTarget() }
-        // 选着要回复的人 / 输入框里有字：半折叠下半屏不切成触控板（DYTouchpad）
-        .onChange(of: replyTo != nil, initial: true) { _, busy in DYTouchpadHold.shared.composing = busy }
-        .onDisappear { DYTouchpadHold.shared.composing = false }
-        .alert("这条可能已经发出去了", isPresented: Binding(get: { confirmResend != nil }, set: { if !$0 { confirmResend = nil } })) {
-            Button("仍要重发") { if let id = confirmResend { Task { await deliver(id) } }; confirmResend = nil }
-            Button("先不发", role: .cancel) { confirmResend = nil }
-        } message: { Text("抖音没给明确结果。重发前建议先下拉刷新看看评论区有没有这条，否则可能发两条。") }
-        .alert("删除这条评论？", isPresented: Binding(get: { deletingComment != nil }, set: { if !$0 { deletingComment = nil } })) {
-            Button("删除", role: .destructive) {
-                if let c = deletingComment { Task { await deleteComment(c, parent: deletingParent) } }
-                deletingComment = nil
+        // 半折叠评论区选着回复对象时，保留评论区（DYTouchpad）。
+        .onChange(of: replyTo != nil, initial: true) { _, busy in
+            if !isLandscapeDrawer { DYTouchpadHold.shared.composing = busy }
+        }
+        .onDisappear {
+            if !isLandscapeDrawer { DYTouchpadHold.shared.composing = false }
+        }
+        .onChange(of: inputFocused) { _, focused in
+            if isLandscapeDrawer, focused { showAt = false; showEmoji = false }
+        }
+    }
+
+    private func commentImagePreview(_ img: DYCommentImageDraft, size: CGFloat) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Image(uiImage: img.preview).resizable().scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Button { clearCommentImage() } label: {
+                Image(systemName: "xmark.circle.fill").font(.body)
+                    .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
             }
-            Button("取消", role: .cancel) { deletingComment = nil }
-        } message: { Text("删除后找不回来。") }
+            .buttonStyle(.plain)
+            .offset(x: 6, y: -6)
+            .disabled(sending)
+            .accessibilityLabel("移除图片")
+            .accessibilityIdentifier("douyin.comment.image.remove")
+        }
+    }
+
+    private func endPanelSession() {
+        inputFocused = false
+        guard isLandscapeDrawer else { return }
+        drawerDraftRecovery.close()
+    }
+
+    private func rejectedDrawerDraft(text: String? = nil) -> ((DYPendingSend) -> Void)? {
+        guard isLandscapeDrawer else { return nil }
+        let recovery = drawerDraftRecovery
+        let awemeID = aweme.id
+        return { job in recovery.restoreRejected(awemeID: awemeID, job: job, text: text ?? job.text) }
+    }
+
+    private func mergeCacheAfterDrawerSend() -> ((DYComment, String, String?) -> Void)? {
+        guard isLandscapeDrawer else { return nil }
+        let recovery = drawerDraftRecovery
+        let awemeID = aweme.id
+        return { comment, localID, top in
+            if recovery.closed {
+                DYCommentMemory.shared.mergeConfirmed(comment, replacing: localID, top: top, for: awemeID)
+            }
+        }
+    }
+
+    private var drawerChildBlocked: Bool {
+        guard let landscapeDrawer else { return false }
+        return sending || landscapeSession?.shortDrawer(for: landscapeDrawer.owner) != landscapeDrawer ||
+            landscapeSession?.isShortCommentSending(for: landscapeDrawer.owner) == true
+    }
+
+    private func beginCommentDelivery(onAbandoned: @escaping () -> Void) -> DYCommentDeliveryLease? {
+        guard let landscapeDrawer else { return .init(isCurrent: { true }, finish: {}) }
+        guard let landscapeSession,
+              let generation = landscapeSession.beginShortCommentSend(from: landscapeDrawer, onAbandoned: onAbandoned)
+        else { return nil }
+        let owner = landscapeDrawer.owner
+        return .init(isCurrent: { landscapeSession.isCurrentShortCommentSend(for: owner, generation: generation) },
+                     finish: { landscapeSession.endShortCommentSend(for: owner, generation: generation) })
+    }
+
+    private func requestPortrait(_ request: PortraitRequest) {
+        guard !drawerChildBlocked else { return }
+        inputFocused = false
+        presentFromDrawer?(request)
+    }
+
+    private func presentComposerAction(_ action: Continuation.Action) {
+        if isLandscapeDrawer {
+            guard !drawerChildBlocked else { return }
+            let retryable = pending.filter { $0.value.state != .sending }
+            let comments = items.isEmpty ? nil : commentSnapshot {
+                !DYPendingSend.isLocal($0.id) || retryable[$0.id] != nil
+            }
+            requestPortrait(.composer(.init(action: action, replyTo: replyTo, replyParent: replyParent,
+                                           imageDraft: imageDraft, imageUploaded: imageUploaded,
+                                           pending: retryable, comments: comments,
+                                           commentCacheRevision: commentCacheRevision)))
+            return
+        }
+        switch action {
+        case .login: DYRelogin.start { showRelogin = true }
+        case .pickImage: showPhotoPicker = true
+        case .resend(let id): confirmResend = id
+        case .delete(let comment, let parent):
+            deletingParent = parent
+            deletingComment = comment
+        }
+    }
+
+    func afterPortraitAppearance(_ status: @escaping () -> DYShortPortraitActionStatus,
+                                 dismiss: @escaping () -> Void) -> some View {
+        background {
+            DYPortraitCommentPresenterReady(presenter: portraitPresenter).allowsHitTesting(false)
+        }
+        .safeAreaInset(edge: .top) {
+            if portraitActionTimedOut {
+                Button("未能打开操作，点此重试") {
+                    portraitActionTimedOut = false
+                    portraitActionAttempt += 1
+                }
+                .frame(maxWidth: .infinity)
+                .padding(8)
+                .background(Color.ddBackground)
+            }
+        }
+        .task(id: portraitActionAttempt) {
+            guard !didStartPortraitAction, let portraitAction else { return }
+            guard let next = await DYShortPortraitActionStatus.waitForDecision(
+                status: status, presenterIdle: { portraitPresenter.isIdle }
+            ), !Task.isCancelled else { return }
+            let decision = next == .present
+                ? status().decision(presenterIdle: portraitPresenter.isIdle, timedOut: true) : next
+            switch decision {
+            case .present:
+                didStartPortraitAction = true
+                presentComposerAction(portraitAction)
+            case .dismiss:
+                dismiss()
+            case .offerRetry:
+                portraitActionTimedOut = true
+            case .retry:
+                break
+            }
+        }
     }
 
     /// 拉「我关注的人」给 @ 面板用
@@ -6263,7 +6755,7 @@ struct DYCommentPanel: View {
                     HStack(alignment: .top, spacing: 18) {
                         ForEach(people, id: \.id) { u in
                             Button {
-                                draft += "@\(u.name) "
+                                editDraftText(draft + "@\(u.name) ")
                                 showAt = false
                                 inputFocused = true
                             } label: {
@@ -6317,7 +6809,7 @@ struct DYCommentPanel: View {
     private func switchDraftTarget() {
         let key = currentDraftKey
         guard key != draftKey else { return }
-        if let old = draftKey { DYCommentDraftStore.save(old, text: draft) }
+        if !isLandscapeDrawer, let old = draftKey { DYCommentDraftStore.save(old, text: draft) }
         draftKey = key
         if let saved = DYCommentDraftStore.load(key) { draft = saved }
     }
@@ -6350,9 +6842,10 @@ struct DYCommentPanel: View {
     }
 
     /// 点发送：先把评论放进列表（发送中），输入框立刻清空可继续操作；结果回来再更新那一行。
-    private func send() async {
+    private func send(onRejected: ((DYPendingSend) -> Void)? = nil,
+                      onDelivered: ((DYComment, String, String?) -> Void)? = nil) async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard hasCommentContent, !sending, !imageLoading else { return }
+        guard hasCommentContent, !sending, !drawerChildBlocked, !imageLoading else { return }
         // 原生直发纯文字评论不靠签名页；带图仍要等签名页
         guard bridge.signReady || (DYNative.enabled && DYNative.writeEnabled && imageDraft == nil) else { waitForSigning(); return }
         // 回楼中楼：reply_id 必须是一级评论，被回的那条放 reply_to_reply_id（网页同款）
@@ -6367,9 +6860,15 @@ struct DYCommentPanel: View {
         if let top { replies[top, default: []].insert(local, at: 0) } else { items.insert(local, at: 0) }
         DYCommentDraftStore.remove(currentDraftKey)
         draft = ""; replyTo = nil; replyParent = nil; sendErr = nil
+        if let page = drawerReplyPage { selectDrawerReply(page.parent, parent: nil) }
         clearCommentImage()
         inputFocused = false
-        await deliver(localID)
+        await deliver(localID, onRejected: onRejected, onDelivered: onDelivered)
+    }
+
+    private func editDraftText(_ text: String) {
+        draft = text
+        if isLandscapeDrawer { DYCommentDraftStore.save(currentDraftKey, text: text) }
     }
 
     static let waitSignText = "等待签名完成才可以发送评论"
@@ -6393,12 +6892,24 @@ struct DYCommentPanel: View {
     }
 
     /// 真正发出去。只对这一条本地评论负责：成功换成服务器那条，失败/不明就地标在那一行上。
-    private func deliver(_ localID: String) async {
+    private func deliver(_ localID: String, onRejected: ((DYPendingSend) -> Void)? = nil,
+                         onDelivered: ((DYComment, String, String?) -> Void)? = nil) async {
         guard var job = pending[localID] else { return }
         guard bridge.signReady || (DYNative.enabled && DYNative.writeEnabled && job.imageDraft == nil) else { waitForSigning(); return }
+        guard let delivery = beginCommentDelivery(onAbandoned: {
+            pending[localID]?.state = .unknown("发送结果未确认，可能已发出；请先刷新评论区核对")
+            sending = false
+        }) else { return }
         job.state = .sending; pending[localID] = job
         sending = true
-        defer { sending = false }
+        var needsLogin = false
+        defer {
+            if delivery.isCurrent() {
+                delivery.finish()
+                sending = false
+                if needsLogin { presentComposerAction(.login) }
+            }
+        }
         do {
             // 先传图再发评论；图传上去了但评论没发成时留着结果，重发不重传
             var image: DYImageXUploadResult?
@@ -6406,29 +6917,51 @@ struct DYCommentPanel: View {
                 if job.uploaded == nil {
                     do { job.uploaded = try await bridge.uploadCommentImage(img.data, fileName: img.fileName, measured: img.measured) }
                     catch { throw DYError.bad("图片没传上去：\(error.localizedDescription)") }
+                    guard delivery.isCurrent() else { return }
                     pending[localID]?.uploaded = job.uploaded
                 }
                 image = job.uploaded
             }
             let c = try await bridge.publishComment(aweme.id, text: job.text, replyID: job.top,
                                                     replyToReplyID: job.replyTo, image: image)
+            guard delivery.isCurrent() else { return }
             replaceLocal(localID, with: c, top: job.top)
             pending[localID] = nil
-            if job.top == nil { total += 1 }
+            onDelivered?(c, localID, job.top)
         } catch is DYLoginExpired {
+            guard delivery.isCurrent() else { return }
             pending[localID]?.state = .failed("抖音拦下了这条（需要验证或暂时受限）")
             sendErr = "抖音拦下了这次评论（需要验证或暂时受限）；评论留在列表里，处理后可点重发"
-            DYRelogin.start { showRelogin = true }
+            onRejected?(job)
+            needsLogin = true
         } catch let e as DYCommentUnconfirmed {
+            guard delivery.isCurrent() else { return }
             pending[localID]?.state = .unknown(e.message)
         } catch {
+            guard delivery.isCurrent() else { return }
             pending[localID]?.state = .failed(error.localizedDescription)
+            onRejected?(job)
         }
     }
 
     private func replaceLocal(_ localID: String, with c: DYComment, top: String?) {
-        if let top, let i = replies[top]?.firstIndex(where: { $0.id == localID }) { replies[top]?[i] = c }
-        else if let i = items.firstIndex(where: { $0.id == localID }) { items[i] = c }
+        if let top {
+            guard var rows = replies[top] else { return }
+            _ = Self.confirmLocal(localID, with: c, in: &rows)
+            replies[top] = rows
+        } else if Self.confirmLocal(localID, with: c, in: &items) {
+            total += 1
+        }
+    }
+
+    private static func confirmLocal(_ localID: String, with comment: DYComment, in rows: inout [DYComment]) -> Bool {
+        guard let index = rows.firstIndex(where: { $0.id == localID }) else { return false }
+        if rows.contains(where: { $0.id == comment.id }) {
+            rows.remove(at: index)
+            return false
+        }
+        rows[index] = comment
+        return true
     }
 
     private func removeLocal(_ localID: String) {
@@ -6439,9 +6972,26 @@ struct DYCommentPanel: View {
     /// 失败那条「改一改」：拿回输入框（文字、图片、回复目标都还原），列表里那条撤掉
     private func editLocal(_ localID: String) {
         guard let job = pending[localID] else { return }
+        if isLandscapeDrawer {
+            let key = DYCommentDraftStore.id(aweme.id, top: job.top, to: job.replyTo)
+            let drafts = [DYCommentDraftStore.load(key), currentDraftKey == key ? draft : nil]
+            if drafts.compactMap({ $0 }).contains(where: {
+                let text = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !text.isEmpty && text != job.text
+            }) {
+                let notice = "输入框里还有未发送的内容，先发送或清空后再改"
+                sendErr = notice
+                Task { @MainActor [self] in
+                    try? await Task.sleep(for: .seconds(3))
+                    if sendErr == notice { sendErr = nil }
+                }
+                return
+            }
+        }
         removeLocal(localID)
         replyTo = job.replyTarget; replyParent = job.replyTarget == nil ? nil : (job.top == job.replyTarget?.id ? nil : job.top)
-        draft = job.text; imageDraft = job.imageDraft; imageUploaded = job.uploaded
+        editDraftText(job.text)
+        imageDraft = job.imageDraft; imageUploaded = job.uploaded
         inputFocused = true
     }
 
@@ -6469,13 +7019,20 @@ struct DYCommentPanel: View {
             case .failed(let why):
                 Label("没发出去：\(why)", systemImage: "exclamationmark.circle.fill").foregroundStyle(danger).lineLimit(2)
                 Spacer(minLength: 4)
-                Button("重发") { Task { await deliver(id) } }.disabled(sending).accessibilityIdentifier("douyin.comment.retry")
+                Button("重发") {
+                    let recover = rejectedDrawerDraft()
+                    let merge = mergeCacheAfterDrawerSend()
+                    Task { await deliver(id, onRejected: recover, onDelivered: merge) }
+                }
+                .disabled(sending || drawerChildBlocked)
+                .accessibilityIdentifier("douyin.comment.retry")
                 Button("改一改") { editLocal(id) }
                 Button("删除", role: .destructive) { removeLocal(id) }
             case .unknown(let why):
                 Label(why, systemImage: "questionmark.circle.fill").foregroundStyle(.themeTextSecondary).lineLimit(2)
                 Spacer(minLength: 4)
-                Button("仍要重发") { confirmResend = id }.disabled(sending).accessibilityIdentifier("douyin.comment.retry")
+                Button("仍要重发") { presentComposerAction(.resend(id)) }
+                    .disabled(sending || drawerChildBlocked).accessibilityIdentifier("douyin.comment.retry")
                 Button("删除", role: .destructive) { removeLocal(id) }
             }
         }
@@ -6484,35 +7041,86 @@ struct DYCommentPanel: View {
         .padding(.leading, 42)
     }
 
+    @ViewBuilder
     private func sentRow(_ c: DYComment, parent: String?) -> some View {
-        rowBody(c)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if inputFocused, replyTo?.id == c.id { inputFocused = false; return }   // 再点同一条 = 收键盘
-                replyTo = c; replyParent = parent ?? c.parent
-                if replyAutoKeyboard { inputFocused = true }
-            }
-            .padding(highlight == c.id ? 6 : 0)
-            .background {
-                if highlight == c.id {
-                    RoundedRectangle(cornerRadius: 10).fill(theme.accent.color(for: scheme).opacity(0.16))
-                }
-            }
-            .accessibilityIdentifier(highlight == c.id ? "douyin.comment.focused" : "douyin.comment.row")
-            .contextMenu {
-                Button(translated[c.id] == nil ? "翻译" : "查看原文", systemImage: "character.bubble") {
-                    if translated[c.id] != nil { translated[c.id] = nil } else { Task { await translate(c) } }
-                }
-                .accessibilityIdentifier("douyin.comment.translate")
-                Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = c.text }
-                if canDelete(c) {
-                    Button("删除", systemImage: "trash", role: .destructive) {
-                        deletingParent = parent ?? c.parent
-                        deletingComment = c
+        if isLandscapeDrawer {
+            VStack(alignment: .leading, spacing: 4) {
+                rowBody(c) { tapDrawerComment(c, parent: parent) }
+                    .overlay(alignment: .topTrailing) {
+                        if canDelete(c) { drawerDeleteMenuButton(c) }
                     }
-                    .accessibilityIdentifier("douyin.comment.delete")
+                    .accessibilityIdentifier("douyin.comment.row")
+                if canDelete(c), expandedActionsID == c.id {
+                    deleteCommentAction(c, parent: parent)
+                        .font(.footnote)
+                        .padding(.leading, 42)
                 }
             }
+            .buttonStyle(.plain)
+        } else {
+            rowBody(c)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if inputFocused, replyTo?.id == c.id { inputFocused = false; return }   // 再点同一条 = 收键盘
+                    replyTo = c; replyParent = parent ?? c.parent
+                    if replyAutoKeyboard { inputFocused = true }
+                }
+                .padding(highlight == c.id ? 6 : 0)
+                .background {
+                    if highlight == c.id {
+                        RoundedRectangle(cornerRadius: 10).fill(theme.accent.color(for: scheme).opacity(0.16))
+                    }
+                }
+                .accessibilityIdentifier(highlight == c.id ? "douyin.comment.focused" : "douyin.comment.row")
+                .contextMenu { commentActions(c, parent: parent) }
+        }
+    }
+
+    private func tapDrawerComment(_ comment: DYComment, parent: String?) {
+        guard let page = drawerReplyPage else {
+            openDrawerReplies(comment, focusComposer: true)
+            return
+        }
+        if inputFocused, replyTo?.id == comment.id { inputFocused = false; return }
+        selectDrawerReply(comment, parent: comment.id == page.parent.id ? nil : (parent ?? comment.parent))
+        if replyAutoKeyboard { inputFocused = true }
+    }
+
+    private func drawerDeleteMenuButton(_ comment: DYComment) -> some View {
+        Button {
+            expandedActionsID = expandedActionsID == comment.id ? nil : comment.id
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.caption.weight(.semibold))
+                .frame(width: 22, height: 18)
+                .frame(width: 44, height: 44, alignment: .topTrailing)
+                .contentShape(Rectangle())
+        }
+        .foregroundStyle(.themeTextSecondary)
+        .accessibilityLabel("评论操作")
+        .disabled(drawerChildBlocked)
+    }
+
+    @ViewBuilder
+    private func commentActions(_ c: DYComment, parent: String?) -> some View {
+        Button(translated[c.id] == nil ? "翻译" : "查看原文", systemImage: "character.bubble") {
+            toggleCommentTranslation(c)
+        }
+        .accessibilityIdentifier("douyin.comment.translate")
+        Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = c.text }
+        if canDelete(c) { deleteCommentAction(c, parent: parent) }
+    }
+
+    private func deleteCommentAction(_ c: DYComment, parent: String?) -> some View {
+        Button("删除", systemImage: "trash", role: .destructive) {
+            presentComposerAction(.delete(c, parent: parent ?? c.parent))
+        }
+        .disabled(drawerChildBlocked)
+        .accessibilityIdentifier("douyin.comment.delete")
+    }
+
+    private func toggleCommentTranslation(_ c: DYComment) {
+        if translated[c.id] != nil { translated[c.id] = nil } else { Task { await translate(c) } }
     }
 
     /// 评论翻译（comment/translate）：结果只放在内存里，关掉评论区就没了
@@ -6537,6 +7145,7 @@ struct DYCommentPanel: View {
         do {
             switch try await bridge.deleteComment(c.id) {
             case .ok:
+                DYCommentMemory.shared.forgetLateReceipt(c.id, for: aweme.id)
                 if let parent, replies[parent]?.contains(where: { $0.id == c.id }) == true {
                     replies[parent]?.removeAll { $0.id == c.id }
                 } else {
@@ -6556,40 +7165,87 @@ struct DYCommentPanel: View {
         }
     }
 
-    private func rowBody(_ c: DYComment) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
-                placeholder: { Color.primary.opacity(0.08) }
-                .frame(width: 32, height: 32).clipShape(Circle())
+    private func rowBody(_ c: DYComment, onDrawerTap: (() -> Void)? = nil) -> some View {
+        let avatar = CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
+        placeholder: { Color.primary.opacity(0.08) }
+            .frame(width: 32, height: 32).clipShape(Circle())
+        return HStack(alignment: .top, spacing: 10) {
+            if let onDrawerTap { avatar.onTapGesture(perform: onDrawerTap) }
+            else { avatar }
             VStack(alignment: .leading, spacing: 4) {
-                Text(c.name).font(.caption.weight(.semibold)).foregroundStyle(.themeTextSecondary)
-                if !c.text.isEmpty {
-                    DYEmojiStore.shared.rich(translated[c.id] ?? c.text).font(.subheadline).foregroundStyle(.themeTextPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if translated[c.id] != nil {
-                        Text("已翻译 · 长按查看原文").font(.caption2).foregroundStyle(.themeTextSecondary)
-                            .accessibilityIdentifier("douyin.comment.translated")
-                    }
+                if let onDrawerTap {
+                    VStack(alignment: .leading, spacing: 4) { commentContent(c) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onDrawerTap)
+                } else {
+                    commentContent(c)
                 }
-                DYCommentMedia(comment: c)
-                HStack(spacing: 8) {
-                    Text(DYFormat.time(c.time))
-                    if let ip = c.ip, !ip.isEmpty { Text(ip) }
-                }
-                .font(.caption2).foregroundStyle(.themeTextSecondary)
+                if isLandscapeDrawer, !DYPendingSend.isLocal(c.id) { drawerRowActions(c) }
             }
-            Spacer(minLength: 4)
-            if !DYPendingSend.isLocal(c.id) { commentDigg(c) }
+            if !isLandscapeDrawer {
+                Spacer(minLength: 4)
+                if !DYPendingSend.isLocal(c.id) { commentDigg(c) }
+            }
         }
     }
 
-    private func commentDigg(_ c: DYComment) -> some View {
+    @ViewBuilder
+    private func commentContent(_ c: DYComment) -> some View {
+        Text(c.name).font(.caption.weight(.semibold)).foregroundStyle(.themeTextSecondary)
+            .padding(.trailing, isLandscapeDrawer && canDelete(c) ? 22 : 0)
+        if !c.text.isEmpty {
+            DYEmojiStore.shared.rich(translated[c.id] ?? c.text).font(.subheadline).foregroundStyle(.themeTextPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if translated[c.id] != nil {
+                Text(isLandscapeDrawer ? "已翻译" : "已翻译 · 长按查看原文")
+                    .font(.caption2).foregroundStyle(.themeTextSecondary)
+                    .accessibilityIdentifier("douyin.comment.translated")
+            }
+        }
+        DYCommentMedia(comment: c, presentViewer: isLandscapeDrawer ? { requestPortrait(.viewImage($0)) } : nil)
+            .allowsHitTesting(!drawerChildBlocked)
+        HStack(spacing: 8) {
+            Text(DYFormat.time(c.time))
+            if let ip = c.ip, !ip.isEmpty { Text(ip) }
+        }
+        .font(.caption2).foregroundStyle(.themeTextSecondary)
+    }
+
+    private func drawerRowActions(_ c: DYComment) -> some View {
+        HStack(spacing: 8) {
+            commentDigg(c, inline: true)
+            let original = translated[c.id] != nil
+            Button(original ? "查看原文" : "翻译", systemImage: original ? "arrow.uturn.backward" : "character.bubble") {
+                toggleCommentTranslation(c)
+            }
+            .accessibilityIdentifier("douyin.comment.translate")
+            Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = c.text }
+        }
+        .font(.caption)
+        .foregroundStyle(.themeTextSecondary)
+        .buttonStyle(.plain)
+        .labelStyle(.iconOnly)
+    }
+
+    private func commentDigg(_ c: DYComment, inline: Bool = false) -> some View {
         let on = digged.contains(c.id)
         let n = diggShown[c.id] ?? c.digg
         return Button { Task { await toggleDigg(c) } } label: {
-            VStack(spacing: 2) {
-                Image(systemName: on ? "heart.fill" : "heart").font(.caption)
-                Text(DYFormat.count(max(0, n))).font(.caption2)
+            Group {
+                if inline {
+                    HStack(spacing: 4) {
+                        Image(systemName: on ? "heart.fill" : "heart").font(.caption)
+                        Text(DYFormat.count(max(0, n))).font(.caption2)
+                    }
+                    .accessibilityLabel(on ? "取消点赞" : "点赞")
+                    .accessibilityValue(DYFormat.count(max(0, n)))
+                } else {
+                    VStack(spacing: 2) {
+                        Image(systemName: on ? "heart.fill" : "heart").font(.caption)
+                        Text(DYFormat.count(max(0, n))).font(.caption2)
+                    }
+                }
             }
             .foregroundStyle(on ? theme.status.danger.color(for: scheme) : Color.themeTextSecondary)
             .frame(minWidth: 32, minHeight: 36)
@@ -6700,13 +7356,18 @@ struct DYCommentPanel: View {
 
     private func loadReplies(_ c: DYComment) async {
         guard !replyLoading.contains(c.id) else { return }
+        let requestedCursor = replyCursor[c.id] ?? 0
+        if isLandscapeDrawer { drawerRequestedReplyCursors[c.id, default: []].insert(requestedCursor) }
         replyLoading.insert(c.id)
         defer { replyLoading.remove(c.id) }
         do {
-            let r = try await bridge.fetchReplies(aweme.id, commentID: c.id, cursor: replyCursor[c.id] ?? 0)
+            let r = try await bridge.fetchReplies(aweme.id, commentID: c.id, cursor: requestedCursor)
             DYLiveModel.log("DDREPLY cid=\(c.id) n=\(r.items.count) first=\(r.items.first?.text ?? "-")")
-            let seen = Set((replies[c.id] ?? []).map(\.id))
-            replies[c.id, default: []].append(contentsOf: r.items.filter { !seen.contains($0.id) })
+            Self.appendCommentPage(r.items, to: &replies[c.id, default: []])
+            if isLandscapeDrawer, r.hasMore, drawerRequestedReplyCursors[c.id]?.contains(r.cursor) == true {
+                replyErr[c.id] = "回复分页未推进，请重试"
+                return
+            }
             replyCursor[c.id] = r.cursor
             replyMore[c.id] = r.hasMore && !r.items.isEmpty
             replyErr[c.id] = nil
@@ -6718,6 +7379,7 @@ struct DYCommentPanel: View {
 
     private func load() async {
         guard !showsAI, !Task.isCancelled else { return }
+        if commentCacheRevision == nil { commentCacheRevision = DYCommentMemory.shared.revision(for: aweme.id) }
         if items.isEmpty, focus == nil, !restoredFromMemory, let m = DYCommentMemory.shared.take(aweme.id) {
             // 关掉再开：直接用上次加载好的评论和楼中楼，不重新拉
             restoredFromMemory = true
@@ -6739,8 +7401,7 @@ struct DYCommentPanel: View {
             let first = cursor == 0 && items.isEmpty
             let ins = first ? focus.map { f in [f.parentCid, f.cid].compactMap { $0 }.joined(separator: ",") } : nil
             let r = try await bridge.fetchComments(aweme.id, cursor: cursor, insert: ins)
-            let seen = Set(items.map(\.id))
-            items.append(contentsOf: r.items.filter { !seen.contains($0.id) })
+            Self.appendCommentPage(r.items, to: &items)
             if let f = focus, first { applyFocus(f, page: r.items) }
             for c in r.items where c.userDigged == 1 { digged.insert(c.id) }
             cursor = r.cursor
@@ -6756,6 +7417,11 @@ struct DYCommentPanel: View {
             self.error = error.localizedDescription
             hasMore = false
         }
+    }
+
+    private static func appendCommentPage(_ page: [DYComment], to rows: inout [DYComment]) {
+        var seen = Set(rows.map(\.id))
+        rows.append(contentsOf: page.filter { seen.insert($0.id).inserted })
     }
 }
 
@@ -6782,15 +7448,20 @@ enum DYCommentEmoji {
 /// 评论里的图片与贴纸：缩略图按原比例限高显示，点开全屏横滑看原图（同图集用 TabView 分页）
 struct DYCommentMedia: View {
     let comment: DYComment
+    var presentViewer: ((DYPhotoViewerTarget) -> Void)? = nil
     @State private var viewer: DYCommentViewerTarget?
 
     private var pics: [DYCommentImage] { comment.images ?? [] }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
         // 评论图片也走原生看大图（照片 App 同款：缩放 / 双击 / 下滑关闭）
-        content.dyPhotoViewer(Binding(
-            get: { viewer.map { t in DYPhotoViewerTarget(urls: t.images.compactMap { URL(string: $0.full) }, start: t.start) } },
-            set: { if $0 == nil { viewer = nil } }))
+        if presentViewer == nil {
+            content.dyPhotoViewer(Binding(
+                get: { viewer.map { photoTarget($0) } },
+                set: { if $0 == nil { viewer = nil } }))
+        } else {
+            content
+        }
     }
 
     private var content: some View {
@@ -6802,7 +7473,7 @@ struct DYCommentMedia: View {
         if let s = comment.sticker {
             // 贴纸：表情包尺寸，不放大
             thumb(s, maxSide: 96)
-                .onTapGesture { viewer = DYCommentViewerTarget(images: [s], start: 0) }
+                .onTapGesture { openImage([s], start: 0) }
                 .accessibilityIdentifier("douyin.comment.sticker")
         }
         if !pics.isEmpty {
@@ -6816,11 +7487,20 @@ struct DYCommentMedia: View {
                                     .padding(4)
                             }
                         }
-                        .onTapGesture { viewer = DYCommentViewerTarget(images: pics, start: i) }
+                        .onTapGesture { openImage(pics, start: i) }
                 }
             }
             .accessibilityIdentifier("douyin.comment.images")
         }
+    }
+
+    private func openImage(_ images: [DYCommentImage], start: Int) {
+        let target = DYCommentViewerTarget(images: images, start: start)
+        if let presentViewer { presentViewer(photoTarget(target)) } else { viewer = target }
+    }
+
+    private func photoTarget(_ target: DYCommentViewerTarget) -> DYPhotoViewerTarget {
+        DYPhotoViewerTarget(urls: target.images.compactMap { URL(string: $0.full) }, start: target.start)
     }
 
     private func thumb(_ img: DYCommentImage, maxSide: CGFloat) -> some View {
@@ -7129,12 +7809,69 @@ final class DYCommentMemory {
         var digged: Set<String>; var diggShown: [String: Int]
         var topID: String?
     }
+    final class Revision {
+        // A panel holding this revision may still save a snapshot from before the receipt arrived.
+        fileprivate var receipts: [Receipt] = []
+    }
+
+    fileprivate struct Receipt {
+        let comment: DYComment
+        let localID: String
+        let top: String?
+
+        func merge(into entry: inout Entry) {
+            if let top {
+                if entry.replies[top] == nil { entry.replyMore[top] = true }
+                _ = merge(into: &entry.replies[top, default: []])
+            } else if merge(into: &entry.items) {
+                entry.total += 1
+            }
+        }
+
+        private func merge(into rows: inout [DYComment]) -> Bool {
+            let confirmed = rows.contains { $0.id == comment.id }
+            if let index = rows.firstIndex(where: { $0.id == localID }), !confirmed {
+                rows[index] = comment
+            } else if !confirmed {
+                rows.insert(comment, at: 0)
+            }
+            rows.removeAll { $0.id == localID }
+            return !confirmed
+        }
+    }
+    private let revisions = NSMapTable<NSString, Revision>.strongToWeakObjects()
     private var store: [String: Entry] = [:]
     private var order: [String] = []
     private let limit = 20
 
-    func put(_ id: String, _ e: Entry) {
-        store[id] = e
+    func revision(for id: String) -> Revision {
+        if let revision = revisions.object(forKey: id as NSString) { return revision }
+        let revision = Revision()
+        revisions.setObject(revision, forKey: id as NSString)
+        return revision
+    }
+
+    func mergeConfirmed(_ comment: DYComment, replacing localID: String, top: String?, for id: String) {
+        let receipt = Receipt(comment: comment, localID: localID, top: top)
+        if let revision = revisions.object(forKey: id as NSString),
+           !revision.receipts.contains(where: { $0.localID == localID }) {
+            revision.receipts.append(receipt)
+        }
+        if var entry = store[id] {
+            receipt.merge(into: &entry)
+            store[id] = entry
+        }
+    }
+
+    func forgetLateReceipt(_ commentID: String, for id: String) {
+        revisions.object(forKey: id as NSString)?.receipts.removeAll { $0.comment.id == commentID }
+    }
+
+    func put(_ id: String, _ e: Entry, revision: Revision) {
+        guard revisions.object(forKey: id as NSString) === revision else { return }
+        var entry = e
+        for receipt in revision.receipts { receipt.merge(into: &entry) }
+        store[id] = entry
         order.removeAll { $0 == id }; order.append(id)
         while order.count > limit { store[order.removeFirst()] = nil }
     }

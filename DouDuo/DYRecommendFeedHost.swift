@@ -42,6 +42,34 @@ final class DYRecommendationAdvance {
 
 @MainActor @Observable
 final class DYShortLandscapeHostState {
+    struct PendingPresentation {
+        let intent: DYShortLandscapePresentationIntent
+        let route: DYShortLandscapePresentation
+    }
+
+    struct Presented: Identifiable {
+        let id = UUID()
+        let item: DYAweme
+        let intent: DYShortLandscapePresentationIntent
+        let entryGeneration: Int
+        let route: DYShortLandscapePresentation
+
+        var usesComposer: Bool {
+            if case .comment(.composer) = route { return true }
+            return false
+        }
+
+        var isShare: Bool {
+            if case .share = route { return true }
+            return false
+        }
+
+        var isImageViewer: Bool {
+            if case .comment(.viewImage) = route { return true }
+            return false
+        }
+    }
+
     let token = UUID()
     private(set) var attachment = 0
     var visible = false
@@ -49,8 +77,8 @@ final class DYShortLandscapeHostState {
     var revision = 0
     var settleTask: Task<Void, Never>?
     var pendingAdvance: DYRecommendationAdvance?
-    var pendingShare: DYShortLandscapeShareIntent?
-    var presentedShare: DYAweme?
+    var pendingPresentation: PendingPresentation?
+    var presented: Presented?
 
     func detach() {
         visible = false
@@ -109,12 +137,12 @@ extension DYRecommendFeedHost {
                                        cleanScreen: shortCleanScreen, commentsOpen: shortCommentsOpen)
     }
 
-    private var shortShareStatus: DYShortLandscapeShareIntent.Status? {
-        guard let intent = shortLandscape.pendingShare else { return nil }
+    private var shortPresentationStatus: DYShortLandscapePresentationIntent.Status? {
+        guard let intent = shortLandscape.pendingPresentation?.intent else { return nil }
         guard let landscapeSession else { return .invalid }
         let owner = shortContext.canEnter ? shortOwner(id: currentID) : nil
         let sceneActive = shortScenePhase == .active
-        let status = landscapeSession.shareStatus(intent, currentOwner: owner)
+        let status = landscapeSession.presentationStatus(intent, currentOwner: owner)
         return status == .ready && !sceneActive ? .waiting : status
     }
 
@@ -124,15 +152,15 @@ extension DYRecommendFeedHost {
 
     func shortLandscapeActions(for id: String) -> DYShortLandscapeActions {
         let owner = shortOwner(id: id)
-        return DYShortLandscapeActions(owner: owner, enter: {
+        return DYShortLandscapeActions(owner: owner, bridge: bridge, enter: {
             guard let landscapeSession, shortOwner(id: currentID) == owner, shortContext.canEnter,
-                  shortLandscape.presentedShare == nil else { return }
+                  shortLandscape.presented == nil else { return }
             #if DEBUG
             DYLandscapeTrace.startShortRotation(entering: true, in: landscapeSession)
             #endif
             syncShortContext()
             DYOrientationController.shared.enterShort(owner, in: landscapeSession) {
-                invalidateShortShare()
+                invalidateShortPresentation()
                 shortLandscape.revision += 1
                 shortLandscape.pendingAdvance?.cancelForFullscreen(owner: owner, generation: landscapeSession.shortEntryGeneration)
                 shortLandscape.pendingAdvance = nil
@@ -143,12 +171,12 @@ extension DYRecommendFeedHost {
                 userScrolling = false
                 DYPagingSpeedHost.lockForShortEntry(hostToken: owner.token, anchorID: id)
             }
-        }, share: {
+        }, present: { route, drawer in
             guard let landscapeSession, shortOwner(id: currentID) == owner, shortContext.canEnter,
-                  shortLandscape.presentedShare == nil else { return }
-            DYOrientationController.shared.exitShortForShare(owner, in: landscapeSession) { intent in
-                invalidateShortShare()
-                shortLandscape.pendingShare = intent
+                  shortLandscape.presented == nil else { return }
+            DYOrientationController.shared.exitShortForPresentation(owner, in: landscapeSession, from: drawer) { intent in
+                invalidateShortPresentation()
+                shortLandscape.pendingPresentation = .init(intent: intent, route: route)
             }
         }, pendingAdvance: {
             guard currentID == id, shortLandscape.visible, shortHostSelected else { return nil }
@@ -164,10 +192,11 @@ extension DYRecommendFeedHost {
         let owner = shortOwner(id: context.itemID)
         if !context.active {
             if let previous {
+                landscapeSession.abandonShortCommentSend(for: previous)
                 shortLandscape.registeredOwner = nil
                 shortLandscape.pendingAdvance = nil
                 shortLandscape.revision += 1
-                invalidateShortShare()
+                invalidateShortPresentation()
                 controller.clear(previous, in: landscapeSession)
             }
             return
@@ -175,8 +204,9 @@ extension DYRecommendFeedHost {
         let snapshot = DYLandscapeRegistration.Snapshot.shortVideo(context)
         if let previous {
             if previous != owner {
+                landscapeSession.abandonShortCommentSend(for: previous)
                 shortLandscape.pendingAdvance = nil
-                invalidateShortShare()
+                invalidateShortPresentation()
                 shortLandscape.revision += 1
             }
             shortLandscape.registeredOwner = owner
@@ -188,39 +218,64 @@ extension DYRecommendFeedHost {
         }
     }
 
-    private func invalidateShortShare() {
-        guard let intent = shortLandscape.pendingShare else { return }
-        shortLandscape.pendingShare = nil
-        landscapeSession?.clearShortShare(intent)
+    private func invalidateShortPresentation() {
+        guard let intent = shortLandscape.pendingPresentation?.intent else { return }
+        shortLandscape.pendingPresentation = nil
+        landscapeSession?.clearShortPresentation(intent)
     }
 
-    private func resolveShortShare() {
-        switch shortShareStatus {
+    private func resolveShortPresentation() {
+        switch shortPresentationStatus {
         case .ready:
-            let item = current
-            invalidateShortShare()
-            shortLandscape.presentedShare = item
+            guard let item = current, let pending = shortLandscape.pendingPresentation, let landscapeSession else { return }
+            invalidateShortPresentation()
+            shortLandscape.presented = .init(item: item, intent: pending.intent,
+                                             entryGeneration: landscapeSession.shortEntryGeneration, route: pending.route)
         case .invalid:
-            invalidateShortShare()
+            invalidateShortPresentation()
         case .waiting, nil:
             break
         }
     }
 
     func withShortLandscape<Content: View>(_ content: Content, usesClassicPanel: Bool = false) -> some View {
-        let presentedShare = Binding(get: { shortLandscape.presentedShare }, set: { shortLandscape.presentedShare = $0 })
+        let classicShare = shortBinding { usesClassicPanel && $0.isShare }
+        let composer = shortBinding { $0.usesComposer }
+        let fullscreen = shortBinding { !$0.usesComposer && !(usesClassicPanel && $0.isShare) }
+        let keyboardRegion: SafeAreaRegions = shortPagingLocked ? .keyboard : []
+        let stableContent = content.ignoresSafeArea(keyboardRegion, edges: .bottom)
         return Group {
             if usesClassicPanel {
-                content.dyBottomSheet(isPresented: Binding(get: { presentedShare.wrappedValue != nil }, set: {
-                    if !$0 { presentedShare.wrappedValue = nil }
+                stableContent.dyBottomSheet(isPresented: Binding(get: { classicShare.wrappedValue != nil }, set: {
+                    if !$0 { classicShare.wrappedValue = nil }
                 }), kind: .share) {
-                    if let item = presentedShare.wrappedValue {
-                        DYForwardScreen(item: item, onlineActionsAllowed: offlinePlaybackContext(for: item).onlineActionsAllowed)
+                    if let item = classicShare.wrappedValue?.item {
+                        shortShareScreen(for: item)
                     }
                 }
             } else {
-                content.dyLandscapeFullScreenCover(item: presentedShare) { item in
-                    DYForwardScreen(item: item).presentationBackground(.clear)
+                stableContent
+            }
+        }
+        .dyLandscapeFullScreenCover(item: fullscreen) { presentation in
+            switch presentation.route {
+            case .share:
+                shortShareScreen(for: presentation.item).presentationBackground(.clear)
+            case .comment(.relatedSearch(let word)):
+                DYRelatedSearchScreen(bridge: bridge, word: word)
+            case .comment(.viewImage(let target)):
+                DYPhotoViewer(target: target) { fullscreen.wrappedValue = nil }
+                    .ignoresSafeArea()
+                    .presentationBackground(.clear)
+            case .comment(.composer):
+                EmptyView()
+            }
+        }
+        .transaction { if fullscreen.wrappedValue?.isImageViewer == true { $0.disablesAnimations = true } }
+        .dyLandscapeSheet(item: composer) { presentation in
+            if case .comment(.composer(let continuation)) = presentation.route {
+                DYPortraitCommentContinuation(bridge: bridge, item: presentation.item, continuation: continuation) {
+                    shortComposerStatus(presentation)
                 }
             }
         }
@@ -230,12 +285,37 @@ extension DYRecommendFeedHost {
         }
         .onChange(of: shortContext) { syncShortContext() }
         .onChange(of: landscapeSession?.allowsShortEntry) { syncShortContext() }
-        .onChange(of: shortShareStatus) { resolveShortShare() }
+        .onChange(of: shortPresentationStatus) { resolveShortPresentation() }
         .onDisappear {
             shortLandscape.detach()
             syncShortContext()
-            invalidateShortShare()
+            invalidateShortPresentation()
         }
+    }
+
+    private func shortComposerStatus(_ presentation: DYShortLandscapeHostState.Presented) -> DYShortPortraitActionStatus {
+        guard let landscapeSession, shortLandscape.presented?.id == presentation.id,
+              currentID == presentation.item.id, shortLandscape.visible, shortHostSelected,
+              landscapeSession.sceneIdentity == presentation.intent.scene,
+              landscapeSession.shortEntryGeneration == presentation.entryGeneration else { return .invalid }
+        return landscapeSession.isForegroundPortrait ? .ready : .waiting
+    }
+
+    private func shortShareScreen(for item: DYAweme) -> DYForwardScreen {
+        let playback = offlinePlaybackContext(for: item)
+        return DYForwardScreen(item: item, fromOfflineLibrary: playback.inLibrary,
+                               onlineActionsAllowed: playback.onlineActionsAllowed)
+    }
+
+    private func shortBinding(_ matches: @escaping (DYShortLandscapeHostState.Presented) -> Bool)
+        -> Binding<DYShortLandscapeHostState.Presented?> {
+        Binding(get: {
+            shortLandscape.presented.flatMap { matches($0) ? $0 : nil }
+        }, set: { value in
+            if value == nil, let current = shortLandscape.presented, matches(current) {
+                shortLandscape.presented = nil
+            }
+        })
     }
 
     var hidesShortChrome: Bool {
@@ -261,7 +341,7 @@ extension DYRecommendFeedHost {
               owner.token == shortLandscape.token else { return !Task.isCancelled }
         let attachment = shortLandscape.attachment
         let generation = landscapeSession.shortEntryGeneration
-        invalidateShortShare()
+        invalidateShortPresentation()
         DYOrientationController.shared.exitShort(owner, in: landscapeSession)
         let outcome = await landscapeSession.waitForShortPagingUnlock(owner: owner, generation: generation)
         return outcome == .portrait && !Task.isCancelled && shortLandscape.attachment == attachment &&

@@ -484,6 +484,7 @@ struct PlayerPage: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var landscapeControls = DYShortLandscapeControlsState()
     @State private var landscapeZoom = DYShortLandscapeZoom.identity
+    @State private var fitsShortDrawer = false
     @State private var landscapeTransformStart: (zoom: DYShortLandscapeZoom, anchor: CGPoint)?
     @State private var pinchStartedFullscreen = false
     @State private var awaitingAutoAdvance: DYRecommendationAdvance?
@@ -497,6 +498,11 @@ struct PlayerPage: View {
     private var showsShortChrome: Bool {
         guard let owner = shortLandscape?.actions.owner else { return false }
         return landscapeSession?.shortChromeOwner == owner
+    }
+
+    private var shortDrawerOpen: Bool {
+        guard let owner = shortLandscape?.actions.owner else { return false }
+        return landscapeSession?.shortDrawer(for: owner) != nil
     }
 
     private var shortCapsule: DYShortLandscapeCapsuleDecision? {
@@ -740,6 +746,7 @@ struct PlayerPage: View {
                     let placement = showsVideoAboveComments
                         ? DYVideoFit.commentPlacement(viewport: geometry.frame(in: .global), fitted: fitted, target: commentVideoFrame)
                         : (scale: CGFloat(1), offset: CGSize.zero)
+                    let drawerPlacement = shortDrawerPlacement(in: geometry)
                     ZStack {
                         videoPlane
                             .mask {
@@ -759,6 +766,8 @@ struct PlayerPage: View {
                     .scaleEffect(placement.scale)
                     .offset(x: placement.offset.width, y: placement.offset.height)
                     .animation(commentReduceMotion ? nil : .snappy, value: showsVideoAboveComments)
+                    .scaleEffect(drawerPlacement.scale)
+                    .offset(x: drawerPlacement.offset.width, y: drawerPlacement.offset.height)
                     .allowsHitTesting(false)
                 }
             } else {
@@ -770,6 +779,7 @@ struct PlayerPage: View {
                                                       fitted: DYVideoFit.contentSize(container: outer.size, videoAspect: videoAspect, fillWidth: false),
                                                       target: commentVideoFrame)
                         : (scale: CGFloat(1), offset: CGSize.zero)
+                    let drawerPlacement = shortDrawerPlacement(in: outer)
                     videoPlane
                     .mask {
                     GeometryReader { geometry in
@@ -788,6 +798,8 @@ struct PlayerPage: View {
                     .scaleEffect(lift.scale)
                     .offset(x: lift.offset.width, y: lift.offset.height)
                     .animation(commentReduceMotion ? nil : .snappy, value: showsVideoAboveComments)
+                    .scaleEffect(drawerPlacement.scale)
+                    .offset(x: drawerPlacement.offset.width, y: drawerPlacement.offset.height)
                 }
             }
             if !cleanScreen && isActive && !touchpadEngaged && (!danmaku.isEmpty || dmStress) {
@@ -855,7 +867,8 @@ struct PlayerPage: View {
             if let shortLandscape {
                 if showsShortChrome {
                     GeometryReader { viewport in
-                        DYShortLandscapeOverlay(video: shortLandscape, safeInsets: landscapeInsets(in: viewport),
+                        DYShortLandscapeOverlay(video: shortLandscape, drawerWidth: DYShortCommentLayout.width(for: viewport.size.width),
+                                                safeInsets: landscapeInsets(in: viewport),
                                                 controls: landscapeControls, clock: clock,
                                                 duration: duration > 0 ? duration : knownDuration, playing: isPlaying,
                                                 seeking: seeking, zoomed: landscapeZoom.scale > 1, resetZoom: resetLandscapeZoom,
@@ -889,6 +902,13 @@ struct PlayerPage: View {
             if fullscreen { landscapeControls.show() }
             resetBandSeek()
         }
+        .onChange(of: shortDrawerOpen, initial: true) { previous, open in
+            if open { cancelGesturesForShortDrawer() }
+            withAnimation(previous == open || commentReduceMotion ? nil : .snappy) {
+                fitsShortDrawer = open
+                if open { landscapeZoom = .identity }
+            }
+        }
         .onReceive(DYLandscapeSession.shortExitRequested) { note in
             guard let owner = shortLandscape?.actions.owner, let landscapeSession,
                   note.object as? DYLandscapeSession === landscapeSession,
@@ -896,7 +916,10 @@ struct PlayerPage: View {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             landscapeTransformStart = nil
-            withTransaction(transaction) { landscapeZoom = .identity }
+            withTransaction(transaction) {
+                landscapeZoom = .identity
+                fitsShortDrawer = false
+            }
         }
         .onChange(of: landscapeSession?.shortEntryResolution) { _, resolution in
             if let resolution {
@@ -1250,6 +1273,12 @@ struct PlayerPage: View {
                           trailing: layoutDirection == .rightToLeft ? left : right)
     }
 
+    private func shortDrawerPlacement(in geometry: GeometryProxy) -> (scale: CGFloat, offset: CGSize) {
+        guard fitsShortDrawer else { return (1, .zero) }
+        return DYShortCommentLayout.videoPlacement(viewport: geometry.size, videoAspect: videoAspect,
+                                                  drawerOnLeft: layoutDirection == .rightToLeft)
+    }
+
     // MARK: 手势（视频区和半折叠触控板共用）
 
     private func unlockBoost() {
@@ -1392,8 +1421,19 @@ struct PlayerPage: View {
             onFullscreenTransformClaimed: {
                 resetBandSeek()
                 if rateBoost || lockedBoost { unlockBoost() }
-            }
+            },
+            gesturesEnabled: !shortDrawerOpen,
+            allowsGesture: { !shortDrawerOpen }
         )
+    }
+
+    private func cancelGesturesForShortDrawer() {
+        resetBandSeek()
+        if rateBoost || lockedBoost { unlockBoost() }
+        if let start = landscapeTransformStart { landscapeZoom = start.zoom }
+        landscapeTransformStart = nil
+        pinchStartedFullscreen = false
+        videoScale = DYVideoFit.releasedScale
     }
 
     private func updateLandscapeZoom(_ state: UIGestureRecognizer.State, magnification: CGFloat,

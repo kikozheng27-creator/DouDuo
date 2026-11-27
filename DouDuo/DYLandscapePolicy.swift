@@ -402,20 +402,51 @@ struct DYLandscapeRegistration: Equatable {
     }
 }
 
-struct DYShortLandscapeShareIntent: Equatable {
+struct DYShortLandscapePresentationIntent: Equatable {
     let scene: UUID
     let owner: DYLandscapeRegistration.Owner
     let exitGeneration: Int
+    let fromDrawer: Bool
 
     enum Status { case waiting, ready, invalid }
 
     func status(scene: UUID, currentOwner: DYLandscapeRegistration.Owner?,
-                exit: DYLandscapeCoordinator.ShortShareExit?, actualPortrait: Bool,
+                exit: DYLandscapeCoordinator.ShortPresentationExit?, actualPortrait: Bool,
                 presenterIdle: Bool) -> Status {
         guard scene == self.scene, currentOwner == owner, exit?.intent == self else { return .invalid }
         guard exit?.settled == true, actualPortrait, presenterIdle else { return .waiting }
         return .ready
     }
+}
+
+enum DYShortPortraitActionStatus {
+    case waiting, ready, invalid
+
+    enum Decision { case retry, present, dismiss, offerRetry }
+
+    func decision(presenterIdle: Bool, timedOut: Bool) -> Decision {
+        if self == .invalid { return .dismiss }
+        if self == .ready && presenterIdle { return .present }
+        return timedOut ? .offerRetry : .retry
+    }
+
+    @MainActor
+    static func waitForDecision(status: () -> Self, presenterIdle: () -> Bool,
+                                timeout: Duration = .seconds(6)) async -> Decision? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !Task.isCancelled {
+            let next = status().decision(presenterIdle: presenterIdle(), timedOut: clock.now >= deadline)
+            if next != .retry { return next }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return nil }
+        }
+        return nil
+    }
+}
+
+struct DYShortLandscapeDrawer: Equatable, Identifiable {
+    let owner: DYLandscapeRegistration.Owner
+    let id = UUID()
 }
 
 // All cover sources share these rules. A cover transition is processed once even
@@ -478,12 +509,14 @@ struct DYLandscapeCoordinator: Equatable {
         case portrait, failed
     }
 
-    struct ShortShareExit: Equatable {
-        let intent: DYShortLandscapeShareIntent
+    struct ShortPresentationExit: Equatable {
+        let intent: DYShortLandscapePresentationIntent
         var settled = false
     }
 
-    private(set) var shortShareExit: ShortShareExit?
+    private(set) var shortPresentationExit: ShortPresentationExit?
+    private(set) var shortDrawer: DYShortLandscapeDrawer?
+    private(set) var tracksShortPresentationCover = false
     private(set) var shortEntryGeneration = 0
     private var resolvedShortEntry: ShortEntryResolution?
     private(set) var shortExitOutcome: ShortExitOutcome?
@@ -532,7 +565,7 @@ struct DYLandscapeCoordinator: Equatable {
                             foreground: foreground, presented: presented) else { return .none }
         shortEntryGeneration += 1
         resolvedShortEntry = nil
-        shortShareExit = nil
+        shortPresentationExit = nil
         shortExitOutcome = nil
         shortSawPhysicalLandscape = false
         shortArrived = false
@@ -573,7 +606,15 @@ struct DYLandscapeCoordinator: Equatable {
     }
 
     mutating func presentationChanged(_ chain: [UUID], liveDialog: DYLiveLandscapeDialog?) -> Effect {
+        let wasPresenting = hasPresentedController
         let covered = presentations.update(chain, liveDialog: liveDialog)
+        if covered, (!wasPresenting && shortPagingOwner != nil && shortPresentationExit == nil) ||
+            shortPresentationExit?.intent.fromDrawer == true {
+            tracksShortPresentationCover = true
+            if shortPresentationExit?.intent.fromDrawer == true { shortPresentationExit = nil }
+        } else if chain.isEmpty {
+            tracksShortPresentationCover = false
+        }
         return setCover(presentedCoverToken, presented: covered)
     }
 
@@ -599,8 +640,8 @@ struct DYLandscapeCoordinator: Equatable {
     }
 
     mutating func contextChanged(_ registration: DYLandscapeRegistration) -> Effect {
-        if let share = shortShareExit, registration.retention(for: share.intent.owner) != .keep {
-            shortShareExit = nil
+        if let presentation = shortPresentationExit, registration.retention(for: presentation.intent.owner) != .keep {
+            shortPresentationExit = nil
         }
         guard let owner else { return .none }
         let retention = registration.retention(for: owner)
@@ -619,7 +660,8 @@ struct DYLandscapeCoordinator: Equatable {
 
     mutating func pressBack(_ owner: Owner) -> Effect {
         guard displaysFullscreen(owner) else { return .none }
-        if shortShareExit?.intent.owner == owner { shortShareExit = nil }
+        if closeShortDrawer(for: owner) { return .none }
+        if shortPresentationExit?.intent.owner == owner { shortPresentationExit = nil }
         guard canRequestPortrait || rotation.phase == .waitingForPortrait else { return .none }
         clearPortraitBackoff()
         return exit(disarm: true)
@@ -630,17 +672,34 @@ struct DYLandscapeCoordinator: Equatable {
         return exit(disarm: false)
     }
 
-    mutating func beginShortShare(_ owner: Owner, scene: UUID) -> Effect {
+    mutating func openShortDrawer(for owner: Owner) {
+        guard owner == shortPagingOwner, displaysFullscreen(owner), canRequestPortrait, rotation.orientation != nil,
+              !isCovered, shortDrawer == nil else { return }
+        shortDrawer = .init(owner: owner)
+    }
+
+    @discardableResult
+    mutating func closeShortDrawer(for owner: Owner) -> Bool {
+        guard shortDrawer?.owner == owner else { return false }
+        shortDrawer = nil
+        return true
+    }
+
+    mutating func beginShortPresentation(_ owner: Owner, scene: UUID, from drawer: DYShortLandscapeDrawer? = nil) -> Effect {
         guard owner.kind == .shortVideo, displaysFullscreen(owner), !isCovered,
-              canRequestPortrait || shortShareExit?.intent.owner == owner else { return .none }
+              canRequestPortrait || shortPresentationExit?.intent.owner == owner else { return .none }
+        if let drawer {
+            guard drawer.owner == owner, shortDrawer == drawer else { return .none }
+        }
         clearPortraitBackoff()
         let request = begin(nil)
-        shortShareExit = ShortShareExit(intent: .init(scene: scene, owner: owner, exitGeneration: request.generation))
+        shortPresentationExit = ShortPresentationExit(intent: .init(scene: scene, owner: owner,
+                                                                   exitGeneration: request.generation, fromDrawer: drawer != nil))
         return .request(request)
     }
 
-    mutating func clearShortShare(_ intent: DYShortLandscapeShareIntent) {
-        if shortShareExit?.intent == intent { shortShareExit = nil }
+    mutating func clearShortPresentation(_ intent: DYShortLandscapePresentationIntent) {
+        if shortPresentationExit?.intent == intent { shortPresentationExit = nil }
     }
 
     mutating func confirmedOuterDisplay(reclosing: Bool) {
@@ -651,7 +710,7 @@ struct DYLandscapeCoordinator: Equatable {
     mutating func modeChanged(_ mode: DYLandscapeMode, actual: Target?, eligible: Bool) -> Effect {
         let ending = rotation.freezeWide
         if shortPagingOwner != nil, eligible {
-            shortShareExit = nil
+            shortPresentationExit = nil
             recordGeometry(actual)
             return exit(disarm: true)
         }
@@ -664,6 +723,7 @@ struct DYLandscapeCoordinator: Equatable {
     }
 
     mutating func begin(_ side: DYLandscapeSide?, owner: Owner? = nil) -> Request {
+        if side == nil || side != rotation.orientation { shortDrawer = nil }
         let target = rotation.begin(side)
         if let owner { self.owner = owner }
         if shortPagingOwner != nil, target == .portrait { shortExitOutcome = nil }
@@ -689,7 +749,8 @@ struct DYLandscapeCoordinator: Equatable {
         rotation.clear()
         owner = nil
         resolvedShortEntry = nil
-        shortShareExit = nil
+        shortPresentationExit = nil
+        shortDrawer = nil
         shortSawPhysicalLandscape = false
         shortArrived = false
         clearPortraitBackoff()
@@ -706,7 +767,7 @@ struct DYLandscapeCoordinator: Equatable {
                                 enforcePortrait: Bool, registration: DYLandscapeRegistration) -> Effect {
         guard rotation.accepts(request: request.generation), rotation.isRequesting else { return .none }
         recordGeometry(actual)
-        if request.target == .portrait, actual != .portrait { shortShareExit = nil }
+        if request.target == .portrait, actual != .portrait { shortPresentationExit = nil }
         if let owner = shortPagingOwner, !shortArrived, request.target.isLandscape,
            actual == .portrait || (actual == nil && lastKnownGeometry?.isLandscape != true) {
             invalidateRequest()
@@ -740,12 +801,12 @@ struct DYLandscapeCoordinator: Equatable {
             // A rejected landscape request has not changed the user's physical pose.
             let wasShort = shortPagingOwner != nil
             if !wasShort, !requestFailed || rotation.orientation == nil { input.reachedPortrait() }
-            var share = shortShareExit
-            share?.settled = true
+            var presentation = shortPresentationExit
+            presentation?.settled = true
             invalidateRequest()
             clearRotation()
             if wasShort { shortExitOutcome = .portrait }
-            shortShareExit = share
+            shortPresentationExit = presentation
             return .portraitSettled
         case .landscape(let side):
             if shortPagingOwner != nil { shortArrived = true }
@@ -756,6 +817,7 @@ struct DYLandscapeCoordinator: Equatable {
                     resolvedShortEntry = .init(owner: owner, generation: shortEntryGeneration, outcome: .arrived)
                 }
                 let maskChanged = rotation.orientation != side
+                if maskChanged { shortDrawer = nil }
                 clearPortraitBackoff()
                 rotation.stayLandscape(side)
                 return maskChanged ? .refreshMask(retryAt: nil) : .none

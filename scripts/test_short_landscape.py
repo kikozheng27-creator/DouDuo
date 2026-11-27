@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise short-video rotation, pager ownership and share, and check app wiring."""
+"""Exercise short-video rotation, pager ownership, the comment drawer, and portrait presentation."""
+import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -104,7 +106,7 @@ precondition(button.displaysFullscreen(owner) && button.shortPagingOwner == owne
 precondition(fail(&button, initial, actual: .portrait) == .none)
 for invalid in [wrongID, wrongKind, wrongHost] {
     precondition(button.pressBack(invalid) == .none)
-    precondition(button.beginShortShare(invalid, scene: scene) == .none)
+    precondition(button.beginShortPresentation(invalid, scene: scene) == .none)
 }
 let flip = request(sample(&button, .landscapeRight), .landscape(.left))
 precondition(observe(&button, .landscape(.left)) == .none)
@@ -154,18 +156,18 @@ for excluded in [context(active: false), context(covered: true), context(interac
     precondition(!eligibility.canEnterShort(excluded.owner(token: token)))
 }
 
-func status(_ state: Coordinator, _ intent: DYShortLandscapeShareIntent,
+func status(_ state: Coordinator, _ intent: DYShortLandscapePresentationIntent,
             scene currentScene: UUID = scene, owner currentOwner: Owner? = owner,
-            portrait: Bool, idle: Bool = true) -> DYShortLandscapeShareIntent.Status {
-    intent.status(scene: currentScene, currentOwner: currentOwner, exit: state.shortShareExit,
+            portrait: Bool, idle: Bool = true) -> DYShortLandscapePresentationIntent.Status {
+    intent.status(scene: currentScene, currentOwner: currentOwner, exit: state.shortPresentationExit,
                   actualPortrait: portrait, presenterIdle: idle)
 }
 
 var sharing = landscape()
-let firstShare = request(sharing.beginShortShare(owner, scene: scene), .portrait)
-let staleIntent = sharing.shortShareExit!.intent
-let shareRequest = request(sharing.beginShortShare(owner, scene: scene), .portrait)
-let intent = sharing.shortShareExit!.intent
+let firstShare = request(sharing.beginShortPresentation(owner, scene: scene), .portrait)
+let staleIntent = sharing.shortPresentationExit!.intent
+let shareRequest = request(sharing.beginShortPresentation(owner, scene: scene), .portrait)
+let intent = sharing.shortPresentationExit!.intent
 precondition(firstShare != shareRequest && intent.exitGeneration == shareRequest.generation)
 precondition(status(sharing, staleIntent, portrait: false) == .invalid)
 precondition(status(sharing, intent, portrait: false) == .waiting)
@@ -179,24 +181,349 @@ precondition(status(sharing, intent, portrait: false) == .waiting)
 precondition(status(sharing, intent, portrait: true, idle: false) == .waiting)
 precondition(status(sharing, intent, portrait: true) == .ready)
 var consumed = sharing
-consumed.clearShortShare(intent)
+consumed.clearShortPresentation(intent)
 precondition(status(consumed, intent, portrait: true) == .invalid)
 _ = request(press(&sharing), .landscape(.right))
 precondition(status(sharing, intent, portrait: true) == .invalid)
 
 var failedShare = landscape()
-let returning = request(failedShare.beginShortShare(owner, scene: scene), .portrait)
-let cancelledIntent = failedShare.shortShareExit!.intent
+let returning = request(failedShare.beginShortPresentation(owner, scene: scene), .portrait)
+let cancelledIntent = failedShare.shortPresentationExit!.intent
 precondition(fail(&failedShare, returning, actual: .landscape(.right)) == .refreshMask(retryAt: 2.5))
 precondition(status(failedShare, cancelledIntent, portrait: false) == .invalid)
 precondition(observe(&failedShare, .portrait) == .portraitSettled)
 precondition(status(failedShare, cancelledIntent, portrait: true) == .invalid)
 
 var interruptedShare = landscape()
-_ = request(interruptedShare.beginShortShare(owner, scene: scene), .portrait)
-let interruptedIntent = interruptedShare.shortShareExit!.intent
+_ = request(interruptedShare.beginShortPresentation(owner, scene: scene), .portrait)
+let interruptedIntent = interruptedShare.shortPresentationExit!.intent
 precondition(interruptedShare.contextChanged(newItem) == .none)
 precondition(status(interruptedShare, interruptedIntent, portrait: true) == .invalid)
+
+// The drawer is owned by the current short video and does not affect its rotation or lock.
+var drawerState = landscape()
+let drawerRotation = drawerState.rotation
+let drawerResolution = drawerState.shortEntryResolution
+for staleOwner in [wrongID, wrongHost, wrongKind] {
+    drawerState.openShortDrawer(for: staleOwner)
+    precondition(drawerState.shortDrawer == nil)
+}
+drawerState.openShortDrawer(for: owner)
+let firstDrawer = drawerState.shortDrawer!
+precondition(firstDrawer.owner == owner)
+precondition(drawerState.rotation == drawerRotation && drawerState.shortEntryResolution == drawerResolution)
+precondition(drawerState.shortPagingOwner == owner && drawerState.displaysFullscreen(owner))
+precondition(drawerState.pressBack(wrongHost) == .none && drawerState.shortDrawer == firstDrawer)
+precondition(drawerState.pressBack(owner) == .none && drawerState.shortDrawer == nil, "Back closes drawer first")
+precondition(drawerState.rotation == drawerRotation && drawerState.shortPagingOwner == owner)
+drawerState.openShortDrawer(for: owner)
+precondition(drawerState.shortDrawer != firstDrawer, "each opening has its own identity")
+precondition(drawerState.beginShortPresentation(owner, scene: scene, from: firstDrawer) == .none,
+             "a callback from an earlier opening must die even if the item matches")
+precondition(drawerState.closeShortDrawer(for: owner))
+_ = request(drawerState.pressBack(owner), .portrait)
+drawerState.openShortDrawer(for: owner)
+precondition(drawerState.shortDrawer == nil, "cannot reopen during the portrait transition")
+
+var flippedDrawer = landscape()
+flippedDrawer.openShortDrawer(for: owner)
+_ = request(sample(&flippedDrawer, .landscapeRight), .landscape(.left))
+precondition(flippedDrawer.shortDrawer == nil && flippedDrawer.shortPagingOwner == owner,
+             "landscape flip drops the drawer without releasing the pager")
+precondition(observe(&flippedDrawer, .landscape(.left)) == .none)
+var observedFlip = landscape()
+observedFlip.openShortDrawer(for: owner)
+precondition(observe(&observedFlip, .landscape(.left)) == .refreshMask(retryAt: nil))
+precondition(observedFlip.shortDrawer == nil && observedFlip.shortPagingOwner == owner)
+
+for exit in ["tap", "back", "item", "host", "cover", "gravity", "programmatic", "reset"] {
+    var state = landscape()
+    state.openShortDrawer(for: owner)
+    let original = state.shortDrawer!
+    let panel = DrawerDraftProbe(aweme: .init(id: exit))
+    panel.restoreDraft()
+    panel.inputFocused = true
+    panel.editDraftText("keep \(exit) draft")
+    switch exit {
+    case "tap": precondition(state.closeShortDrawer(for: original.owner))
+    case "back": precondition(state.pressBack(owner) == .none)
+    case "item": _ = request(state.contextChanged(newItem), .portrait)
+    case "host": _ = request(state.contextChanged(noHost), .portrait)
+    case "cover": _ = request(state.setCover(UUID(), presented: true), .portrait)
+    case "gravity":
+        precondition(sample(&state, .landscapeLeft) == .none)
+        _ = request(sample(&state, .portrait), .portrait)
+    case "programmatic": _ = request(state.exitShort(owner), .portrait)
+    default: state.reset()
+    }
+    precondition(state.shortDrawer == nil, "drawer must close on \(exit)")
+    panel.endPanelSession()
+    precondition(!panel.inputFocused)
+    let reopened = DrawerDraftProbe(aweme: .init(id: exit))
+    reopened.restoreDraft()
+    precondition(reopened.draft == panel.draft, "draft must survive \(exit)")
+}
+
+// On send the composer clears its text. If a native cover closes it and the send
+// then fails definitively, keep the original reply draft without replacing newer text.
+let sendingPanel = DrawerDraftProbe(aweme: .init(id: "official-verification"))
+sendingPanel.restoreDraft()
+let rejectedJob = DYPendingSend(text: "first draft", top: "parent", replyTo: "reply")
+let rejectedKey = DYCommentDraftStore.id(sendingPanel.aweme.id, top: rejectedJob.top, to: rejectedJob.replyTo)
+sendingPanel.drawerDraftRecovery.restoreRejected(awemeID: sendingPanel.aweme.id, job: rejectedJob, text: " first draft ")
+precondition(DYCommentDraftStore.load(rejectedKey) == nil, "an open drawer keeps the failed row")
+sendingPanel.endPanelSession()
+sendingPanel.drawerDraftRecovery.restoreRejected(awemeID: sendingPanel.aweme.id, job: rejectedJob, text: " first draft ")
+precondition(DYCommentDraftStore.load(rejectedKey) == " first draft ", "a rejected send survives native verification")
+DYCommentDraftStore.save(rejectedKey, text: "newer draft")
+sendingPanel.drawerDraftRecovery.restoreRejected(awemeID: sendingPanel.aweme.id, job: rejectedJob, text: " first draft ")
+precondition(DYCommentDraftStore.load(rejectedKey) == "newer draft")
+
+// Send clears the first draft; a new opening sees empty before the send fails.
+let firstOpening = DrawerDraftProbe(aweme: .init(id: "late-rejection"))
+firstOpening.restoreDraft()
+firstOpening.editDraftText("keep my outgoing text")
+DYCommentDraftStore.remove(firstOpening.currentDraftKey)
+firstOpening.draft = ""
+firstOpening.endPanelSession()
+let secondOpening = DrawerDraftProbe(aweme: firstOpening.aweme)
+secondOpening.restoreDraft()
+precondition(secondOpening.draft.isEmpty)
+let outgoing = DYPendingSend(text: "keep my outgoing text", top: nil, replyTo: nil)
+firstOpening.drawerDraftRecovery.restoreRejected(awemeID: firstOpening.aweme.id, job: outgoing, text: outgoing.text)
+secondOpening.endPanelSession()
+let thirdOpening = DrawerDraftProbe(aweme: firstOpening.aweme)
+thirdOpening.restoreDraft()
+precondition(thirdOpening.draft == outgoing.text, "an unedited reopen must not delete a restored draft")
+thirdOpening.editDraftText("")
+thirdOpening.endPanelSession()
+precondition(DYCommentDraftStore.load(firstOpening.currentDraftKey) == nil, "an intentional clear must persist")
+
+let repliesPage = DrawerRepliesProbe()
+let parent = DYComment(id: "parent")
+let child = DYComment(id: "child")
+let previous = DYComment(id: "previous")
+repliesPage.isLandscapeDrawer = false
+repliesPage.openDrawerReplies(parent, focusComposer: true)
+precondition(repliesPage.drawerReplyPage == nil, "portrait must not open a drawer reply page")
+repliesPage.isLandscapeDrawer = true
+repliesPage.openDrawerReplies(.init(id: "local-pending"), focusComposer: true)
+precondition(repliesPage.drawerReplyPage == nil)
+repliesPage.selectDrawerReply(previous, parent: "older-thread")
+repliesPage.editDraftText("older target draft")
+let previousKey = repliesPage.currentDraftKey
+repliesPage.openDrawerReplies(parent, focusComposer: false)
+let parentKey = repliesPage.currentDraftKey
+precondition(repliesPage.replyTo?.id == parent.id && repliesPage.draft.isEmpty && !repliesPage.inputFocused)
+repliesPage.editDraftText("parent draft")
+repliesPage.tapDrawerComment(child, parent: parent.id)
+let childKey = repliesPage.currentDraftKey
+precondition(repliesPage.replyTo?.id == child.id && repliesPage.replyParent == parent.id &&
+             repliesPage.draft.isEmpty && repliesPage.inputFocused)
+repliesPage.editDraftText("child draft")
+repliesPage.returnToDrawerComments()
+precondition(repliesPage.drawerReplyPage == nil && repliesPage.currentDraftKey == previousKey &&
+             repliesPage.draft == "older target draft" && !repliesPage.inputFocused)
+repliesPage.tapDrawerComment(parent, parent: nil)
+precondition(repliesPage.drawerReplyPage?.parent.id == parent.id && repliesPage.inputFocused &&
+             repliesPage.draft == "parent draft" && repliesPage.currentDraftKey == parentKey)
+precondition(DYCommentDraftStore.load(childKey) == "child draft")
+var drawerCloses = 0
+repliesPage.onClose = { drawerCloses += 1 }
+repliesPage.tapDrawerBackdrop()
+precondition(!repliesPage.inputFocused && drawerCloses == 0 &&
+             repliesPage.drawerReplyPage?.parent.id == parent.id && repliesPage.draft == "parent draft",
+             "a tap while typing only dismisses the keyboard, even on the Replies page")
+repliesPage.tapDrawerBackdrop()
+precondition(drawerCloses == 1)
+let editor = DrawerRepliesProbe()
+editor.selectDrawerReply(parent, parent: nil)
+let failedID = "local-failed-edit"
+editor.pending[failedID] = .init(text: "failed A", top: parent.id, replyTo: nil, replyTarget: parent)
+editor.replies[parent.id] = [.init(id: failedID)]
+editor.editDraftText("new B")
+editor.editLocal(failedID)
+precondition(editor.pending[failedID] != nil && editor.replies[parent.id]?.first?.id == failedID &&
+             editor.draft == "new B" && DYCommentDraftStore.load(editor.currentDraftKey) == "new B" &&
+             editor.sendErr != nil, "edit must keep the failed row and newer draft for the same target")
+editor.selectDrawerReply(child, parent: parent.id)
+editor.editLocal(failedID)
+precondition(editor.pending[failedID] != nil && editor.replyTo?.id == child.id, "protect saved text for another target")
+editor.selectDrawerReply(parent, parent: nil)
+editor.editDraftText("")
+editor.draft = "visible B"
+editor.editLocal(failedID)
+precondition(editor.pending[failedID] != nil && editor.draft == "visible B", "protect current text even before it is saved")
+editor.editDraftText("")
+editor.editLocal(failedID)
+precondition(editor.pending[failedID] == nil && editor.replies[parent.id]?.isEmpty == true && editor.draft == "failed A")
+draftDefaults.removePersistentDomain(forName: draftSuite)
+
+@MainActor
+func verifyReplyPaginationAndReceipts() async {
+    let panel = DrawerRepliesProbe()
+    let thread = DYComment(id: "thread")
+    let a = DYComment(id: "reply-A")
+    let b = DYComment(id: "reply-B")
+    panel.replies[thread.id] = [.init(id: "local-A"), .init(id: "local-B")]
+    panel.openDrawerReplies(thread, focusComposer: false)
+    let firstPage = panel.drawerReplyPage!
+    panel.bridge.pages = [
+        ([a, a], 4, true),       // Pagination wins the race with receipt A.
+        ([b, a, b], 4, true),    // Receipt B wins. The server also stalls at cursor 4.
+        ([a], 9, true),          // Explicit retry advances beyond the stalled cursor.
+        ([a], 0, true),         // Fresh callback returns to an earlier cursor.
+    ]
+    await panel.loadDrawerReplies(firstPage, expectedCursor: 0)
+    precondition(panel.replies[thread.id]?.map(\.id) == ["local-A", "local-B", a.id], "dedupe an individual page")
+    panel.replaceLocal("local-A", with: a, top: thread.id)
+    panel.replaceLocal("local-B", with: b, top: thread.id)
+    precondition(panel.replies[thread.id]?.map(\.id) == [b.id, a.id], "receipt drops the placeholder when the ID is already visible")
+    await panel.loadDrawerReplies(firstPage, expectedCursor: 0)
+    await panel.loadDrawerReplies(firstPage, expectedCursor: 77)
+    precondition(panel.bridge.requests == [0], "a stale cursor must not trigger another fetch")
+    panel.returnToDrawerComments()
+    panel.openDrawerReplies(thread, focusComposer: false)
+    let reopened = panel.drawerReplyPage!
+    await panel.loadDrawerReplies(firstPage, expectedCursor: 4)
+    precondition(panel.bridge.requests == [0], "a callback from the earlier opening of the same thread is stale")
+    await panel.loadDrawerReplies(reopened, expectedCursor: 4)
+    precondition(panel.replies[thread.id]?.map(\.id) == [b.id, a.id], "pagination must skip confirmed receipts")
+    precondition(panel.replyErr[thread.id] != nil && panel.replyCursor[thread.id] == 4, "stall must offer retry")
+    await panel.loadDrawerReplies(reopened, expectedCursor: 4)
+    precondition(panel.bridge.requests == [0, 4], "scrolling around a stall must not automatically retry it")
+    await panel.loadDrawerReplies(reopened, expectedCursor: 4, retry: true)
+    precondition(panel.replyErr[thread.id] == nil && panel.replyCursor[thread.id] == 9)
+    await panel.loadDrawerReplies(reopened, expectedCursor: 9)
+    precondition(panel.bridge.requests == [0, 4, 4, 9] && panel.replyCursor[thread.id] == 9 &&
+                 panel.replyErr[thread.id] != nil, "a cursor cycle must offer retry without going backwards")
+
+    panel.items = [.init(id: "local-top"), .init(id: "top")]
+    panel.total = 1
+    panel.replaceLocal("local-top", with: .init(id: "top"), top: nil)
+    precondition(panel.items.map(\.id) == ["top"] && panel.total == 1, "top-level receipt must not double-count")
+    var topRows = panel.items
+    DrawerRepliesProbe.appendCommentPage([.init(id: "top"), .init(id: "other"), .init(id: "other")], to: &topRows)
+    precondition(topRows.map(\.id) == ["top", "other"])
+}
+
+let drawerViewport = CGSize(width: 844, height: 390)
+let drawerWidth = DYShortCommentLayout.width(for: drawerViewport.width)
+precondition(abs(drawerWidth - 337.6) < 0.001)
+for side in [false, true] {
+    let minX = side ? drawerWidth : 0
+    let maxX = side ? drawerViewport.width : drawerViewport.width - drawerWidth
+    for aspect in [16.0 / 9, 9.0 / 16, 2.7] {
+        let placement = DYShortCommentLayout.videoPlacement(viewport: drawerViewport, videoAspect: aspect,
+                                                           drawerOnLeft: side)
+        let fitted = DYVideoFit.contentSize(container: drawerViewport, videoAspect: aspect, fillWidth: false)
+        let center = drawerViewport.width / 2 + placement.offset.width
+        let halfWidth = fitted.width * placement.scale / 2
+        precondition(abs(center - (minX + maxX) / 2) < 0.001 && placement.offset.height == 0)
+        precondition(center - halfWidth >= minX - 0.001 && center + halfWidth <= maxX + 0.001)
+        if aspect > 1 {
+            precondition(abs(center - halfWidth - minX) < 0.001 && abs(center + halfWidth - maxX) < 0.001,
+                         "landscape video must touch the screen edge and the drawer edge")
+        }
+        precondition((aspect < 1 ? placement.scale == 1 : placement.scale < 1) && placement.scale > 0)
+    }
+}
+
+let keyboardViewport = CGRect(origin: .zero, size: drawerViewport)
+func keyboardOverlap(_ frame: CGRect) -> CGFloat {
+    DYShortCommentLayout.keyboardOverlap(in: keyboardViewport, frame: frame)
+}
+precondition(keyboardOverlap(CGRect(x: 0, y: 200, width: 844, height: 190)) == 190)
+precondition(keyboardOverlap(CGRect(x: 44, y: 268, width: 756, height: 160)) == 122,
+             "a bottom keyboard leaving the side safe areas clear still docks")
+precondition(keyboardOverlap(CGRect(x: 0, y: 190, width: 844, height: 100)) == 0,
+             "even a wide keyboard that does not reach the bottom must leave the composer home")
+precondition(keyboardOverlap(CGRect(x: 20, y: 268, width: 490, height: 160)) == 0,
+             "a narrow keyboard does not dock even if it touches the bottom")
+precondition(keyboardOverlap(CGRect(x: 0, y: 390, width: 844, height: 190)) == 0)
+precondition(keyboardOverlap(CGRect(x: 844, y: 200, width: 300, height: 190)) == 0)
+precondition(keyboardOverlap(.null) == 0)
+precondition(DYShortCommentLayout.composerLines(aboveKeyboard: 150) == 3)
+precondition(DYShortCommentLayout.composerLines(aboveKeyboard: 120) == 2)
+precondition(DYShortCommentLayout.composerLines(aboveKeyboard: 60) == 1)
+precondition(DYShortCommentLayout.composerTop(viewportHeight: 390, height: 90, overlap: 190, headerBottom: 68) == 110)
+precondition(DYShortCommentLayout.composerTop(viewportHeight: 390, height: 90, overlap: 260, headerBottom: 68) == 68,
+             "clamp the measured bar below the close button if even the compact bar cannot fit")
+
+var dock = DYShortCommentLayout.KeyboardDock()
+dock.frameChanged(overlap: 190)
+precondition(dock.dockedOverlap == 0, "a keyboard frame alone must not start a dock")
+dock.focusChanged(true)
+precondition(dock.dockedOverlap == 190, "focus may start a dock on an already-visible keyboard")
+dock.focusChanged(false)
+precondition(dock.dockedOverlap == 190, "resigning focus alone must not move the dock")
+dock.frameChanged(overlap: 84)
+precondition(dock.dockedOverlap == 84, "continue following the keyboard after focus ends")
+dock.frameChanged(overlap: 0)
+precondition(dock.dockedOverlap == 0)
+dock.frameChanged(overlap: 190)
+precondition(dock.dockedOverlap == 0, "a fresh dock still needs focus after the keyboard leaves")
+dock.focusChanged(true)
+dock.frameChanged(overlap: 0)
+precondition(dock.dockedOverlap == 0, "invalidated or hidden keyboard sends the composer home even if focused")
+
+@MainActor
+func checkDrawerRoutes() {
+    for route in ["login", "search", "pickImage", "viewImage", "resend", "delete"] {
+        let session = DYLandscapeSession()
+        let host = FeedProbe(session: session, token: token)
+        host.shortLandscape.visible = true
+        host.syncShortContext()
+        session.coordinator = landscape()
+        session.coordinator.openShortDrawer(for: owner)
+        let drawer = session.coordinator.shortDrawer!
+        let actions = host.shortLandscapeActions(for: "video")
+        actions.present(.comment(.fixture(route)), drawer)
+        precondition(session.coordinator.shortDrawer == nil && session.shortPagingOwner == owner)
+        precondition(host.shortLandscape.pendingPresentation?.route == .comment(.fixture(route)))
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.presented == nil, "never present in landscape")
+        precondition(observe(&session.coordinator, .portrait) == .portraitSettled)
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.presented == nil, "the exit acknowledgement alone does not imply actual portrait")
+        session.isForegroundPortrait = true
+        session.isPresenterIdle = false
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.presented == nil, "wait for the presenter")
+        session.isPresenterIdle = true
+        host.resolveShortPresentation()
+        let presented = host.shortLandscape.presented!
+        precondition(presented.item.id == "video" && presented.route == .comment(.fixture(route)))
+        precondition(host.shortLandscape.pendingPresentation == nil && session.shortPresentationExit == nil)
+        host.shortLandscape.presented = nil
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.presented == nil, "a consumed route cannot fire twice")
+    }
+
+    for invalidate in ["item", "host", "scene", "rotation"] {
+        let session = DYLandscapeSession()
+        let host = FeedProbe(session: session, token: token)
+        host.shortLandscape.visible = true
+        host.syncShortContext()
+        session.coordinator = landscape()
+        session.coordinator.openShortDrawer(for: owner)
+        host.shortLandscapeActions(for: "video").present(.comment(.fixture("login")), session.coordinator.shortDrawer!)
+        switch invalidate {
+        case "item": host.currentID = "next"; host.syncShortContext()
+        case "host": host.shortHostSelected = false; host.syncShortContext()
+        case "scene": session.sceneIdentity = UUID()
+        default:
+            let exit = session.coordinator.shortPresentationExit!.intent
+            _ = fail(&session.coordinator, .init(target: .portrait, generation: exit.exitGeneration), actual: .landscape(.right))
+        }
+        _ = observe(&session.coordinator, .portrait)
+        session.isForegroundPortrait = true
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.pendingPresentation == nil && host.shortLandscape.presented == nil,
+                     "must invalidate after \(invalidate)")
+    }
+}
+checkDrawerRoutes()
 
 var queued = portrait()
 let pager = PagerProbe()
@@ -207,6 +534,9 @@ _ = request(press(&queued), .landscape(.right))
 precondition(!pager.canFinishTurn)
 pager.turnGeneration = queued.shortEntryGeneration
 precondition(!pager.canFinishTurn)
+precondition(observe(&queued, .landscape(.right)) == .none)
+queued.openShortDrawer(for: owner)
+precondition(queued.shortDrawer != nil && !pager.canFinishTurn)
 pager.turnGeneration = queued.shortEntryGeneration - 1
 _ = request(queued.exitShort(owner), .portrait)
 precondition(observe(&queued, .portrait) == .portraitSettled)
@@ -222,10 +552,14 @@ for engine in ["AV", "VLC", "background audio"] {
     precondition(playback.advanceAfterPlaybackEnd() && playback.offlineCalls == 1)
     _ = request(press(&state), .landscape(.right))
     precondition(observe(&state, .landscape(.right)) == .none)
-    playback.session = state
-    playback.reset()
-    precondition(!playback.advanceAfterPlaybackEnd() && playback.offlineCalls == 0 &&
-                 playback.nextCalls == 0, "\(engine) must loop before trying offline continuation")
+    for drawerOpen in [false, true] {
+        if drawerOpen { state.openShortDrawer(for: owner) }
+        precondition((state.shortDrawer != nil) == drawerOpen)
+        playback.session = state
+        playback.reset()
+        precondition(!playback.advanceAfterPlaybackEnd() && playback.offlineCalls == 0 &&
+                     playback.nextCalls == 0, "\(engine) must loop before trying offline continuation")
+    }
     _ = request(state.exitShort(owner), .portrait)
     precondition(observe(&state, .portrait) == .portraitSettled)
     playback.session = state
@@ -252,12 +586,15 @@ precondition(sample(&liveRotation, .landscapeLeft) == .none)
 precondition(sample(&liveRotation, .portrait) == .none && liveRotation.armed)
 
 // Returning from a button-owned short video does not disarm a ready live room.
-for exitKind in ["back", "share", "cover", "context cover"] {
+for exitKind in ["back", "share", "comment", "cover", "context cover"] {
     var state = landscape()
     let cover = UUID()
     switch exitKind {
     case "back": _ = request(state.pressBack(owner), .portrait)
-    case "share": _ = request(state.beginShortShare(owner, scene: scene), .portrait)
+    case "share": _ = request(state.beginShortPresentation(owner, scene: scene), .portrait)
+    case "comment":
+        state.openShortDrawer(for: owner)
+        _ = request(state.beginShortPresentation(owner, scene: scene, from: state.shortDrawer!), .portrait)
     case "cover": _ = request(state.setCover(cover, presented: true), .portrait)
     default:
         var hidden = registration
@@ -640,6 +977,228 @@ func verifyLatePresentationDismissal() async throws {
 }
 
 @MainActor
+func verifyUnwrappedShortCover() async throws {
+    for pendingChild in [false, true] {
+        let session = DYLandscapeSession()
+        session.scene = ChromeSceneProbe()
+        let host = FeedProbe(session: session, token: owner.token)
+        host.shortLandscape.visible = true
+        host.syncShortContext()
+        session.updateCoordinator { $0 = landscape(); $0.openShortDrawer(for: owner) }
+        let page = CapsulePageProbe(actions: host.shortLandscapeActions(for: "video"), session: session)
+        AvailabilityAdapter().refreshShortEntryAvailability(in: session)
+        let controller = CoverAdapterProbe()
+        if pendingChild {
+            page.shortLandscape?.actions.present(.comment(.fixture("search")), session.coordinator.shortDrawer!)
+            precondition(host.shortLandscape.pendingPresentation != nil)
+        }
+
+        // Represents the native verification controller. No SwiftUI cover token or callback.
+        controller.presenter = UUID()
+        controller.reconcilePresentedCover(in: session)
+        precondition(session.coordinator.shortDrawer == nil && session.coordinator.isCovered)
+        precondition(session.shortPagingOwner == owner, "keep the pager locked until portrait")
+        if !pendingChild { _ = request(controller.effects.last!, .portrait) }
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.pendingPresentation == nil, "native cover supersedes a queued route")
+
+        precondition(session.updateCoordinator { observe(&$0, .portrait) } == .portraitSettled)
+        session.isForegroundPortrait = true
+        precondition(session.shortPagingOwner == nil && page.shortCapsule?.offered == false)
+        let firstPoll = session.presentationCheck
+        precondition(firstPoll != nil)
+        await firstPoll?.value  // Native sheet stays up past settling and through a poll.
+        let nextPoll = session.presentationCheck
+        precondition(nextPoll != nil, "keep checking the native cover after releasing the rotation owner")
+        controller.presenter = nil
+        await nextPoll?.value
+        precondition(!session.coordinator.isCovered && session.presentationCheck == nil)
+        precondition(page.shortCapsule?.offered == true, "same mounted page can enter again after verification")
+        host.resolveShortPresentation()
+        precondition(host.shortLandscape.presented == nil)
+    }
+}
+
+@MainActor
+func verifyShareWaitsForUIKitDismissal() async {
+    let session = DYLandscapeSession()
+    let host = FeedProbe(session: session, token: owner.token)
+    host.shortLandscape.visible = true
+    host.syncShortContext()
+    session.coordinator = landscape()
+    host.shortLandscapeActions(for: "video").present(.share, nil)
+    let intent = host.shortLandscape.pendingPresentation!.intent
+    let controller = CoverAdapterProbe()
+    controller.presenter = UUID()
+    controller.reconcilePresentedCover(in: session)
+    precondition(session.updateCoordinator { observe(&$0, .portrait) } == .portraitSettled)
+    session.isForegroundPortrait = true
+    host.resolveShortPresentation()
+    precondition(host.shortLandscape.pendingPresentation?.intent == intent && host.shortLandscape.presented == nil)
+    let poll = session.presentationCheck!
+    controller.presenter = nil
+    await poll.value
+    host.resolveShortPresentation()
+    precondition(host.shortLandscape.presented?.route == .share && host.shortLandscape.pendingPresentation == nil)
+}
+
+@MainActor
+func verifyShareExpiresWhilePresenterStaysUp() async throws {
+    let session = DYLandscapeSession()
+    let host = FeedProbe(session: session, token: owner.token)
+    host.shortLandscape.visible = true
+    host.syncShortContext()
+    session.coordinator = landscape()
+    let actions = host.shortLandscapeActions(for: "video")
+    actions.present(.share, nil)
+    let old = host.shortLandscape.pendingPresentation!.intent
+    session.scheduleShortShareExpiry(old, timeout: .milliseconds(20))
+    actions.present(.share, nil)
+    let intent = host.shortLandscape.pendingPresentation!.intent
+    precondition(intent != old)
+    try await Task.sleep(for: .milliseconds(35))
+    precondition(session.shortPresentationExit?.intent == intent, "old timeout must not clear a replacement")
+
+    let controller = CoverAdapterProbe()
+    controller.presenter = UUID()
+    controller.reconcilePresentedCover(in: session)
+    precondition(session.updateCoordinator { observe(&$0, .portrait) } == .portraitSettled)
+    session.isForegroundPortrait = true
+    precondition(session.presentationCheck != nil)
+    for _ in 0..<120 where session.shortPresentationExit != nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(session.shortPresentationExit == nil && session.presentationCheck == nil,
+                 "a stuck presenter must not keep share or its poll alive")
+    controller.reconcilePresentedCover(in: session)
+    precondition(session.presentationCheck == nil, "a subsequent refresh must not rearm the share poll")
+    host.resolveShortPresentation()
+    precondition(host.shortLandscape.pendingPresentation == nil && host.shortLandscape.presented == nil)
+}
+
+@MainActor
+func verifyPortraitChildRetries() async {
+    let session = DYLandscapeSession()
+    let host = FeedProbe(session: session, token: token)
+    host.shortLandscape.visible = true
+    host.syncShortContext()
+    session.coordinator = landscape()
+    session.coordinator.openShortDrawer(for: owner)
+    host.shortLandscapeActions(for: "video").present(.comment(.composer), session.coordinator.shortDrawer)
+    precondition(session.updateCoordinator { observe(&$0, .portrait) } == .portraitSettled)
+    session.isForegroundPortrait = true
+    host.resolveShortPresentation()
+    let issued = host.shortLandscape.presented!
+    session.isForegroundPortrait = false
+    var sceneChecks = 0
+    var presenterIdle = false
+    let decision = Task {
+        await DYShortPortraitActionStatus.waitForDecision(status: {
+            sceneChecks += 1
+            return host.shortComposerStatus(issued)
+        }, presenterIdle: { presenterIdle }, timeout: .seconds(1))
+    }
+    for _ in 0..<25 where sceneChecks < 2 { try? await Task.sleep(for: .milliseconds(20)) }
+    precondition(sceneChecks >= 2, "keep waiting for scene activation")
+    session.isForegroundPortrait = true
+    for _ in 0..<25 where sceneChecks < 3 { try? await Task.sleep(for: .milliseconds(20)) }
+    precondition(sceneChecks >= 3, "keep waiting for UIKit appearance")
+    presenterIdle = true
+    let ready = await decision.value
+    precondition(ready == .present, "resume the action when the original portrait sheet is ready")
+
+    let expired = await DYShortPortraitActionStatus.waitForDecision(status: { .ready }, presenterIdle: { false },
+                                                                    timeout: .milliseconds(60))
+    precondition(expired == .offerRetry)
+    _ = request(press(&session.coordinator), .landscape(.right))
+    let stale = await DYShortPortraitActionStatus.waitForDecision(status: { host.shortComposerStatus(issued) },
+                                                                  presenterIdle: { true })
+    precondition(stale == .dismiss, "never deliver an action from an older entry")
+}
+
+@MainActor
+func verifyDrawerSendAndCache() {
+    let session = DYLandscapeSession()
+    session.coordinator = landscape()
+    session.coordinator.openShortDrawer(for: owner)
+    let first = DrawerRouteProbe(session: session, drawer: session.coordinator.shortDrawer!)
+    let delivered = first.mergeCacheAfterDrawerSend()!
+    let delivery = first.beginCommentDelivery(onAbandoned: {})!
+    first.requestPortrait(.fixture("image"))
+    precondition(first.routes.isEmpty)
+    precondition(session.coordinator.closeShortDrawer(for: owner))
+    first.drawerDraftRecovery.close()
+    session.coordinator.openShortDrawer(for: owner)
+    let second = DrawerRouteProbe(session: session, drawer: session.coordinator.shortDrawer!)
+    second.requestPortrait(.fixture("search"))
+    precondition(second.routes.isEmpty && second.beginCommentDelivery(onAbandoned: {}) == nil,
+                 "a reopen shares the in-flight owner")
+
+    let cache = DYCommentMemory.shared, id = first.aweme.id
+    let revision = cache.revision(for: id)
+    let a = DYComment(id: "A"), b = DYComment(id: "B"), reply = DYComment(id: "B-reply")
+    let optimistic = DYComment(id: "local-A")
+    var portrait = DYCommentMemory.Entry(items: [b, optimistic], cursor: 17, hasMore: true, total: 1,
+                                         replies: [b.id: [reply]], replyCursor: [b.id: 9], replyMore: [:],
+                                         digged: [b.id], diggShown: [b.id: 3], topID: b.id)
+    cache.put(id, portrait, revision: revision)
+    delivered(a, optimistic.id, nil)
+    delivered(a, optimistic.id, nil)
+    precondition(cache.take(id)?.items.map(\.id) == [b.id, a.id], "replace local A exactly once and keep B")
+    precondition(cache.take(id)?.total == 2 && cache.revision(for: id) === revision)
+    // An already-open portrait panel saves B and a new row from its older snapshot.
+    portrait.items = [b, DYComment(id: "C")]
+    cache.put(id, portrait, revision: revision)
+    let merged = cache.take(id)!
+    precondition(merged.items.map(\.id) == [a.id, b.id, "C"], "portrait save must keep A and B")
+    precondition(merged.replies[b.id]?.map(\.id) == [reply.id] && merged.replyCursor[b.id] == 9 &&
+                 merged.cursor == 17 && merged.topID == b.id && merged.diggShown[b.id] == 3)
+    let lateReply = DYComment(id: "late-reply")
+    delivered(lateReply, "local-reply", b.id)
+    delivered(lateReply, "local-reply", b.id)
+    precondition(cache.take(id)?.replies[b.id]?.map(\.id) == [lateReply.id, reply.id] && cache.take(id)?.total == 2)
+    delivered(DYComment(id: "C-reply"), "local-C-reply", "C")
+    precondition(cache.take(id)?.replies["C"]?.map(\.id) == ["C-reply"] && cache.take(id)?.replyMore["C"] == true,
+                 "a late receipt is not the entire reply list for an unopened thread")
+    delivery.finish()
+    second.requestPortrait(.fixture("search"))
+    precondition(second.routes == [.fixture("search")])
+}
+
+@MainActor
+func verifyStalledDrawerSend() async throws {
+    for exit in ["timeout", "item", "detach", "unbind"] {
+        let session = DYLandscapeSession()
+        let host = FeedProbe(session: session, token: owner.token)
+        host.shortLandscape.visible = true
+        host.syncShortContext()
+        session.coordinator = landscape()
+        session.coordinator.openShortDrawer(for: owner)
+        let first = DrawerRouteProbe(session: session, drawer: session.coordinator.shortDrawer!)
+        let key = "local-stalled"
+        first.pending[key] = .init(text: "outgoing", top: nil, replyTo: nil)
+        var commits = 0
+        let inFlight = Task { await first.deliver(key, onDelivered: { _, _, _ in commits += 1 }) }
+        for _ in 0..<30 where first.bridge.receipt == nil { try await Task.sleep(for: .milliseconds(2)) }
+        precondition(first.bridge.receipt != nil && first.sending && session.isShortCommentSending(for: owner))
+        switch exit {
+        case "item": host.currentID = "next"; host.syncShortContext()
+        case "detach": host.shortLandscape.visible = false; host.syncShortContext()
+        case "unbind": session.abandonShortCommentSends()
+        default:
+            for _ in 0..<30 where first.sending { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        precondition(!first.sending && !session.isShortCommentSending(for: owner), "release stalled lock on \(exit)")
+        if case .unknown = first.pending[key]?.state {} else { preconditionFailure("abandon must mark unconfirmed") }
+        session.coordinator.openShortDrawer(for: owner)
+        let second = first.beginCommentDelivery(onAbandoned: {})!
+        first.sending = true
+        first.bridge.receipt?.resume(returning: .init(id: "old-server"))
+        await inFlight.value
+        precondition(commits == 0 && first.sending && second.isCurrent(), "late receipt cannot affect the new send")
+        second.finish()
+    }
+}
+
+@MainActor
 func afterMainQueue() async {
     await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
 }
@@ -781,12 +1340,63 @@ func verifyFullscreenBoostArbitration() {
     precondition(!page.lockedBoost && page.actualRate == page.liveRate && page.resets == 2)
 }
 
+@MainActor
+func verifyDrawerCancelsRecognizedGestures() {
+    let page = BoostPageProbe()
+    let coordinator = GestureCoordinatorProbe(parent: page.actions)
+    let hold = UILongPressGestureRecognizer()
+    let pan = UIPanGestureRecognizer()
+    let transform = FullscreenTransformRecognizer()
+    coordinator.long = hold
+    coordinator.pan = pan
+    coordinator.fullscreenTransform = transform
+    coordinator.view?.gestureRecognizers = [hold, pan, transform]
+    let scroll = UIScrollView()
+    scroll.isScrollEnabled = false
+    coordinator.view?.superview = scroll
+    coordinator.parent.allowsGesture = { coordinator.parent.gesturesEnabled }
+    var seeks = 0, zoomCommits = 0
+    coordinator.parent.onSeekEnded = { seeks += 1 }
+    coordinator.parent.onFullscreenTransform = { _, _, _ in zoomCommits += 1 }
+
+    hold.state = .began
+    coordinator.handleLong(hold)
+    precondition(coordinator.longActive && page.starts == 1)
+    coordinator.parent.gesturesEnabled = false
+    pan.state = .ended
+    coordinator.handlePan(pan)
+    precondition(seeks == 0, "an already queued pan cannot commit after the drawer opens")
+    coordinator.updateInteractionMode()
+    precondition(!coordinator.longActive && !hold.isEnabled && !pan.isEnabled && !transform.isEnabled)
+    precondition(!scroll.panGestureRecognizer.isEnabled, "canceling hold must not unlock the outer pager")
+
+    coordinator.parent.gesturesEnabled = true
+    coordinator.updateInteractionMode()
+    precondition(hold.isEnabled && pan.isEnabled && transform.isEnabled)
+    coordinator.handlePan(pan)
+    precondition(seeks == 1)
+    coordinator.claimFullscreenTransform()
+    coordinator.parent.gesturesEnabled = false
+    transform.state = .ended
+    coordinator.handleFullscreenTransform(transform)
+    coordinator.updateInteractionMode()
+    precondition(zoomCommits == 0 && !coordinator.ownsFullscreenTransform && !transform.isEnabled)
+}
+
 await verifyLayoutReconcile()
 await verifyDeferredChrome()
 verifyFullscreenBoostArbitration()
+verifyDrawerCancelsRecognizedGestures()
 verifyZoom()
 verifyCapsuleAvailability()
 try await verifyLatePresentationDismissal()
+try await verifyUnwrappedShortCover()
+await verifyShareWaitsForUIKitDismissal()
+try await verifyShareExpiresWhilePresenterStaysUp()
+await verifyPortraitChildRetries()
+await verifyReplyPaginationAndReceipts()
+verifyDrawerSendAndCache()
+try await verifyStalledDrawerSend()
 await verifyCancelledEOF()
 await verifyDeniedEntryAndReentrantEOF()
 await verifyHostTurnAndWaiters()
@@ -797,11 +1407,13 @@ def read(name):
     return release_source((SOURCES / f"{name}.swift").read_text())
 
 
-def run_policy():
+def run_policy(mutation_check=False):
     playback = read("ShortVideoPlayer")
     host = read("DYRecommendFeedHost")
     controller = read("DYLandscapeFullscreen")
     overlay = read("DYShortLandscapeOverlay")
+    panel = swift_block(read("DouyinFeedView"), "struct DYCommentPanel: View")
+    draft_store = swift_block(read("DYCommentPending"), "enum DYCommentDraftStore").replace("= .standard", "= draftDefaults")
 
     def method(source, signature, marker):
         return f"{signature} {{{swift_block(source, marker)}}}\n"
@@ -822,6 +1434,20 @@ def run_policy():
         ("func cancelShortChromeUpdate()", "fileprivate func cancelShortChromeUpdate()"),
         ("func cancelPresentationDismissalCheck()", "fileprivate func cancelPresentationDismissalCheck()"),
         ("func shortCapsule(for owner: Owner, hasInput: Bool) -> DYShortLandscapeCapsuleDecision", "func shortCapsule("),
+        ("func presentationStatus(_ intent: DYShortLandscapePresentationIntent, currentOwner: Owner?) -> DYShortLandscapePresentationIntent.Status",
+         "func presentationStatus("),
+        ("func clearShortPresentation(_ intent: DYShortLandscapePresentationIntent)", "func clearShortPresentation("),
+        ("func shortDrawer(for owner: Owner) -> DYShortLandscapeDrawer?", "func shortDrawer("),
+        ("var needsPresentationPolling: Bool", "var needsPresentationPolling:"),
+        ("func scheduleShortShareExpiry(_ intent: DYShortLandscapePresentationIntent, timeout: Duration = .milliseconds(650))",
+         "func scheduleShortShareExpiry("),
+        ("func isShortCommentSending(for owner: Owner) -> Bool", "func isShortCommentSending("),
+        ("func beginShortCommentSend(from drawer: DYShortLandscapeDrawer, timeout: Duration = .milliseconds(150), onAbandoned: @escaping () -> Void) -> UUID?",
+         "func beginShortCommentSend("),
+        ("func isCurrentShortCommentSend(for owner: Owner, generation: UUID) -> Bool", "func isCurrentShortCommentSend("),
+        ("func endShortCommentSend(for owner: Owner, generation: UUID, abandoned: Bool = false)", "func endShortCommentSend("),
+        ("func abandonShortCommentSend(for owner: Owner)", "func abandonShortCommentSend(for owner:"),
+        ("func abandonShortCommentSends()", "func abandonShortCommentSends("),
     )
     host_methods = (
         ("func waitForShortLandscapeExit() async -> Bool", "func waitForShortLandscapeExit()"),
@@ -835,16 +1461,168 @@ def run_policy():
         ("func refreshRecommendations() async", "func refreshRecommendations()"),
         ("var shortContext: DYShortLandscapeContext", "private var shortContext:"),
         ("func syncShortContext()", "func syncShortContext()"),
+        ("var shortPresentationStatus: DYShortLandscapePresentationIntent.Status?", "private var shortPresentationStatus:"),
+        ("func invalidateShortPresentation()", "private func invalidateShortPresentation()"),
+        ("func resolveShortPresentation()", "private func resolveShortPresentation()"),
+        ("func shortComposerStatus(_ presentation: DYShortLandscapeHostState.Presented) -> DYShortPortraitActionStatus",
+         "private func shortComposerStatus("),
     )
     # The fixture is a reference type, so Swift requires explicit capture for the escaping actions.
     actions = method(host, "func shortLandscapeActions(for id: String) -> DYShortLandscapeActions", "func shortLandscapeActions(")
-    for label in ("enter", "share", "pendingAdvance"):
+    for label in ("enter", "pendingAdvance"):
         actions = actions.replace(f"{label}: {{", f"{label}: {{ [self] in")
+    actions = actions.replace("present: { route, drawer in", "present: { [self] route, drawer in")
     turn_body = swift_block(read("DYPagingSpeed"), "private var canFinishTurn")
     paging_body = swift_block(playback, "private var ownsShortPaging")
     fullscreen_body = swift_block(playback, "private var shortFullscreen")
+    deliver = method(panel, "func deliver(_ localID: String, onRejected: ((DYPendingSend) -> Void)? = nil, onDelivered: ((DYComment, String, String?) -> Void)? = nil) async",
+                     "private func deliver(").replace("onAbandoned: {", "onAbandoned: { [self] in")
     fixtures = f'''
 extension Coordinator {{ var orientation: DYLandscapeSide? {{ rotation.orientation }} }}
+
+let draftSuite = "ShortLandscapeTest." + UUID().uuidString
+let draftDefaults = UserDefaults(suiteName: draftSuite)!
+enum DYCommentDraftStore {{{draft_store}}}
+struct CommentID {{ let id: String }}
+typealias DYImageXUploadResult = String
+struct DYCommentImageDraft {{ let data = Data(); let fileName = ""; let measured = "" }}
+struct DYPendingSend {{
+    static func isLocal(_ id: String) -> Bool {{ id.hasPrefix("local-") }}
+    enum State {{ case sending, unknown(String), failed(String) }}
+    let text: String
+    let top: String?
+    let replyTo: String?
+    var imageDraft: DYCommentImageDraft? = nil
+    var uploaded: String? = nil
+    var replyTarget: DYComment? = nil
+    var state = State.sending
+}}
+@MainActor
+final class DYShortCommentDraftRecovery {{{swift_block(read("DouyinFeedView"), "final class DYShortCommentDraftRecovery")}}}
+@MainActor
+final class DrawerDraftProbe {{
+    let aweme: CommentID
+    var replyTo: CommentID?
+    var replyParent: String?
+    var draftKey: String?
+    var draft = ""
+    var inputFocused = false
+    let isLandscapeDrawer = true
+    let drawerDraftRecovery = DYShortCommentDraftRecovery()
+    init(aweme: CommentID) {{ self.aweme = aweme }}
+    {method(panel, "var currentDraftKey: String", "private var currentDraftKey:")}
+    {method(panel, "func restoreDraft()", "private func restoreDraft()")}
+    {method(panel, "func endPanelSession()", "private func endPanelSession()")}
+    {method(panel, "func editDraftText(_ text: String)", "private func editDraftText(")}
+}}
+
+struct DYComment {{ let id: String; var parent: String? = nil; var text = "" }}
+enum DYShortCommentLayout {{{swift_block(overlay, "enum DYShortCommentLayout")}}}
+
+@MainActor
+final class DrawerRepliesProbe {{
+    struct DrawerReplyPage {{{swift_block(panel, "private struct DrawerReplyPage")}}}
+    final class Bridge {{
+        var requests: [Int] = []
+        var pages: [([DYComment], Int, Bool)] = []
+        func fetchReplies(_ id: String, commentID: String, cursor: Int) async throws -> (items: [DYComment], cursor: Int, hasMore: Bool) {{
+            requests.append(cursor)
+            return pages.removeFirst()
+        }}
+    }}
+    let bridge = Bridge()
+    let aweme = CommentID(id: "drawer-replies-test")
+    var isLandscapeDrawer = true
+    let replyAutoKeyboard = true
+    var inputFocused = false
+    var onClose: (() -> Void)?
+    var drawerReplyPage: DrawerReplyPage?
+    var expandedActionsID: String?
+    var replyTo: DYComment?
+    var replyParent: String?
+    var draftKey: String?
+    var draft = ""
+    var pending: [String: DYPendingSend] = [:]
+    var items: [DYComment] = []
+    var replies: [String: [DYComment]] = [:]
+    var total = 0
+    var imageDraft: DYCommentImageDraft?
+    var imageUploaded: DYImageXUploadResult?
+    var sendErr: String?
+    var replyCursor: [String: Int] = [:]
+    var replyMore: [String: Bool] = [:]
+    var replyLoading: Set<String> = []
+    var replyErr: [String: String] = [:]
+    var drawerRequestedReplyCursors: [String: Set<Int>] = [:]
+    {method(panel, "var currentDraftKey: String", "private var currentDraftKey:")}
+    {method(panel, "func openDrawerReplies(_ parent: DYComment, focusComposer: Bool)", "private func openDrawerReplies(")}
+    {method(panel, "func returnToDrawerComments()", "private func returnToDrawerComments(")}
+    {method(panel, "func selectDrawerReply(_ comment: DYComment?, parent: String?)", "private func selectDrawerReply(")}
+    {method(panel, "func tapDrawerComment(_ comment: DYComment, parent: String?)", "private func tapDrawerComment(")}
+    {method(panel, "func dismissDrawerKeyboard() -> Bool", "private func dismissDrawerKeyboard(")}
+    {method(panel, "func tapDrawerBackdrop()", "private func tapDrawerBackdrop(")}
+    {method(panel, "func editDraftText(_ text: String)", "private func editDraftText(")}
+    {method(panel, "func editLocal(_ localID: String)", "private func editLocal(")}
+    {method(panel, "func removeLocal(_ localID: String)", "private func removeLocal(")}
+    {method(panel, "func replaceLocal(_ localID: String, with c: DYComment, top: String?)", "private func replaceLocal(")}
+    {method(panel, "static func confirmLocal(_ localID: String, with comment: DYComment, in rows: inout [DYComment]) -> Bool",
+            "private static func confirmLocal(")}
+    {method(panel, "static func appendCommentPage(_ page: [DYComment], to rows: inout [DYComment])",
+            "private static func appendCommentPage(")}
+    {method(panel, "func loadReplies(_ c: DYComment) async", "private func loadReplies(")}
+    {method(panel, "func loadDrawerReplies(_ page: DrawerReplyPage, expectedCursor: Int, retry: Bool = false) async",
+            "private func loadDrawerReplies(")}
+}}
+@MainActor
+final class DYCommentMemory {{{swift_block(read("DouyinFeedView"), "final class DYCommentMemory")}}}
+struct DYCommentDeliveryLease {{{swift_block(read("DouyinFeedView"), "struct DYCommentDeliveryLease")}}}
+struct DYLoginExpired: Error {{}}
+struct DYCommentUnconfirmed: Error {{ let message: String }}
+enum DYError: Error {{ case bad(String) }}
+enum DYNative {{
+    static let enabled = false
+    static let writeEnabled = false
+}}
+
+@MainActor
+final class DrawerSendBridge {{
+    let signReady = true
+    var receipt: CheckedContinuation<DYComment, Never>?
+    func publishComment(_ id: String, text: String, replyID: String?, replyToReplyID: String?, image: String?) async throws -> DYComment {{
+        await withCheckedContinuation {{ receipt = $0 }}
+    }}
+    func uploadCommentImage(_ data: Data, fileName: String, measured: String) async throws -> String {{ "" }}
+}}
+
+@MainActor
+final class DrawerRouteProbe {{
+    let aweme = CommentID(id: "video")
+    let landscapeSession: DYLandscapeSession?
+    let landscapeDrawer: DYShortLandscapeDrawer?
+    let isLandscapeDrawer = true
+    var sending = false
+    let bridge = DrawerSendBridge()
+    var pending: [String: DYPendingSend] = [:]
+    var total = 0
+    var sendErr: String?
+    enum ComposerAction {{ case login }}
+    func presentComposerAction(_ action: ComposerAction) {{ preconditionFailure("unexpected login") }}
+    func replaceLocal(_ localID: String, with comment: DYComment, top: String?) {{}}
+    func waitForSigning() {{}}
+    var inputFocused = true
+    var routes: [CommentRoute] = []
+    var presentFromDrawer: ((CommentRoute) -> Void)? {{ {{ [self] in routes.append($0) }} }}
+    let drawerDraftRecovery = DYShortCommentDraftRecovery()
+    init(session: DYLandscapeSession, drawer: DYShortLandscapeDrawer) {{
+        landscapeSession = session
+        landscapeDrawer = drawer
+    }}
+    {method(panel, "var drawerChildBlocked: Bool", "private var drawerChildBlocked:")}
+    {method(panel, "func beginCommentDelivery(onAbandoned: @escaping () -> Void) -> DYCommentDeliveryLease?", "private func beginCommentDelivery(")}
+    {method(panel, "func requestPortrait(_ request: CommentRoute)", "private func requestPortrait(")}
+    {method(panel, "func mergeCacheAfterDrawerSend() -> ((DYComment, String, String?) -> Void)?", "private func mergeCacheAfterDrawerSend(")}
+    {deliver}
+}}
 
 class PagerProbe {{
     var turnState: () -> (locked: Bool, generation: Int) = {{ (false, 0) }}
@@ -946,7 +1724,18 @@ final class DYLandscapeSession {{
     var coordinator = Coordinator()
     var registration = DYLandscapeRegistration()
     var hasExternalCover: Bool {{ coordinator.hasExternalCover }}
-    var shortShareExit: Coordinator.ShortShareExit? {{ coordinator.shortShareExit }}
+    var shortPresentationExit: Coordinator.ShortPresentationExit? {{ coordinator.shortPresentationExit }}
+    var sceneIdentity = UUID()
+    private var presenterIdle = true
+    var isPresenterIdle: Bool {{
+        get {{ presenterIdle && !coordinator.isCovered }}
+        set {{ presenterIdle = newValue }}
+    }}
+    private struct ShortCommentSend {{{swift_block(controller, "private struct ShortCommentSend")}}}
+    private var shortCommentSends: [Owner: ShortCommentSend] = [:]
+    var shortShareExpiry: Task<Void, Never>?
+    var shortShareDeadline: ContinuousClock.Instant?
+    var isForegroundPortrait = false
     var presentationCheck: Task<Void, Never>?
     var presentationDismissalCheck: Task<Void, Never>?
     var presentationDismissalGeneration = 0
@@ -981,6 +1770,15 @@ final class AvailabilityAdapter {{
 }}
 
 struct DYShortLandscapeActions {{{swift_block(overlay, "struct DYShortLandscapeActions")}}}
+enum CommentRoute: Equatable {{ case composer, viewImage, fixture(String) }}
+enum DYShortLandscapePresentation: Equatable {{ case share, comment(CommentRoute) }}
+enum ScenePhase {{ case active, background }}
+typealias DouyinBridge = Bridge
+typealias DYAweme = Item
+enum DYShortLandscapeHostState {{
+    struct PendingPresentation {{{swift_block(host, "struct PendingPresentation")}}}
+    struct Presented: Identifiable {{{swift_block(host, "struct Presented:")}}}
+}}
 @MainActor
 final class CapsulePageProbe {{
     struct Video {{
@@ -1007,8 +1805,11 @@ final class DYOrientationController {{
     }}
     func clear(_ owner: Owner, in session: DYLandscapeSession) {{ _ = session.registration.clear(owner) }}
     func enterShort(_ owner: Owner, in session: DYLandscapeSession, onAccepted: () -> Void) {{ preconditionFailure() }}
-    func exitShortForShare(_ owner: Owner, in session: DYLandscapeSession,
-                           onAccepted: (DYShortLandscapeShareIntent) -> Void) {{ preconditionFailure() }}
+    {method(controller,
+            "func exitShortForPresentation(_ owner: Owner, in session: DYLandscapeSession, from drawer: DYShortLandscapeDrawer?, onAccepted: (DYShortLandscapePresentationIntent) -> Void)",
+            "func exitShortForPresentation(")}
+    func apply(_ effect: Coordinator.Effect, in session: DYLandscapeSession, reason: String) {{}}
+    func refreshForeground() {{}}
     func exitShort(_ owner: Owner, in session: DYLandscapeSession) {{
         _ = session.updateCoordinator {{ $0.exitShort(owner) }}
     }}
@@ -1089,8 +1890,8 @@ final class FeedProbe {{
         var pendingAdvance: DYRecommendationAdvance?
         var visible = false
         var registeredOwner: Owner?
-        var pendingShare: DYShortLandscapeShareIntent?
-        var presentedShare: Item?
+        var pendingPresentation: DYShortLandscapeHostState.PendingPresentation?
+        var presented: DYShortLandscapeHostState.Presented?
         var settleTask: Task<Void, Never>?
         init(token: UUID) {{ self.token = token }}
     }}
@@ -1108,6 +1909,7 @@ final class FeedProbe {{
     var shortVideoInteractive = true
     var shortCleanScreen = false
     var shortCommentsOpen = false
+    var shortScenePhase = ScenePhase.active
     var shortPagingLocked: Bool {{ landscapeSession?.shortPagingOwner?.token == shortLandscape.token }}
     var canAdvanceRecommendation: Bool {{ !shortPagingLocked }}
     var refreshing = false
@@ -1124,7 +1926,6 @@ final class FeedProbe {{
     }}
     func shortOwner(id: String?) -> Owner {{ Owner(token: shortLandscape.token, id: id, kind: .shortVideo) }}
     func nextOfflineRecommendation(after index: Int) -> Item? {{ nil }}
-    func invalidateShortShare() {{}}
     func focusCurrent() {{ focusCalls += 1 }}
     func saveSession() {{}}
     func showToast(_ text: String) {{}}
@@ -1136,10 +1937,14 @@ final class FeedProbe {{
     with tempfile.TemporaryDirectory() as folder:
         main = Path(folder) / "main.swift"
         binary = Path(folder) / "short-landscape"
-        main.write_text(HARNESS + fixtures + review_fixtures(playback, controller, method))
-        subprocess.run(["swiftc", str(SOURCES / "DYLandscapePolicy.swift"), str(main), "-o", str(binary)], check=True)
+        source = fixtures + HARNESS + review_fixtures(playback, controller, method)
+        main.write_text(source)
+        policy = SOURCES / "DYLandscapePolicy.swift"
+        subprocess.run(["swiftc", str(policy), str(SOURCES / "DYVideoFit.swift"), str(main), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, cwd=folder, timeout=15)
-    print("PASS short-landscape policy, resolved entry, reentrant EOF, continuation, waiter cleanup, zoom, capsule observation and late dismissal")
+        if mutation_check:
+            verify_policy_mutations(folder, policy.read_text(), source)
+    print("PASS short-landscape policy, P2a regressions, drawer lifecycle, draft persistence and portrait intents")
 
 
 def review_fixtures(playback, controller, method):
@@ -1165,12 +1970,19 @@ def review_fixtures(playback, controller, method):
         ("func finishLongPress(_ gesture: UILongPressGestureRecognizer, notify: Bool = true)", "private func finishLongPress("),
         ("func claimFullscreenTransform()", "func claimFullscreenTransform()"),
         ("func releaseFullscreenTransform()", "func releaseFullscreenTransform()"),
+        ("func updateInteractionMode()", "func updateInteractionMode()"),
+        ("func updateFullscreenTransformMode()", "func updateFullscreenTransformMode()"),
+        ("func restoreAfterPinch()", "private func restoreAfterPinch()"),
+        ("func handlePan(_ g: UIPanGestureRecognizer)", "@objc func handlePan("),
+        ("func handleFullscreenTransform(_ gesture: FullscreenTransformRecognizer)", "@objc func handleFullscreenTransform("),
     )
     return f'''
 class UIView {{
     var bounds = CGRect(x: 0, y: 0, width: 400, height: 200)
     var superview: UIView?
     var window: UIView?
+    var isUserInteractionEnabled = true
+    var gestureRecognizers: [UIGestureRecognizer]?
 }}
 
 class UIGestureRecognizer {{
@@ -1197,7 +2009,10 @@ final class UILongPressGestureRecognizer: UIGestureRecognizer {{
     var numberOfTouches = 1
     func location(in view: UIView?) -> CGPoint {{ point }}
 }}
-final class UIPanGestureRecognizer: UIGestureRecognizer {{}}
+final class UIPanGestureRecognizer: UIGestureRecognizer {{
+    func translation(in view: UIView?) -> CGPoint {{ .zero }}
+    func velocity(in view: UIView?) -> CGPoint {{ .zero }}
+}}
 struct UIImpactFeedbackGenerator {{
     enum Style {{ case light, medium }}
     init(style: Style) {{}}
@@ -1211,6 +2026,7 @@ final class UIScrollView: UIView {{
     var isDecelerating = false
     var isTracking = false
     var contentSize = CGSize(width: 400, height: 600)
+    var isScrollEnabled = true
     var adjustedContentInset = (top: CGFloat(4), bottom: CGFloat(0))
     var writes = 0
     var contentOffset = CGPoint.zero
@@ -1280,11 +2096,12 @@ final class ChromeAdapterProbe {{
 final class CoverAdapterProbe {{
     let mode = DYLandscapeMode.experiment
     var presenter: UUID?
+    var effects: [Coordinator.Effect] = []
     private weak var session: DYLandscapeSession?
     func presentedController(in session: DYLandscapeSession) -> UUID? {{ presenter }}
     func presentationChain(startingAt first: UUID?) -> [UUID] {{ first.map {{ [$0] }} ?? [] }}
     func apply(_ effect: Coordinator.Effect, in session: DYLandscapeSession, reason: String) {{
-        precondition(effect == .none)
+        effects.append(effect)
         self.session = session
     }}
     func refreshForeground() {{
@@ -1300,12 +2117,26 @@ struct GestureActionsProbe {{
     var onFullscreenTransformClaimed: () -> Void
     var onFullscreenTransform: ((UIGestureRecognizer.State, CGFloat, CGPoint) -> Void)? = {{ _, _, _ in }}
     var onContextMenu: (() -> Void)? = nil
+    var gesturesEnabled = true
+    var allowsGesture: () -> Bool = {{ true }}
+    var onBandSeekChanged: ((CGFloat) -> Void)?
+    var onBandSeekEnded: () -> Void = {{}}
+    var onBandSeekCancelled: () -> Void = {{}}
+    var onHorizontalDrag: ((CGFloat, CGFloat) -> Void)?
+    var onHorizontalDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)?
+    var onHorizontalSwipe: ((Bool) -> Void)?
+    var onSeekBegan: () -> Void = {{}}
+    var onSeekChanged: (CGFloat, CGFloat) -> Void = {{ _, _ in }}
+    var onSeekEnded: () -> Void = {{}}
 }}
 final class GestureCoordinatorProbe {{
     var parent: GestureActionsProbe
     let view: UIView? = UIView()
     var long: UILongPressGestureRecognizer?
     var pan: UIPanGestureRecognizer?
+    var pinch: UIGestureRecognizer?
+    var fullscreenTransform: FullscreenTransformRecognizer?
+    var interactionEnabled = true
     var ownsFullscreenTransform = false
     var longActive = false
     var pressStartY: CGFloat = 0
@@ -1366,9 +2197,11 @@ def verify_entry_exit_wiring(playback, controller):
     exit_branch = swift_block(session_update, "if let previousShortOwner, previousTarget != .portrait")
     assert "NotificationCenter.default.post(name: Self.shortExitNotification, object: self" in exit_branch
     assert 'userInfo: ["owner": previousShortOwner]' in exit_branch
+    assert "|| rotatesAwayFromDrawer" in session_update
     zoom_reset = swift_block(playback, ".onReceive(DYLandscapeSession.shortExitRequested)")
     assert "transaction.disablesAnimations = true" in zoom_reset
-    assert "withTransaction(transaction) { landscapeZoom = .identity }" in zoom_reset
+    exit_transaction = swift_block(zoom_reset, "withTransaction(transaction)")
+    assert "landscapeZoom = .identity" in exit_transaction and "fitsShortDrawer = false" in exit_transaction
     assert "landscapeTransformStart = nil" in zoom_reset
     assert "withAnimation" not in zoom_reset, "exit zoom reset must not run in an animation"
     assert "landscapeZoom = .identity" not in swift_block(playback, ".onChange(of: showsShortChrome)")
@@ -1381,9 +2214,10 @@ def verify_wiring():
     entry = swift_block(controller, "func enterShort(")
     assert entry.index("$0.enterShort(owner") < entry.index("onAccepted()") < entry.index("apply(effect")
     assert "short-button" in entry and "registeredSession(for: scene) === session" in entry
-    actual = swift_block(controller, "func shareStatus(")
-    assert "effectiveGeometry.interfaceOrientation == .portrait" in actual and "presenterIdle: isPresenterIdle" in actual
-    share = swift_block(controller, "func exitShortForShare(")
+    actual = swift_block(controller, "func presentationStatus(")
+    assert "effectiveGeometry.interfaceOrientation == .portrait" in swift_block(controller, "var isForegroundPortrait:")
+    assert "actualPortrait: isForegroundPortrait" in actual and "presenterIdle: isPresenterIdle" in actual
+    share = swift_block(controller, "func exitShortForPresentation(")
     assert share.index("onAccepted(exit.intent)") < share.index("apply(effect")
 
     host = read("DYRecommendFeedHost")
@@ -1396,9 +2230,12 @@ def verify_wiring():
     assert "turn.generation == landscapeSession?.shortEntryGeneration" in pending_advance
     assert "turn.hostRevision == shortLandscape.revision" in pending_advance
     assert "canAdvanceRecommendation" in swift_block(host, "func advance(")
-    assert "DYForwardScreen" in swift_block(host, "func withShortLandscape<")
-    resolve = swift_block(host, "private func resolveShortShare")
-    assert resolve.index("invalidateShortShare()") < resolve.index("presentedShare = item")
+    assert "shortShareScreen(for:" in swift_block(host, "func withShortLandscape<")
+    share_screen = swift_block(host, "private func shortShareScreen(")
+    assert "DYForwardScreen(item: item, fromOfflineLibrary: playback.inLibrary," in share_screen
+    assert "onlineActionsAllowed: playback.onlineActionsAllowed" in share_screen
+    resolve = swift_block(host, "private func resolveShortPresentation")
+    assert resolve.index("invalidateShortPresentation()") < resolve.index("shortLandscape.presented =")
     assert "feedThawed" not in resolve and "Task.sleep" not in resolve
     assert all(flag in swift_block(host, "private var shortContext") for flag in ("shortPresenterBusy", "shortVideoInteractive", "images", "live"))
     feed_view = read("DouyinFeedView")
@@ -1474,7 +2311,7 @@ def verify_wiring():
     assert '"douyin_danmaku_v1"' in overlay
     assert "video.actions.owner: controls.shown" in overlay
     assert "geometry.size.height / 2 + fitted.height / 2" in overlay and '"全屏观看"' in overlay
-    assert '"评论"' not in overlay and "PlayerSurface(" not in overlay
+    assert "PlayerSurface(" not in overlay
     assert 'Label("还原"' in overlay and "Button(action: resetZoom)" in overlay
     gestures = read("PlayerGestureView")
     transform = swift_block(gestures, "final class FullscreenTransformRecognizer:")
@@ -1528,6 +2365,401 @@ def verify_device_fix_wiring(playback, controller, host):
         assert "refreshShortEntryAvailability(in: session)" in swift_block(controller, method)
 
 
+def verify_drawer_wiring(overrides=None):
+    def source(name):
+        return overrides[name] if overrides and name in overrides else read(name)
+
+    overlay = source("DYShortLandscapeOverlay")
+    controls = swift_block(overlay, "struct DYShortLandscapeOverlay: View")
+    assert controls.index('button(video.collected') < controls.index('button("评论"') < controls.index('button("分享"')
+    assert "DYFormat.count(video.item.stats.comment)" in controls
+    assert "width: drawerWidth" in controls and ".opacity(drawer == nil ? 1 : 0)" in controls
+    assert "if drawer == nil, zoomed" in controls
+    assert ".ignoresSafeArea(.keyboard)" in controls
+    assert "drawer == nil" in swift_block(controls, "private var autoHideRevision:")
+    assert ".allowsHitTesting(drawer == nil)" in controls and ".onChange(of: drawer) { controls.show() }" in controls
+
+    drawer = swift_block(overlay, "private struct DYShortCommentDrawer:")
+    assert "DYCommentPanel(bridge: video.actions.bridge, aweme: video.item" in drawer
+    assert "drawerWidth: width, drawerSafeInsets: safeInsets" in drawer
+    assert "douyin.landscape.commentDrawer" in drawer
+    assert "presentFromDrawer: { video.actions.present(.comment($0), drawer) }" in drawer
+    for forbidden in ("showComments", "dyCommentVideoFrame", "DYCommentStage", "fullScreenCover", ".sheet(",
+                      "PlayerSurface", "landscapeZoom", ".scrollDisabled"):
+        assert forbidden not in drawer
+
+    player = swift_block(source("ShortVideoPlayer"), "struct PlayerPage:")
+    assert "drawerWidth: DYShortCommentLayout.width(for: viewport.size.width)" in player
+    layout = swift_block(overlay, "enum DYShortCommentLayout")
+    assert layout.count("* 0.4") == 1 and "* 0.4" not in player + controls
+    assert "fillWidth: false" in layout and "DYVideoFit.commentPlacement(" in layout
+    drawer_placement = swift_block(player, "private func shortDrawerPlacement(")
+    assert "guard fitsShortDrawer else { return (1, .zero) }" in drawer_placement
+    assert "drawerOnLeft: layoutDirection == .rightToLeft" in drawer_placement
+    assert "landscapeInsets(" not in drawer_placement
+    offsets = player.split(".offset(x: landscapeZoom.x, y: landscapeZoom.y)")[1:]
+    drawer_offset = ".offset(x: drawerPlacement.offset.width, y: drawerPlacement.offset.height)"
+    assert len(offsets) == 2 and all(after.index(".scaleEffect(drawerPlacement.scale)") < after.index(drawer_offset)
+                                     for after in offsets)
+    assert player.count(drawer_offset) == 2
+    assert player.count(".scaleEffect(drawerPlacement.scale)") == 2
+    assert "drawerKeyboard" not in player
+    assert "shortDrawer" not in swift_block(player, "private var videoPlane")
+    assert "pressBack(shortLandscape.actions.owner, in: landscapeSession)" in player
+    assert "gesturesEnabled: !shortDrawerOpen" in player and "allowsGesture: { !shortDrawerOpen }" in player
+    opened = swift_block(player, ".onChange(of: shortDrawerOpen, initial: true)")
+    assert "if open { cancelGesturesForShortDrawer() }" in opened
+    opening_animation = swift_block(opened, "withAnimation(previous == open || commentReduceMotion ? nil : .snappy)")
+    assert "fitsShortDrawer = open" in opening_animation and "if open { landscapeZoom = .identity }" in opening_animation
+    gesture_cancel = swift_block(player, "private func cancelGesturesForShortDrawer(")
+    assert all(cleanup in gesture_cancel for cleanup in ("resetBandSeek()", "unlockBoost()", "landscapeZoom = start.zoom"))
+    assert "commentDrawer" not in player and "shortDrawer" not in swift_block(player, "private var fillsVideoPlane")
+
+    host_source = source("DYRecommendFeedHost")
+    host = swift_block(host_source, "func withShortLandscape<")
+    assert "shortPagingLocked ? .keyboard : []" in host and ".ignoresSafeArea(keyboardRegion, edges: .bottom)" in host
+    assert "DYRelatedSearchScreen(bridge: bridge, word: word)" in host and "DYPhotoViewer(target: target)" in host
+    assert ".dyLandscapeSheet(item: composer)" in host and "DYPortraitCommentContinuation(" in host
+    assert "fullscreen.wrappedValue?.isImageViewer == true { $0.disablesAnimations = true }" in host
+    composer_status = swift_block(host_source, "private func shortComposerStatus(")
+    assert "currentID == presentation.item.id" in composer_status and "sceneIdentity == presentation.intent.scene" in composer_status
+    assert "return landscapeSession.isForegroundPortrait ? .ready : .waiting" in composer_status
+    assert "landscapeSession.shortEntryGeneration == presentation.entryGeneration" in composer_status
+
+    feed = source("DouyinFeedView")
+    panel = swift_block(feed, "struct DYCommentPanel: View")
+    drawer_branch = swift_block(panel, "if isLandscapeDrawer")
+    assert "DYShortCommentKeyboardReader(keyboard: drawerKeyboard)" in drawer_branch
+    assert all(presenter not in drawer_branch for presenter in (".fullScreenCover", ".alert", ".photosPicker", ".dyReloginSheet"))
+    assert ".onDisappear { endPanelSession() }" in panel
+    assert "isLandscapeDrawer ? nil : onClose" in panel and "onClose: swipeToClose" in panel
+    deliver = swift_block(panel, "private func deliver(")
+    defer = swift_block(deliver, "defer")
+    assert defer.index("delivery.finish()") < defer.index("presentComposerAction(.login)")
+    assert deliver.index("let c = try await bridge.publishComment") < deliver.index("onDelivered?(c, localID, job.top)")
+    unbind = swift_block(source("DYLandscapeFullscreen"), "private func unbind(")
+    assert "session.abandonShortCommentSends()" in unbind
+    assert '.unknown("发送结果未确认' in swift_block(deliver, "onAbandoned:")
+    rejection = deliver.split("catch let e as DYCommentUnconfirmed", 1)[1]
+    assert "onRejected" not in rejection.split("} catch {", 1)[0]
+    assert "onRejected?(job)" in rejection.split("} catch {", 1)[1]
+    input_bar = swift_block(panel, "private func inputBar(")
+    assert "presentComposerAction(.pickImage)" in input_bar
+    submit = swift_block(input_bar, "Button {\n                    // Official account verification")
+    assert "let merge = mergeCacheAfterDrawerSend()" in submit and "onDelivered: merge" in submit
+    assert "presentComposerAction(.resend(id))" in swift_block(panel, "private func pendingStatus(")
+    assert "Self.appendCommentPage(r.items, to: &items)" in swift_block(panel, "private func load() async")
+    assert "presentComposerAction(.delete(c, parent:" in swift_block(panel, "private func deleteCommentAction(")
+    assert "requestPortrait(.relatedSearch(word))" in swift_block(panel, "private func searchRelated(")
+    assert "requestPortrait(.viewImage($0))" in swift_block(panel, "private func commentContent(")
+    media = swift_block(feed, "struct DYCommentMedia:")
+    assert "if presentViewer == nil" in media and "if let presentViewer { presentViewer(" in media
+    route = swift_block(panel, "private func requestPortrait(")
+    assert "guard !drawerChildBlocked" in route and "inputFocused = false" in route
+    handoff = swift_block(panel, "func afterPortraitAppearance(")
+    assert all(check in handoff for check in ("!didStartPortraitAction", "waitForDecision", "didStartPortraitAction = true",
+                                               "portraitActionTimedOut = true", "dismiss()"))
+    retry = swift_block(handoff, 'Button("未能打开操作，点此重试")')
+    assert "portraitActionAttempt += 1" in retry and ".task(id: portraitActionAttempt)" in handoff
+    presenter = swift_block(overlay, "struct DYPortraitCommentPresenterReady:")
+    assert "override func viewDidAppear" in presenter
+    assert "host.presentedViewController == nil" in swift_block(overlay, "final class DYPortraitCommentPresenter")
+    reader = swift_block(overlay, "struct DYShortCommentKeyboardReader:")
+    assert all(check in reader for check in ("keyboardFrameEndUserInfoKey", "didMoveToWindow", "keyboardWillHideNotification",
+                                             "keyboardAnimationCurveUserInfoKey", "keyboardAnimationDurationUserInfoKey",
+                                             "keyboard.update(overlap: overlap, animation: pendingFrame.animation)"))
+    update_overlap = swift_block(reader, "private func updateOverlap(")
+    conversion = "let frame = pendingFrame.frame.isNull ? CGRect.null : convert(pendingFrame.frame, from: screen.coordinateSpace)"
+    assert conversion in {line.strip() for line in update_overlap.splitlines()}
+    assert "keyboard.update(overlap: 0, animation: nil)" in update_overlap
+    detach = swift_block(reader, "override func didMoveToWindow(")
+    assert "pendingFrame = nil" in detach and "observe(\\.effectiveGeometry" in detach
+    assert "UIScene.willDeactivateNotification" in reader
+    assert "pendingFrame = nil" in swift_block(reader, "private func sceneWillDeactivate(")
+    active_screen = swift_block(reader, "private func activeScreen(")
+    assert "scene.activationState == .foregroundActive" in active_screen
+    assert "pendingFrame = nil" in swift_block(active_screen, "if orientation != current")
+    verify_drawer_layout_wiring(panel, overlay)
+    print("PASS drawer hosting, close wiring, keyboard isolation and child presentation routes")
+
+
+def verify_drawer_layout_wiring(panel, overlay):
+    panel_body = swift_block(panel, "private var panelBody:")
+    assert "if isLandscapeDrawer { landscapeDrawerBody }" in panel_body
+    assert "if usesClassicComments { classicBody }" in panel_body and "else { upstreamBody }" in panel_body
+    assert swift_block(panel, "private var composer:").strip() == "inputBar()"
+    assert "docked: Bool = false" in panel and "availableHeight: CGFloat = .infinity" in panel
+    assert "classicComposer" in swift_block(panel, "private var classicComments:")
+    assert "composer" in swift_block(panel, "private var upstreamComments:")
+
+    sent = swift_block(panel, "private func sentRow(")
+    assert "if canDelete(c) { drawerDeleteMenuButton(c) }" in sent
+    assert "if canDelete(c), expandedActionsID == c.id" in sent
+    drawer_row = swift_block(sent, "if isLandscapeDrawer")
+    assert "deleteCommentAction(c, parent: parent)" in drawer_row and "commentActions(" not in drawer_row
+    assert "tapDrawerComment(c, parent: parent)" in drawer_row
+    assert ".contextMenu { commentActions(c, parent: parent) }" in sent
+    row = swift_block(panel, "private func rowBody(")
+    assert "if isLandscapeDrawer, !DYPendingSend.isLocal(c.id) { drawerRowActions(c) }" in row
+    portrait_row = swift_block(row, "if !isLandscapeDrawer")
+    assert "if !DYPendingSend.isLocal(c.id) { commentDigg(c) }" in portrait_row
+    assert row.rindex("commentContent(c)") < row.index("drawerRowActions(c)")
+    assert 'isLandscapeDrawer ? "已翻译" : "已翻译 · 长按查看原文"' in panel
+    actions = swift_block(panel, "private func drawerRowActions(")
+    assert "commentDigg(c, inline: true)" in actions and "toggleCommentTranslation(c)" in actions
+    assert "douyin.comment.translate" in actions and "UIPasteboard.general.string = c.text" in actions
+    digg = swift_block(panel, "private func commentDigg(")
+    assert "await toggleDigg(c)" in digg and "diggShown[c.id] ?? c.digg" in digg and "douyin.comment.digg" in digg
+    assert 'Image(systemName: "ellipsis")' in swift_block(panel, "private func drawerDeleteMenuButton(")
+
+    drawer_panel = swift_block(panel, "private var landscapeDrawerBody:")
+    drawer_pages = swift_block(panel, "private var drawerPages:")
+    assert "let overlap = drawerKeyboard.dock.dockedOverlap" in drawer_panel
+    assert "let docked = overlap > 0\n" in drawer_panel
+    assert "drawerPages" in drawer_panel
+    assert "drawerSafeInsets.top + commentHeaderInset + max(DYCommentHeaderInset.closeTarget, headingHeight)" in drawer_panel
+    assert "drawerKeyboard.dock.focusChanged(focused)" in drawer_panel
+    assert drawer_panel.count(".ignoresSafeArea(.keyboard)") == panel.count(".ignoresSafeArea(.keyboard)") == 1
+    assert "Button(action: tapDrawerBackdrop)" in drawer_panel and "dy > 44 && dy > dx { onClose?() }" in drawer_panel
+    assert ".accessibilityAction(.escape) { onClose?() }" in drawer_panel
+    assert "if !dismissDrawerKeyboard() { onClose?() }" in swift_block(panel, "private func tapDrawerBackdrop(")
+    assert "trailing: drawerSafeInsets.trailing" in drawer_panel
+    children = swift_block(drawer_panel, "DYShortCommentDrawerLayout(")
+    assert children.count("inputBar(") == 1 and "inputBar(docked: docked" in children
+    assert "viewport.size.height - overlap - headerBottom" in children
+    assert "composerWidth: docked ? viewport.size.width : drawerWidth" in drawer_panel
+    assert ".padding(.leading, docked ? drawerSafeInsets.leading : 0)" in children
+    assert ".padding(.trailing, drawerSafeInsets.trailing)" in children
+    assert children.index(".padding(.bottom, docked ? 0 : drawerSafeInsets.bottom)") < children.index(
+        ".background(docked ? Color(uiColor: .secondarySystemBackground) : Color.ddBackground)")
+    assert ".animation(drawerKeyboard.animation, value: overlap)" in drawer_panel
+    assert "drawerReplyPage" not in children and ".clipped()" not in drawer_panel
+    drawer_layout = swift_block(overlay, "struct DYShortCommentDrawerLayout:")
+    placement = swift_block(drawer_layout, "func placeSubviews(")
+    assert "if !docked || cache.drawerHomeComposerHeight == nil" in placement
+    assert placement.index("cache.drawerHomeComposerHeight = composer.sizeThatFits(homeProposal).height") < placement.index(
+        "bounds.height - (cache.drawerHomeComposerHeight ?? 0)")
+    assert "proposal: ProposedViewSize(width: drawerWidth, height: pageHeight)" in placement
+    assert "DYShortCommentLayout.composerTop(" in placement and "y: bounds.minY + top" in placement
+    assert "headerBottom: overlap > 0 ? headerBottom : 0)" in placement
+    assert "var animatableData:" in drawer_layout and "get { .init(composerWidth, overlap) }" in drawer_layout
+    assert panel.count("@FocusState") == panel.count("TextField(") == 1
+    input_bar = swift_block(panel, "private func inputBar(")
+    assert not re.search(r"\.id\s*\(", drawer_panel + input_bar)
+    assert ".focused($inputFocused)" in input_bar and "editDraftText($0)" in input_bar
+    assert "selectDrawerReply(nil, parent: nil)" in input_bar
+    assert "if drawerReplyPage?.parent.id != r.id {" in input_bar
+    assert "selectDrawerReply(page.parent, parent: nil)" in input_bar and "returnToDrawerComments()" not in input_bar
+    assert ".lineLimit(1...lineLimit)" in input_bar and ") : 4" in input_bar
+    assert "if docked, let img = imageDraft, !imageLoading" in input_bar and "commentImagePreview(img, size: 32)" in input_bar
+    assert 'Text("回复 @' in input_bar and ".accessibilityIdentifier(\"douyin.comment.send\")" in input_bar
+    assert all(f"douyin.comment.{name}" in input_bar for name in ("emoji", "at", "image"))
+    assert "classicCommentList" in drawer_pages and ".opacity(drawerReplyPage == nil ? 1 : 0)" in drawer_pages
+    dismiss_tap = ".highPriorityGesture(drawerKeyboardDismissTap, isEnabled: inputFocused)"
+    assert dismiss_tap in drawer_pages and "inputBar(" not in drawer_pages
+    assert ".allowsHitTesting(drawerReplyPage == nil)" in drawer_pages
+    assert ".accessibilityHidden(drawerReplyPage != nil)" in drawer_pages
+    assert ".frame(height: drawerReplyPage == nil ? height : (drawerCommentPageHeight ?? height))" in drawer_pages
+    assert "if drawerReplyPage == nil { drawerCommentPageHeight = measured }" in drawer_pages
+    assert all(token not in drawer_panel + drawer_pages
+               for token in ("NavigationStack", "sheet(", "fullScreenCover", ".id(drawerReplyPage"))
+    list_body = swift_block(panel, "private var classicCommentList:")
+    assert "if isLandscapeDrawer { drawerRepliesButton(c) } else { replyBlock(c) }" in list_body
+    assert "replyBlock(c)" in swift_block(panel, "private var upstreamComments:")
+    expand = swift_block(panel, "private func drawerRepliesButton(")
+    assert "openDrawerReplies(comment, focusComposer: false)" in expand
+    assert '.accessibilityIdentifier("douyin.replies")' in expand
+    header = swift_block(panel, "private var drawerRepliesHeading:")
+    assert "Button(action: returnToDrawerComments)" in header and "closeButton" in header
+    thread = swift_block(panel, "private func drawerReplies(for")
+    assert dismiss_tap in thread and "inputBar(" not in thread
+    assert thread.index("row(parent, parent: nil)") < thread.index("row(reply, parent: parent.id)")
+    assert "ForEach(replies[parent.id] ?? [])" in thread
+    assert all(check in thread for check in ("replyErr[parent.id]", "replyMore[parent.id]",
+                                             "replyCursor[parent.id]", ".onScrollVisibilityChange", ".id(expectedCursor)"))
+    assert "await loadDrawerReplies(page, expectedCursor: expectedCursor, retry: true)" in thread
+    assert "await loadDrawerReplies(page, expectedCursor: expectedCursor)" in thread
+    send = swift_block(panel, "private func send(")
+    assert "if let page = drawerReplyPage { selectDrawerReply(page.parent, parent: nil) }" in send
+
+
+def verify_wiring_mutations():
+    mutations = [
+        ("retry button never starts a new attempt", "DouyinFeedView", "portraitActionAttempt += 1", ""),
+        ("send button drops merge callback", "DouyinFeedView",
+         "await send(onRejected: recover, onDelivered: merge)", "await send(onRejected: recover)"),
+        ("drawer no longer resets player gestures", "ShortVideoPlayer", "if open { cancelGesturesForShortDrawer() }", ""),
+        ("opening drawer keeps committed zoom", "ShortVideoPlayer", "if open { landscapeZoom = .identity }", ""),
+        ("pending rows gain drawer actions", "DouyinFeedView",
+         "if isLandscapeDrawer, !DYPendingSend.isLocal(c.id) { drawerRowActions(c) }",
+         "if isLandscapeDrawer { drawerRowActions(c) }"),
+        ("deletion menu appears on ineligible rows", "DouyinFeedView",
+         "if canDelete(c) { drawerDeleteMenuButton(c) }", "drawerDeleteMenuButton(c)"),
+        ("classic player loses drawer offset", "ShortVideoPlayer",
+         ".offset(x: drawerPlacement.offset.width, y: drawerPlacement.offset.height)\n                    .allowsHitTesting(false)",
+         ".allowsHitTesting(false)"),
+        ("upstream player loses drawer offset", "ShortVideoPlayer",
+         ".offset(x: drawerPlacement.offset.width, y: drawerPlacement.offset.height)\n                }",
+         "\n                }"),
+        ("drawer expand button loses accessibility identity", "DouyinFeedView",
+         '.accessibilityIdentifier("douyin.replies")\n    }\n\n    private func openDrawerReplies',
+         '\n    }\n\n    private func openDrawerReplies'),
+        ("rebuilt player doesn't sync drawer", "ShortVideoPlayer",
+         ".onChange(of: shortDrawerOpen, initial: true)", ".onChange(of: shortDrawerOpen)"),
+        ("VoiceOver cannot close drawer with escape", "DouyinFeedView", ".accessibilityAction(.escape) { onClose?() }", ""),
+        ("keyboard changes list layout", "DYShortLandscapeOverlay",
+         "proposal: ProposedViewSize(width: drawerWidth, height: pageHeight)",
+         "proposal: ProposedViewSize(width: drawerWidth, height: pageHeight - overlap)"),
+        ("composer stays drawer-width above keyboard", "DouyinFeedView",
+         "composerWidth: docked ? viewport.size.width : drawerWidth", "composerWidth: drawerWidth"),
+        ("portrait composer uses docked styling", "DouyinFeedView", "inputBar(docked: Bool = false", "inputBar(docked: Bool = true"),
+        ("composer duplicates its focused field", "DouyinFeedView",
+         '.accessibilityIdentifier("douyin.comment.input")',
+         '.accessibilityIdentifier("douyin.comment.input")\n                TextField("Extra", text: $draft).focused($inputFocused)'),
+        ("Replies page does not dock", "DouyinFeedView", "let docked = overlap > 0", "let docked = overlap > 0 && drawerReplyPage == nil"),
+        ("Replies taps do not dismiss the keyboard", "DouyinFeedView",
+         '.highPriorityGesture(drawerKeyboardDismissTap, isEnabled: inputFocused)\n        .accessibilityIdentifier("douyin.comments.repliesList")',
+         '.accessibilityIdentifier("douyin.comments.repliesList")'),
+        ("keyboard conversion adds a constant vertical offset", "DYShortLandscapeOverlay",
+         "convert(pendingFrame.frame, from: screen.coordinateSpace)",
+         "convert(pendingFrame.frame, from: screen.coordinateSpace).offsetBy(dx: 0, dy: 60)"),
+        ("composer loses identity when docked changes", "DouyinFeedView",
+         '.accessibilityIdentifier("douyin.comments.composer")',
+         '.accessibilityIdentifier("douyin.comments.composer")\n        .id(docked)'),
+        ("clamp ignores the header", "DYShortLandscapeOverlay",
+         "headerBottom: overlap > 0 ? headerBottom : 0)", "headerBottom: 0)"),
+        ("first layout skips measuring the composer when docked", "DYShortLandscapeOverlay",
+         "if !docked || cache.drawerHomeComposerHeight == nil", "if !docked"),
+        ("returning home retains old list padding", "DYShortLandscapeOverlay",
+         "if !docked || cache.drawerHomeComposerHeight == nil", "if cache.drawerHomeComposerHeight == nil"),
+        ("home background misses the bottom safe area", "DouyinFeedView",
+         ".padding(.bottom, docked ? 0 : drawerSafeInsets.bottom)\n                .background(docked ? Color(uiColor: .secondarySystemBackground) : Color.ddBackground)",
+         ".background(docked ? Color(uiColor: .secondarySystemBackground) : Color.ddBackground)\n                .padding(.bottom, docked ? 0 : drawerSafeInsets.bottom)"),
+        ("drawer is resized by the keyboard", "DouyinFeedView",
+         ".ignoresSafeArea(.keyboard)\n        .onChange(of: inputFocused, initial: true)",
+         ".onChange(of: inputFocused, initial: true)"),
+        ("short landscape overlay is resized by the keyboard", "DYShortLandscapeOverlay", ".ignoresSafeArea(.keyboard)", ""),
+        ("portrait comments ignore the keyboard", "DouyinFeedView",
+         "panelBody\n                .dyReloginSheet", "panelBody\n                .ignoresSafeArea(.keyboard)\n                .dyReloginSheet"),
+        ("docked parent target can be cleared", "DouyinFeedView",
+         "if drawerReplyPage?.parent.id != r.id {", "if docked || drawerReplyPage?.parent.id != r.id {"),
+        ("keyboard frame survives scene deactivation", "DYShortLandscapeOverlay",
+         "note.object as? UIScene === scene else { return }\n            pendingFrame = nil",
+         "note.object as? UIScene === scene else { return }"),
+        ("keyboard frame survives window detachment", "DYShortLandscapeOverlay",
+         "super.didMoveToWindow()\n            pendingFrame = nil", "super.didMoveToWindow()"),
+        ("keyboard frame survives rotation", "DYShortLandscapeOverlay",
+         "if orientation != current {\n                pendingFrame = nil", "if orientation != current {"),
+    ]
+    for name, file, old, new in mutations:
+        original = read(file)
+        assert original.count(old) == 1, name
+        try:
+            verify_drawer_wiring({file: original.replace(old, new)})
+        except (AssertionError, ValueError):
+            print(f"PASS mutation caught — {name}")
+        else:
+            raise AssertionError(name)
+
+
+def verify_policy_mutations(folder, policy_source, harness):
+    mutations = [
+        ("Back skips drawer", "policy", "        if closeShortDrawer(for: owner) { return .none }\n", ""),
+        ("exit leaves drawer", "policy", "        if side == nil || side != rotation.orientation { shortDrawer = nil }\n", ""),
+        ("reply Back loses the list draft slot", "harness",
+         "selectDrawerReply(page.listReplyTo, parent: page.listReplyParent)", "_ = page"),
+        ("receipt duplicates an already visible server reply", "harness",
+         "if rows.contains(where: { $0.id == comment.id }) {", "if false {"),
+        ("comment pagination duplicates repeated IDs", "harness", "seen.insert($0.id).inserted", "!seen.contains($0.id)"),
+        ("editing a rejected send overwrites a newer draft", "harness", "return !text.isEmpty && text != job.text", "return false"),
+        ("stale reply page can send a request", "harness", "drawerReplyPage?.id == page.id, ", ""),
+        ("stale reply cursor can send a request", "harness", "(replyCursor[id] ?? 0) == expectedCursor,\n              ", ""),
+        ("repeated reply cursor remains a spinner", "harness",
+         "r.hasMore, drawerRequestedReplyCursors[c.id]?.contains(r.cursor) == true", "r.hasMore, false"),
+        ("cyclic reply cursor is accepted", "harness",
+         "drawerRequestedReplyCursors[c.id]?.contains(r.cursor) == true", "r.cursor == requestedCursor"),
+        ("stale drawer can request", "policy", "drawer.owner == owner, shortDrawer == drawer", "drawer.owner == owner"),
+        ("present before portrait", "policy", "settled == true, actualPortrait, presenterIdle", "settled == true, presenterIdle"),
+        ("present while busy", "policy", "settled == true, actualPortrait, presenterIdle", "settled == true, actualPortrait"),
+        ("different item can present", "policy", "currentOwner == owner, exit?.intent", "exit?.intent"),
+        ("draft discarded", "harness", "if isLandscapeDrawer { DYCommentDraftStore.save(currentDraftKey, text: text) }", ""),
+        ("untouched reopen clobbers restored draft", "harness",
+         "guard isLandscapeDrawer else { return }\n        drawerDraftRecovery.close()",
+         "guard isLandscapeDrawer else { return }\n        if let draftKey { DYCommentDraftStore.save(draftKey, text: draft) }\n        drawerDraftRecovery.close()"),
+        ("keyboard uses the untrimmed frame height", "harness",
+         "return viewport.maxY - intersection.minY", "return frame.height"),
+        ("floating keyboard docks the composer", "harness",
+         "frame.maxY >= viewport.maxY - 1,", ""),
+        ("narrow keyboard docks the composer", "harness",
+         "intersection.width >= viewport.width * 0.85", "true"),
+        ("very high keyboard can cover the header", "harness",
+         "max(headerBottom, viewportHeight - overlap - height)", "viewportHeight - overlap - height"),
+        ("very high keyboard skips reducing text lines", "harness",
+         "return availableHeight >= 100 ? 2 : 1", "return 3"),
+        ("keyboard alone starts docking", "harness", "if focused || dockedOverlap > 0", "if true"),
+        ("resigning focus snaps composer home", "harness",
+         "if focused { dockedOverlap = overlap }", "dockedOverlap = focused ? overlap : 0"),
+        ("video retains a gap at the non-drawer screen edge", "harness",
+         "let width = viewport.width - drawerWidth\n", "let width = viewport.width - drawerWidth - 44\n"),
+        ("video tap while typing closes the drawer", "harness",
+         "if !dismissDrawerKeyboard() { onClose?() }", "onClose?()"),
+        ("verification leaves queued route", "policy",
+         "if shortPresentationExit?.intent.fromDrawer == true { shortPresentationExit = nil }", ""),
+        ("verification cover stops polling in portrait", "harness", "|| coordinator.tracksShortPresentationCover", ""),
+        ("rejected send loses draft", "harness", "DYCommentDraftStore.save(key, text: text)", "_ = text"),
+        ("native cover discards share", "policy",
+         "let covered = presentations.update(chain, liveDialog: liveDialog)",
+         "let covered = presentations.update(chain, liveDialog: liveDialog)\n        if covered { shortPresentationExit = nil }"),
+        ("portrait action never retries", "policy", "return timedOut ? .offerRetry : .retry", "return .offerRetry"),
+        ("stale portrait snapshot drops a late confirmed row", "harness",
+         "for receipt in revision.receipts { receipt.merge(into: &entry) }", ""),
+        ("cached merge duplicates the server id", "harness", "let confirmed = rows.contains { $0.id == comment.id }",
+         "let confirmed = false"),
+        ("cached merge erases unrelated rows", "harness",
+         "if var entry = store[id] {\n            receipt.merge(into: &entry)",
+         "if var entry = store[id] {\n            entry.items = [comment]"),
+        ("stalled send never expires", "harness",
+         "self?.endShortCommentSend(for: owner, generation: generation, abandoned: true)", "_ = self"),
+        ("item change leaves send locked", "harness",
+         "if previous != owner {\n                landscapeSession.abandonShortCommentSend(for: previous)",
+         "if previous != owner {"),
+        ("late receipt commits after a new send", "harness",
+         "guard delivery.isCurrent() else { return }\n            replaceLocal", "replaceLocal"),
+        ("stuck presenter keeps share waiting", "harness",
+         "guard let self, shortPresentationExit?.intent == intent else { return }\n            clearShortPresentation(intent)",
+         "guard let self, shortPresentationExit?.intent == intent else { return }"),
+        ("expired share keeps polling", "harness",
+         "if !needsPresentationPolling {\n                presentationCheck?.cancel()\n                presentationCheck = nil\n            }",
+         ""),
+        ("child route starts during send", "harness", "guard !drawerChildBlocked else { return }", ""),
+        ("pan can commit after drawer opens", "harness",
+         "guard parent.allowsGesture(), !ownsFullscreenTransform, let v = view else { return }",
+         "guard !ownsFullscreenTransform, let v = view else { return }"),
+    ]
+    policy = Path(folder) / "DYLandscapePolicy.swift"
+    main = Path(folder) / "main.swift"
+    binary = Path(folder) / "short-landscape-mutant"
+    sources = {"policy": policy_source, "harness": harness}
+    for name, target, old, new in mutations:
+        original = sources[target]
+        # The draft edit method is extracted into both the drawer and the replies probes.
+        assert original.count(old) == (2 if name == "draft discarded" else 1), name
+        changed = {**sources, target: original.replace(old, new)}
+        policy.write_text(changed["policy"])
+        main.write_text(changed["harness"])
+        subprocess.run(["swiftc", str(policy), str(SOURCES / "DYVideoFit.swift"), str(main), "-o", str(binary)],
+                       check=True, capture_output=True)
+        result = subprocess.run([str(binary)], cwd=folder, capture_output=True, timeout=15)
+        assert result.returncode != 0 and b"Precondition failed" in result.stderr, name
+        print(f"PASS mutation caught — {name}")
+
+
 if __name__ == "__main__":
-    run_policy()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mutation-check", action="store_true")
+    mutation_check = parser.parse_args().mutation_check
+    run_policy(mutation_check)
     verify_wiring()
+    verify_drawer_wiring()
+    if mutation_check:
+        verify_wiring_mutations()

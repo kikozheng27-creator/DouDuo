@@ -18,6 +18,7 @@ messages = (root/'DouDuo/DouyinMessages.swift').read_text()
 reply_method = section(messages, '    private func sendReply() async {', '    private func showToast(').replace('private func sendReply()', 'func sendReply()')
 # View structs permit implicit self; the harness stores their @State equivalents in a class.
 send_method = send_method.replace('DYRelogin.start { showRelogin = true }', 'DYRelogin.start { [self] in showRelogin = true }')
+send_method = send_method.replace('onAbandoned: {', 'onAbandoned: { [self] in')
 pending_src = (root/'DouDuo/DYCommentPending.swift').read_text().replace('import Foundation','')
 reply_method = reply_method.replace('DYRelogin.start { showRelogin = true }', 'DYRelogin.start { [self] in showRelogin = true }')
 response_match = re.search(r'private struct DYPublishResp[^\n]+', extras)
@@ -75,6 +76,7 @@ enum DYCommentPanel { static let waitSignText = "等待签名完成才可以发�
 '''+verify_method+r'''
 }
 struct Video { let id = "video" }
+struct DYCommentDeliveryLease { let isCurrent: () -> Bool; let finish: () -> Void }
 struct Notice { let id = "notice"; let awemeID: String? = "video"; let cid: String? = "222"; let parentCid: String? = "111"
   var threadParent: String? { guard let p = parentCid, !p.isEmpty, p != awemeID, p != cid else { return nil }; return p } }
 @MainActor final class Composer {
@@ -88,10 +90,21 @@ struct Notice { let id = "notice"; let awemeID: String? = "video"; let cid: Stri
  var items = [DYComment](), replies = [String:[DYComment]](), total = 0, replied = Set<String>()
  var sendErr: String?, replyErr: String?, replying: Notice? = Notice()
  var hasCommentContent: Bool { !draft.isEmpty || imageDraft != nil }
+ let isLandscapeDrawer = false, drawerChildBlocked = false
+ struct DrawerReplyPage { let parent: DYComment }
+ var drawerReplyPage: DrawerReplyPage?
+ func selectDrawerReply(_ comment: DYComment?, parent: String?) {}
+ func beginCommentDelivery(onAbandoned: @escaping () -> Void) -> DYCommentDeliveryLease? {
+   .init(isCurrent: { true }, finish: {})
+ }
  init(_ b: DouyinBridge) { bridge = b }
  func clearCommentImage() { imageDraft = nil; imageUploaded = nil }
  func closeReply() { replying = nil; replyDraft = "" }
  func showToast(_ text: String) {}
+ enum ComposerAction { case login }
+ func presentComposerAction(_ action: ComposerAction) {
+   switch action { case .login: DYRelogin.start { [self] in showRelogin = true } }
+ }
 '''+send_method+reply_method+r'''
 }
 @main struct Tests {
