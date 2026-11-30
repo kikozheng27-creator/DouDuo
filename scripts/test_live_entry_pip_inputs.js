@@ -84,7 +84,8 @@ async function main() {
         const author = slice(feed, "    struct Author: Codable", "\n");
         const definitions = "enum DYAweme {\n" + author + "\n}\n"
             + slice(feed, "struct DYLiveRoom:", "private struct DYLiveResp")
-            + slice(live, "struct DYLiveStream:", "enum DDLogWriter");
+            + slice(live, "struct DYLiveStream:", "/// 进房接口（webcast/room/web/enter）")
+            + slice(live, "struct DYFeaturedPiPInput:", "enum DDLogWriter");
         fs.writeFileSync(swift, 'import Foundation\n' + definitions + '\n' + String.raw`
 struct Input: Equatable {
     let foreground: DYLiveStream

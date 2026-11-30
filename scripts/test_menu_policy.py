@@ -70,8 +70,11 @@ class MenuPolicyTests(unittest.TestCase):
         self.assertIn("publishQueuedLiveModule()", menu)
         self.assertNotIn("NotificationCenter", menu)
         room = (ROOT / "DouDuo/DouyinLiveRoom.swift").read_text()
-        preview = room.split("if !model.entered", 1)[1].split("if placement.role", 1)[0]
-        self.assertIn("previewChrome(in: geo, pane: shown.interaction)", preview)
+        live_feed = block(room, "struct DYLiveFeed: View")
+        self.assertIn("previewOverlays(in: geo, pane: shown.interaction)", block(live_feed, "var body: some View"))
+        preview = block(live_feed, "private func previewOverlays")
+        self.assertIn("if !model.entered, classicPreviewChrome || showDiscover || followStripExpanded", preview)
+        self.assertIn("previewChrome(in: geo, pane: pane)", preview)
         self.assertNotIn("DYRailReservedNudge", preview)
         chrome = block(room, "private func previewChrome")
         self.assertIn("containedInsets", chrome)

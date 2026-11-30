@@ -1187,7 +1187,7 @@ final class DYLiveModel: ObservableObject {
         let old = vlc
         unbind(old)
         old.cancelInterruptionRebuild()
-        DYFeedLiveWarm.stopLater(old)
+        DYFeedLiveWarm.stopLater(old, retiring: true)
         w.view.removeFromSuperview()
         vlc = w.controller
         videoView = w.view
@@ -3556,7 +3556,11 @@ struct DYLiveFeed: View {
     @State private var landscapeKeyboardOverlap: CGFloat = 0
     @State private var viewportReader = DYLiveViewportReader.Reference()
     @State private var landscapeInsets: EdgeInsets?
-    @State private var landscapeControlsVisible: Bool?
+    @State private var landscapeBars: [DYLandscapeRegistration.Owner: Bool] = [:]
+    private var landscapeControlsVisible: Bool? {
+        guard let owner = landscapeSession?.fullscreenOwner, owner == landscapeOwner else { return nil }
+        return landscapeBars[owner]
+    }
     @Environment(\.layoutDirection) private var layoutDirection
     @AppStorage("douyin_danmaku_v1") private var danmakuOn = true
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
@@ -3713,42 +3717,7 @@ struct DYLiveFeed: View {
                               else { performSplitToggle(role: placement.role, eligible: layout.stable.decision.layout) }
                           })
                 }
-                if !model.entered, classicPreviewChrome || showDiscover || followStripExpanded {
-                    let chrome = previewChrome(in: geo, pane: shown.interaction)
-                    VStack(alignment: .leading, spacing: 0) {
-                        if classicPreviewChrome {
-                            discoverBar
-                                .padding(.trailing, chrome.trailing)
-                        } else if followStripExpanded {
-                            // 关闭键只占发现按钮那一行的高度，头像条才和经典模式展开后对齐。
-                            railFollowDismiss
-                                .padding(.trailing, chrome.trailing)
-                        }
-                        if followStripExpanded, (!classicPreviewChrome || !model.followLive.isEmpty) {
-                            Group {
-                                if model.followLive.isEmpty {
-                                    railFollowNote
-                                } else {
-                                    followStrip(scrollTail: chrome.stripTail)
-                                }
-                            }
-                            .padding(.top, 10)
-                            .padding(.trailing, chrome.stripTrailing)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                        if showDiscover {
-                            discoverPanel
-                                .padding(.trailing, chrome.trailing)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                    }
-                    .padding(.leading, chrome.leading)
-                    .padding(.top, chrome.top)
-                    .frame(width: shown.interaction.width, height: shown.interaction.height, alignment: .topLeading)
-                    .position(x: shown.interaction.midX, y: shown.interaction.midY)
-                    .animation(.easeInOut(duration: 0.2), value: showDiscover)
-                    .animation(.easeInOut(duration: 0.2), value: followStripExpanded)
-                }
+                previewOverlays(in: geo, pane: shown.interaction)
                 if active, model.entered, scenePhase == .active, model.ready, !model.usesAVPlayerSurface,
                    !DDPlayback.shared.coverHold, let notice = model.qualityNotice {
                     Text(notice)
@@ -3825,7 +3794,7 @@ struct DYLiveFeed: View {
             }
         }
         // 根视图控制时间和信号。普通进房时隐藏，外屏横屏全屏时跟随控件。
-        .onPreferenceChange(DYLiveSystemBarsKey.self) { landscapeControlsVisible = $0 }
+        .onPreferenceChange(DYLandscapeSystemBarsKey.self) { landscapeBars = $0 }
         .onChange(of: active && model.entered && (!landscapeFullscreen || landscapeControlsVisible != true), initial: true) {
             _, hide in DDStatusBarPolicy.shared.liveRoom = hide
         }
@@ -4128,6 +4097,46 @@ struct DYLiveFeed: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier(restoring ? "live.layout.adaptive" : "live.layout.immersive")
         .position(x: placement.frame.midX, y: placement.frame.midY)
+    }
+
+    @ViewBuilder
+    private func previewOverlays(in geo: GeometryProxy, pane: CGRect) -> some View {
+        if !model.entered, classicPreviewChrome || showDiscover || followStripExpanded {
+            let chrome = previewChrome(in: geo, pane: pane)
+            VStack(alignment: .leading, spacing: 0) {
+                if classicPreviewChrome {
+                    discoverBar
+                        .padding(.trailing, chrome.trailing)
+                } else if followStripExpanded {
+                    // 关闭键只占发现按钮那一行的高度，头像条才和经典模式展开后对齐。
+                    railFollowDismiss
+                        .padding(.trailing, chrome.trailing)
+                }
+                if followStripExpanded, (!classicPreviewChrome || !model.followLive.isEmpty) {
+                    Group {
+                        if model.followLive.isEmpty {
+                            railFollowNote
+                        } else {
+                            followStrip(scrollTail: chrome.stripTail)
+                        }
+                    }
+                    .padding(.top, 10)
+                    .padding(.trailing, chrome.stripTrailing)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if showDiscover {
+                    discoverPanel
+                        .padding(.trailing, chrome.trailing)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .padding(.leading, chrome.leading)
+            .padding(.top, chrome.top)
+            .frame(width: pane.width, height: pane.height, alignment: .topLeading)
+            .position(x: pane.midX, y: pane.midY)
+            .animation(.easeInOut(duration: 0.2), value: showDiscover)
+            .animation(.easeInOut(duration: 0.2), value: followStripExpanded)
+        }
     }
 
     /// 按钮顶边取导航下沿加 8pt，若顶部安全区更靠下则改到安全区下沿。

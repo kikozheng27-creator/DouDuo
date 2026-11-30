@@ -433,7 +433,7 @@ extension EnvironmentValues {
 
 @MainActor
 final class DYAIBubbleAnchors {
-    var railEnd = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
+    var railControls = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
     var capsule = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
     var dock = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
     fileprivate weak var probe: DYAIBubblePositionReader.Probe?
@@ -469,12 +469,15 @@ struct DYAIBubbleCandidates<Marker: AnyObject> {
         }
     }
 
-    func matchingRail(with capsules: Self, visibleFrame: (Marker) -> CGRect?)
-        -> (railEnd: Marker, railEndFrame: CGRect, capsuleFrame: CGRect)? {
+    func matchingRail(with capsules: Self, workID: (Marker) -> String?, visibleFrame: (Marker) -> CGRect?)
+        -> (last: Marker, lastFrame: CGRect, capsuleFrame: CGRect, hitAreas: [CGRect])? {
+        let visibleControls = visible(using: visibleFrame)
         let visibleCapsules = capsules.visible(using: visibleFrame)
-        for railEnd in visible(using: visibleFrame) {
-            guard let capsule = visibleCapsules.first(where: { $0.frame.contains(railEnd.frame) }) else { continue }
-            return (railEnd.marker, railEnd.frame, capsule.frame)
+        for capsule in visibleCapsules {
+            guard let id = workID(capsule.marker) else { continue }
+            let controls = visibleControls.filter { workID($0.marker) == id && capsule.frame.contains($0.frame) }
+            guard let last = controls.max(by: { $0.frame.maxY < $1.frame.maxY }) else { continue }
+            return (last.marker, last.frame, capsule.frame, visibleControls.map(\.frame) + visibleCapsules.map(\.frame))
         }
         return nil
     }
@@ -483,10 +486,11 @@ struct DYAIBubbleCandidates<Marker: AnyObject> {
 extension View {
     func measureAIBubbleAnchor(_ anchors: DYAIBubbleAnchors?,
                                role: DYAIBubbleAnchor.Role,
+                               workID: String? = nil,
                                boost: DYBoostControl? = nil) -> some View {
         background {
             if let anchors {
-                DYAIBubbleAnchor(anchors: anchors, role: role, boost: boost)
+                DYAIBubbleAnchor(anchors: anchors, role: role, workID: workID, boost: boost)
             }
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { _ in anchors?.geometryChanged() }
@@ -497,12 +501,14 @@ struct DYAIBubbleAnchor: UIViewRepresentable {
     typealias Role = ReferenceWritableKeyPath<DYAIBubbleAnchors, DYAIBubbleCandidates<Marker>>
     let anchors: DYAIBubbleAnchors
     let role: Role
+    var workID: String? = nil
     var boost: DYBoostControl? = nil
 
     final class Marker: UIView {
         weak var boost: DYBoostControl?
         weak var anchors: DYAIBubbleAnchors?
         var role: Role?
+        var workID: String?
         private var lastFrame: CGRect?
 
         override func didMoveToWindow() {
@@ -543,10 +549,11 @@ struct DYAIBubbleAnchor: UIViewRepresentable {
 
     func updateUIView(_ view: Marker, context: Context) {
         if view.anchors !== anchors || view.role != role { view.unregister() }
-        let changed = view.boost !== boost
+        let changed = view.workID != workID || view.boost !== boost
         view.boost = boost
         view.anchors = anchors
         view.role = role
+        view.workID = workID
         view.register(needsResync: changed)
     }
 
@@ -562,15 +569,21 @@ private enum DYAIBubbleFit {
     private static let gap: CGFloat = 4
     private static let showBuffer: CGFloat = 8
 
-    static func frame(railEnd: CGRect, capsule: CGRect, dock: CGRect, window: CGRect,
+    static func visibleFrame(_ frame: CGRect, window: CGRect, clipping: [CGRect]) -> CGRect? {
+        let visible = clipping.reduce(frame.intersection(window)) { $0.intersection($1) }
+        return visible.isEmpty ? nil : visible
+    }
+
+    static func frame(railEnd: CGRect, capsule: CGRect, hitAreas: [CGRect], docks: [CGRect], window: CGRect,
                       reserved: [CGRect], wasVisible: Bool) -> CGRect? {
-        guard capsule.contains(railEnd) else { return nil }
-        // Anchor to Share, the last control. Include the surrounding glass in its clearance.
         let candidate = CGRect(x: railEnd.midX - side / 2, y: capsule.maxY + gap, width: side, height: side)
         let requiredGap = gap + (wasVisible ? 0 : showBuffer)
-        guard dock.minY - candidate.maxY >= requiredGap,
-              window.contains(candidate), !candidate.intersects(capsule), !candidate.intersects(dock),
+        guard window.contains(candidate), !hitAreas.contains(where: candidate.intersects),
               !reserved.contains(where: candidate.intersects) else { return nil }
+        for dock in docks where dock.maxX > candidate.minX && dock.minX < candidate.maxX {
+            guard !candidate.intersects(dock) else { return nil }
+            if dock.minY >= candidate.maxY, dock.minY - candidate.maxY < requiredGap { return nil }
+        }
         return candidate
     }
 }
@@ -723,28 +736,32 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         private func measure() -> Placement? {
             guard #available(iOS 27.1, *), let window, !bounds.isEmpty, let anchors else { return nil }
             let measure = { (marker: DYAIBubbleAnchor.Marker) in self.visibleFrame(of: marker, in: window) }
-            guard let pair = anchors.railEnd.matchingRail(with: anchors.capsule, visibleFrame: measure),
-                  let dockFrame = anchors.dock.visible(using: measure).first?.frame else { return nil }
+            guard let rail = anchors.railControls.matchingRail(with: anchors.capsule, workID: \.workID, visibleFrame: measure) else { return nil }
+            let dockFrames = anchors.dock.visible(using: measure).map(\.frame)
             let reserved = window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion)
-            guard let frame = DYAIBubbleFit.frame(railEnd: pair.railEndFrame, capsule: pair.capsuleFrame, dock: dockFrame,
+            guard let frame = DYAIBubbleFit.frame(railEnd: rail.lastFrame, capsule: rail.capsuleFrame,
+                                                 hitAreas: rail.hitAreas, docks: dockFrames,
                                                  window: window.bounds, reserved: reserved.filter(\.isActive).map(\.frame),
                                                  wasVisible: placement != nil) else { return nil }
             let localFrame = convert(frame, from: window)
             guard bounds.contains(localFrame) else { return nil }
-            return Placement(frame: localFrame, boost: pair.railEnd.boost)
+            return Placement(frame: localFrame, boost: rail.last.boost)
         }
 
         private func visibleFrame(of view: UIView, in window: UIWindow) -> CGRect? {
             guard view.window === window,
-                  !sequence(first: view, next: \.superview).contains(where: { $0.isHidden || $0.alpha < 0.01 }) else { return nil }
-            let frame: CGRect
-            if let presentation = view.layer.presentation(), let windowLayer = window.layer.presentation() {
-                frame = presentation.convert(presentation.bounds, to: windowLayer)
-            } else {
-                frame = view.convert(view.bounds, to: window)
+                  !sequence(first: view, next: \.superview).contains(where: {
+                      $0.isHidden || ($0.layer.presentation()?.opacity ?? Float($0.alpha)) < 0.01
+                  }) else { return nil }
+            func windowFrame(_ view: UIView) -> CGRect {
+                if let presentation = view.layer.presentation(), let windowLayer = window.layer.presentation() {
+                    return presentation.convert(presentation.bounds, to: windowLayer)
+                }
+                return view.convert(view.bounds, to: window)
             }
-            let visible = frame.intersection(window.bounds)
-            return visible.isEmpty ? nil : visible
+            let clipping = sequence(first: view, next: \.superview).dropFirst()
+                .filter(\.clipsToBounds).map(windowFrame)
+            return DYAIBubbleFit.visibleFrame(windowFrame(view), window: window.bounds, clipping: clipping)
         }
     }
 }
@@ -874,11 +891,11 @@ struct DYClassicBottomBarHost<More: View>: View {
                                onImmersive: onImmersive, more: more)
                 .padding(.leading, g.safeAreaInsets.leading)
                 .frame(width: g.size.width + g.safeAreaInsets.leading + g.safeAreaInsets.trailing)
+                .measureAIBubbleAnchor(bubbleAnchors, role: \.dock)
                 .offset(x: -g.safeAreaInsets.leading)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .frame(height: DYClassicBottomBarHeight)
-        .measureAIBubbleAnchor(bubbleAnchors, role: \.dock)
         .padding(.bottom, 4)
         .ignoresSafeArea(.container, edges: .bottom)
     }

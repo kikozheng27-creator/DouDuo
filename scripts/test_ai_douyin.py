@@ -461,8 +461,8 @@ def verify_integration():
     assert "static let shared = DYAIStore()" in state and "var tab = DYAssistantTab.comments" in state
     assert "fileprivate let id = UUID()" in state and "conversation.rank += 1" in state
     assert "turns.count > 12" in state and "recentIDs.count > 24" in state
-    clear = accounts.split("static func clearDouyinSession() async", 1)[1]
-    assert clear.index(".dySessionWillChange") < clear.index("await store.httpCookieStore.deleteCookie")
+    clear = accounts.split("static func clearDouyinSession() async", 1)[1].split("static func clearAccountCaches()", 1)[0]
+    assert clear.index(".dySessionWillChange") < clear.index("DYCookieJar.dropNativeSession") < clear.index("await store.httpCookieStore.deleteCookie")
     assert ".dyAccountSessionDidChange" in accounts and ".dySessionLost" in state
     assert 'conversations.removeAll()' in state and 'conversation.draft = ""' in state
     for job in ("suggestionsJob", "answerJob"):
@@ -548,7 +548,13 @@ def verify_classic_controls():
     assert "DYClassicBottomBarHost(tab: mainTab" in classic
     bottom_bar = dock.split("struct DYClassicBottomBarHost", 1)[1]
     assert r".measureAIBubbleAnchor(bubbleAnchors, role: \.dock)" in bottom_bar
+    assert bottom_bar.index(".frame(width: g.size.width") < bottom_bar.index(".measureAIBubbleAnchor") < bottom_bar.index(".offset(x:")
     assert "onDockResolved" not in classic and "onDockResolved" not in dock
+    system_bar = dock.split("struct DYSystemTabBar:", 1)[1].split("final class DYClassicBarState", 1)[0]
+    assert ".toolbarVisibility(.hidden, for: .tabBar)" in system_bar
+    assert ".toolbarVerticalBehavior(.disabled)" in system_bar
+    assert ".modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))" in classic
+    assert "DYNativeVideoActions(" not in classic
     standalone = (APP / "DouyinDuoLayout.swift").read_text(encoding="utf-8")
     assert all(name not in standalone for name in ("DYAIBubbleOverlay", "bubbleAnchors:", "measureAIBubbleAnchor"))
     assert feed.count("bubbleAnchors: currentBubbleAnchors") == 1 and "bubbleAnchors: currentBubbleAnchors" in classic
@@ -567,10 +573,15 @@ def verify_classic_controls():
     assert re.search(r"let rail = actionCapsule\(fg, anchors: systemBars && isCurrent \? bubbleAnchors : nil\)"
                      r"\s*\.modifier\(DYRailReservedNudge\(\)\)", classic_page)
     capsule = classic_page.split("private func actionCapsule(", 1)[1].split("private func toolbarActions", 1)[0]
-    assert r".measureAIBubbleAnchor(anchors, role: \.capsule)" in capsule
-    assert capsule.index(".ddMediaGlassCapsule()") < capsule.index(".measureAIBubbleAnchor")
+    assert r".measureAIBubbleAnchor(anchors, role: \.capsule, workID: item.id)" in capsule
+    assert capsule.index(".padding(.vertical, 8)") < capsule.index(".ddMediaGlassCapsule()")
+    assert capsule.index(".frame(width: DYRailCapsule.columnWidth)") < capsule.index(".measureAIBubbleAnchor") < capsule.index(".modifier(DYHoldBoostArea")
     actions = classic_page.split("private func actions(_ fg: Color, anchors:", 1)[1].split("private func guardedAuthor", 1)[0]
-    assert re.search(r'"douyin.share"\) \{ showShare = true \}\s*\.measureAIBubbleAnchor\(anchors, role: \\.railEnd', actions)
+    control_marker = r".measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)"
+    assert actions.count(control_marker) == 5
+    for control in ("authorButton", '"douyin.like"', '"douyin.comments"', '"douyin.collect"', '"douyin.share"'):
+        assert control_marker in actions.split(control, 1)[1].split("railItem(", 1)[0]
+    assert "douyin.immersive" not in actions
     native = dock.split("struct DYNativeVideoActions:", 1)[1].split("extension EnvironmentValues", 1)[0]
     assert "private var railHeight: CGFloat { 262 }" in native
     assert "private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }" in native
@@ -596,10 +607,16 @@ def verify_classic_controls():
     assert ".position(x: placement.frame.midX, y: placement.frame.midY)" in overlay
     assert ".onGeometryChange(for: CGRect.self)" in overlay and ".onHingeChange { _, _ in anchors.geometryChanged() }" in overlay
     probe = dock.split("private struct DYAIBubblePositionReader:", 1)[1].split("/// Keep the same avatar footprint", 1)[0]
-    assert "anchors.railEnd.matchingRail(with: anchors.capsule, visibleFrame: measure)" in probe
-    assert "anchors.dock.visible(using: measure).first?.frame" in probe
-    assert "self.visibleFrame(of: marker, in: window)" in probe
-    assert "DYAIBubbleFit.frame(railEnd: pair.railEndFrame, capsule: pair.capsuleFrame, dock: dockFrame," in probe
+    assert r"anchors.railControls.matchingRail(with: anchors.capsule, workID: \.workID, visibleFrame: measure)" in probe
+    assert r"let dockFrames = anchors.dock.visible(using: measure).map(\.frame)" in probe
+    assert "let dockFrame =" not in probe and "guard !dockFrames.isEmpty" not in probe
+    assert "self.visibleFrame(of: marker, in: window)" in probe and "guard view.window === window," in probe
+    assert "$0.isHidden || ($0.layer.presentation()?.opacity ?? Float($0.alpha)) < 0.01" in probe
+    assert ".dropFirst()" in probe and r".filter(\.clipsToBounds).map(windowFrame)" in probe
+    assert "presentation.convert(presentation.bounds, to: windowLayer)" in probe
+    assert "DYAIBubbleFit.frame(railEnd: rail.lastFrame, capsule: rail.capsuleFrame," in probe
+    assert "hitAreas: rail.hitAreas, docks: dockFrames," in probe
+    assert "Placement(frame: localFrame, boost: rail.last.boost)" in probe
     assert r"reserved: reserved.filter(\.isActive).map(\.frame)" in probe and "window.reservedRegions(kind: .division)" in probe
     assert "wasVisible: placement != nil" in probe
     assert "Timer" not in probe and "repeats: true" not in probe
@@ -616,6 +633,8 @@ def verify_classic_controls():
     assert all(value not in fit + probe for value in ("262", "90", "slotHeight", "dockClearance", "availableBelowControls"))
     marker = dock.split("struct DYAIBubbleAnchor:", 1)[1].split("private enum DYAIBubbleFit", 1)[0]
     assert "if window == nil { unregister() }" in marker
+    assert "override func layoutSubviews()" in marker and "guard frame != lastFrame" in marker
+    assert "anchors?.geometryChanged()" in marker.split("override func layoutSubviews()", 1)[1].split("func unregister()", 1)[0]
     register = marker.split("func register(needsResync:", 1)[1].split("func makeUIView", 1)[0]
     assert register.index("guard window != nil, let anchors, let role") < register.index("anchors[keyPath: role].insert(self)")
     assert "anchors[keyPath: role].remove(self)" in marker
@@ -629,63 +648,139 @@ def bubble_fit_test():
     fit = dock.split("private enum DYAIBubbleFit {", 1)[1].split("\n@available", 1)[0]
     candidates = dock.split("struct DYAIBubbleCandidates<", 1)[1].split("\nextension View", 1)[0]
     return "\nstruct DYAIBubbleCandidates<" + candidates + "\nprivate enum DYAIBubbleFit {" + fit + r'''
-let railEnd = CGRect(x: 240, y: 150, width: 44, height: 50)
+let lastControl = CGRect(x: 240, y: 150, width: 44, height: 50)
 let capsule = CGRect(x: 240, y: 20, width: 44, height: 188)
 let window = CGRect(x: 0, y: 0, width: 300, height: 400)
 let candidate = CGRect(x: 240, y: 212, width: 44, height: 44)
-func bubble(dock: CGFloat, visible: Bool = false, reserved: [CGRect] = [],
-            bounds: CGRect = window, lastControl: CGRect = railEnd) -> CGRect? {
-    DYAIBubbleFit.frame(railEnd: lastControl, capsule: capsule,
-                       dock: CGRect(x: 0, y: dock, width: 300, height: 50),
+func bottomBar(at y: CGFloat) -> CGRect { CGRect(x: 0, y: y, width: 300, height: 50) }
+func bubble(docks: [CGRect] = [], controls: [CGRect] = [lastControl], visible: Bool = false,
+            reserved: [CGRect] = [], bounds: CGRect = window, last: CGRect = lastControl,
+            railCapsule: CGRect = capsule) -> CGRect? {
+    DYAIBubbleFit.frame(railEnd: last, capsule: railCapsule, hitAreas: controls + [railCapsule], docks: docks,
                        window: bounds, reserved: reserved, wasVisible: visible)
 }
-precondition(bubble(dock: 330) == candidate)
-// The glass capsule extends below the button content. Keep the gap even if the button is short and wide.
-let shorterControl = CGRect(x: 240, y: 174, width: 44, height: 26)
-precondition(bubble(dock: 330, lastControl: shorterControl) == candidate)
-precondition(candidate.minY - capsule.maxY == 4)
-precondition(bubble(dock: 268) == candidate)
-precondition(bubble(dock: 267) == nil)
-precondition(bubble(dock: 260, visible: true) == candidate)
-precondition(bubble(dock: 259, visible: true) == nil)
-precondition(bubble(dock: 255) == nil)
-precondition(bubble(dock: 330, lastControl: railEnd.offsetBy(dx: 1, dy: 0)) == nil)
-precondition(bubble(dock: 330, reserved: [CGRect(x: 0, y: 235, width: 300, height: 0)]) == nil)
-precondition(bubble(dock: 330, bounds: CGRect(x: 0, y: 0, width: 270, height: 400)) == nil)
-print("PASS measured AI bubble fit: last rail control, capsule, bottom bar, hinge, window and hysteresis")
+
+precondition(bubble() == candidate)
+precondition(bubble(docks: [bottomBar(at: 330)]) == candidate)
+let oldPlacement = CGRect(x: 240, y: 204, width: 44, height: 44)
+precondition(capsule.maxY == 208 && oldPlacement.intersects(capsule))
+precondition(candidate.minY - capsule.maxY == 4 && !candidate.intersects(capsule))
+let shorter = CGRect(x: 240, y: 150, width: 44, height: 26)
+precondition(bubble(controls: [shorter], last: shorter) == candidate)
+precondition(bubble(docks: [bottomBar(at: 268)]) == candidate)
+precondition(bubble(docks: [bottomBar(at: 267)]) == nil)
+precondition(bubble(docks: [bottomBar(at: 260)], visible: true) == candidate)
+precondition(bubble(docks: [bottomBar(at: 259)], visible: true) == nil)
+precondition(bubble(docks: [bottomBar(at: 255)]) == nil)
+precondition(bubble(docks: [bottomBar(at: 330), bottomBar(at: 255)]) == nil)
+precondition(bubble(docks: [bottomBar(at: 8)]) == candidate)
+precondition(bubble(docks: [CGRect(x: 0, y: 190, width: 300, height: 40)]) == nil)
+precondition(bubble(docks: [CGRect(x: 0, y: 225, width: 235, height: 50)]) == candidate)
+precondition(bubble(docks: [CGRect(x: 0, y: 225, width: 245, height: 50)]) == nil)
+precondition(bubble(docks: [CGRect(x: 280, y: 225, width: 100, height: 50)]) == nil)
+precondition(bubble(controls: [lastControl, CGRect(x: 275, y: 220, width: 40, height: 30)]) == nil)
+precondition(bubble(reserved: [CGRect(x: 0, y: 235, width: 300, height: 0)]) == nil)
+precondition(bubble(bounds: CGRect(x: 0, y: 0, width: 270, height: 400)) == nil)
+precondition(bubble(bounds: CGRect(x: 0, y: 0, width: 300, height: 240)) == nil)
+
+// Classic Home uses the measured inline rail when the system vertical tab bar is disabled.
+let duoWindow = CGRect(x: 0, y: 0, width: 466, height: 678)
+let duoControl = CGRect(x: 395, y: 180, width: 46, height: 36)
+let duoCapsule = CGRect(x: 393, y: 40, width: 50, height: 184)
+let duoBubble = CGRect(x: 396, y: 228, width: 44, height: 44)
+let adjacentColumn = CGRect(x: 442, y: 0, width: 35, height: 678)
+let overlappingColumn = CGRect(x: 438, y: 0, width: 80, height: 678)
+let clippingPane = CGRect(x: 0, y: 0, width: 446, height: 210)
+precondition(DYAIBubbleFit.visibleFrame(adjacentColumn, window: duoWindow, clipping: [])
+    == CGRect(x: 442, y: 0, width: 24, height: 678))
+precondition(DYAIBubbleFit.visibleFrame(duoControl, window: duoWindow, clipping: [clippingPane])?.maxY == 210)
+precondition(DYAIBubbleFit.visibleFrame(duoControl, window: duoWindow, clipping: [clippingPane.offsetBy(dx: -100, dy: 0)]) == nil)
+precondition(bubble(docks: [adjacentColumn], controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == duoBubble)
+precondition(bubble(docks: [overlappingColumn], controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == nil)
+precondition(bubble(docks: [CGRect(x: 0, y: 0, width: 466, height: 300)],
+                    controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == nil)
+let shortColumn = CGRect(x: 438, y: 0, width: 70, height: 223)
+precondition(bubble(docks: [shortColumn], controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == duoBubble)
+precondition(bubble(docks: [shortColumn.insetBy(dx: 0, dy: -10)], controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == nil)
+let partialBottom = CGRect(x: 438, y: 283, width: 70, height: 50)
+precondition(bubble(docks: [partialBottom], controls: [duoControl], bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == nil)
+precondition(bubble(docks: [partialBottom], controls: [duoControl], visible: true, bounds: duoWindow, last: duoControl, railCapsule: duoCapsule) == duoBubble)
+print("PASS measured AI bubble fit: capsule hit spacing, optional dock, partial overlap, vertical column, clipping, hinge and hysteresis")
 
 final class Marker {
+    let workID: String?
     let frame: CGRect
+    let window: Int
     var visible = true
-    init(_ frame: CGRect) { self.frame = frame }
+    init(_ id: String, _ frame: CGRect, window: Int = 1) {
+        workID = id; self.frame = frame; self.window = window
+    }
 }
 
-var railEnds = DYAIBubbleCandidates<Marker>()
+var controls = DYAIBubbleCandidates<Marker>()
 var capsules = DYAIBubbleCandidates<Marker>()
-let previous = Marker(railEnd)
-let current = Marker(railEnd.offsetBy(dx: -60, dy: 0))
-let previousCapsule = Marker(capsule)
-let currentCapsule = Marker(capsule.offsetBy(dx: -60, dy: 0))
-let measure: (Marker) -> CGRect? = { $0.visible ? $0.frame : nil }
-precondition(railEnds.insert(previous) && railEnds.insert(current) && !railEnds.insert(current))
+let previous = Marker("old", lastControl.offsetBy(dx: -60, dy: 0))
+let current = Marker("new", lastControl)
+let earlier = Marker("new", lastControl.offsetBy(dx: 0, dy: -60))
+let previousCapsule = Marker("old", capsule.offsetBy(dx: -60, dy: 0))
+let currentCapsule = Marker("new", capsule)
+let wrongWork = Marker("old", lastControl.offsetBy(dx: 0, dy: 1))
+let foreignControl = Marker("new", lastControl.offsetBy(dx: 0, dy: 2), window: 2)
+let foreignCapsule = Marker("new", capsule, window: 2)
+let hiddenCapsule = Marker("new", capsule)
+hiddenCapsule.visible = false
+let wrongGeometry = Marker("new", lastControl.offsetBy(dx: 1, dy: 1))
+let measure: (Marker) -> CGRect? = { $0.visible && $0.window == 1 ? $0.frame : nil }
+func selectRail() -> (last: Marker, lastFrame: CGRect, capsuleFrame: CGRect, hitAreas: [CGRect])? {
+    controls.matchingRail(with: capsules, workID: \.workID, visibleFrame: measure)
+}
+precondition(controls.insert(previous) && controls.insert(current) && !controls.insert(current))
+precondition(controls.insert(earlier) && controls.insert(wrongWork) && controls.insert(foreignControl))
+precondition(controls.insert(wrongGeometry))
 precondition(capsules.insert(previousCapsule) && capsules.insert(currentCapsule))
-precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === current)
+precondition(capsules.insert(foreignCapsule) && capsules.insert(hiddenCapsule))
+precondition(selectRail()?.last === current)
+precondition(!selectRail()!.hitAreas.contains(foreignControl.frame))
+precondition(selectRail()?.capsuleFrame == capsule && selectRail()!.hitAreas.contains(capsule))
+current.visible = false
+precondition(selectRail()?.last === earlier)
+precondition(selectRail()?.lastFrame == earlier.frame)
+earlier.visible = false
+previousCapsule.visible = false
+precondition(capsules.visible(using: measure).first?.marker === currentCapsule)
+precondition(selectRail() == nil)
+precondition(controls.remove(current) && controls.remove(earlier))
+precondition(selectRail() == nil)
+current.visible = true
+earlier.visible = true
+previousCapsule.visible = true
+precondition(controls.insert(current) && controls.insert(earlier))
 currentCapsule.visible = false
-precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === previous)
+precondition(selectRail()?.last === previous)
 currentCapsule.visible = true
-precondition(railEnds.remove(current) && !railEnds.remove(current))
-precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure)?.railEnd === previous)
-previous.visible = false
-precondition(railEnds.matchingRail(with: capsules, visibleFrame: measure) == nil)
+precondition(capsules.remove(currentCapsule) && !capsules.remove(currentCapsule))
+precondition(selectRail()?.last === previous)
 weak var released: Marker?
 do {
-    let transient = Marker(railEnd)
+    let transient = Marker("new", capsule)
     released = transient
-    precondition(railEnds.insert(transient))
+    precondition(capsules.insert(transient))
+    precondition(selectRail()?.last === current)
 }
-precondition(released == nil)
-precondition(railEnds.visible(using: measure).isEmpty)
-print("PASS weak visible rail candidates, capsule pairing and fallback")
+precondition(released == nil && selectRail()?.last === previous)
+precondition(capsules.remove(previousCapsule))
+precondition(selectRail() == nil)
+var docks = DYAIBubbleCandidates<Marker>()
+let foreignDock = Marker("dock", bottomBar(at: 230), window: 2)
+let hiddenDock = Marker("dock", bottomBar(at: 230))
+hiddenDock.visible = false
+let visibleDock = Marker("dock", bottomBar(at: 330))
+precondition(docks.insert(foreignDock) && docks.insert(hiddenDock) && docks.insert(visibleDock))
+precondition(docks.visible(using: measure).map(\.frame) == [visibleDock.frame])
+precondition(docks.remove(visibleDock))
+precondition(bubble(docks: docks.visible(using: measure).map(\.frame)) == candidate)
+print("PASS weak rail candidates: last visible control, work and window identity, hidden/unregistered controls and fallback")
+
 '''
 
 

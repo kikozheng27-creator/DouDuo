@@ -2016,7 +2016,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     var shortHostSelected: Bool { tab == .recommend }
     var shortPresenterBusy: Bool { web != nil || overlayOpen || showSettings || showAppLogin || showMessages }
-    var shortCleanScreen: Bool { cleanScreen }
+    var shortCleanScreen: Bool { DYImmersiveState.shared.on }
     var shortCommentsOpen: Bool { commentsOpen }
     var shortVideoInteractive: Bool { !shortCommentsOpen && !shortCleanScreen && !showSearch }
 
@@ -5279,8 +5279,8 @@ struct DYClassicVideoPage: View {
             .padding(.vertical, 8)
             .frame(width: DYRailCapsule.width)
             .ddMediaGlassCapsule()
-            .measureAIBubbleAnchor(anchors, role: \.capsule)
             .frame(width: DYRailCapsule.columnWidth)
+            .measureAIBubbleAnchor(anchors, role: \.capsule, workID: item.id)
             .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
     }
 
@@ -5315,15 +5315,20 @@ struct DYClassicVideoPage: View {
     /// One set of actions for the current work. Home hosts it above the native
     /// tab selector; standalone work players retain their per-page controls.
     private func actions(_ fg: Color, anchors: DYAIBubbleAnchors? = nil) -> some View {
-        VStack(spacing: theme.media.actionItemSpacing) {
+        let railBoost = item.images.isEmpty ? boost : nil
+        return VStack(spacing: theme.media.actionItemSpacing) {
             authorButton
+                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
                      tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", onLike)
+                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem("ellipsis.bubble", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", onComments)
+                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                      tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)
+                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem("arrowshape.turn.up.right", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }
-                .measureAIBubbleAnchor(anchors, role: \.railEnd, boost: item.images.isEmpty ? boost : nil)
+                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
         }
         .foregroundStyle(fg)
         .accessibilityElement(children: .contain)

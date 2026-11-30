@@ -715,7 +715,10 @@ def verify_sources():
     assert "if model.mountsPiPLayer" in feed and "if !model.usesAVPlayerSurface" in feed
     assert "fillWidth = model.fillScreen && !landscapeFullscreen" in feed and "Color.ddBackground : Color.black" in feed
     assert "keyboardLocksPaging: Bool { landscapeFullscreen ||" in feed
-    assert ".onPreferenceChange(DYLiveSystemBarsKey.self) { landscapeControlsVisible = $0 }" in feed
+    assert ".onPreferenceChange(DYLandscapeSystemBarsKey.self) { landscapeBars = $0 }" in feed
+    bars = swift_block(feed, "private var landscapeControlsVisible")
+    assert "landscapeSession?.fullscreenOwner, owner == landscapeOwner" in bars
+    assert "return landscapeBars[owner]" in bars
     assert "active && model.entered && (!landscapeFullscreen || landscapeControlsVisible != true)" in feed
     assert "DDStatusBarPolicy.shared.liveRoom = hide" in feed
     paging = swift_block(feed, "private func pages(")

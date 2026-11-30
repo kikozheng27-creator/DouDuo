@@ -242,7 +242,12 @@ final class DYFeedLiveWarm {
 
     /// 离开直播：声音立刻拉到 0，真正停播往后挪这么久。（「立刻」现在是抬手那一刻，见 DYFeedLeaving）
     static let stopDelay: TimeInterval = 0.6
-    private static var pendingStops: [ObjectIdentifier: DispatchWorkItem] = [:]
+    private struct PendingStop {
+        let id: UUID
+        let work: DispatchWorkItem
+        let audioProtection: DDAudioSessionGuard.RetiredRelease?
+    }
+    private static var pendingStops: [ObjectIdentifier: PendingStop] = [:]
     private static var lingering: [VLCPlayerController] = []
 
     /// 预热接过来的那一路：先静音，0.6 秒后再停播回收
@@ -253,27 +258,35 @@ final class DYFeedLiveWarm {
     }
 
     /// 页面自己连的那一路：先静音，0.6 秒后再停播；停完再留 10 秒才放（同 dispose 的说明，防主线程析构卡死）
-    static func stopLater(_ c: VLCPlayerController) {
+    static func stopLater(_ c: VLCPlayerController, retiring: Bool = false) {
+        let key = ObjectIdentifier(c)
+        let previous = pendingStops.removeValue(forKey: key)
+        previous?.work.cancel()
+        let audioProtection = previous?.audioProtection
+            ?? (retiring && c.retiredAudioRelease == nil ? DDAudioSessionGuard.RetiredRelease() : nil)
         c.onError = nil
         if plain {
-            c.stop()
-            DDAudioSessionGate.noteVLCStopping()
-            lingering.append(c)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { lingering.removeAll { $0 === c } }
+            stop(c, audioProtection: audioProtection)
             return
         }
         silenceNow(c)
-        let key = ObjectIdentifier(c)
-        pendingStops[key]?.cancel()
+        let id = UUID()
         let work = DispatchWorkItem {
-            pendingStops[key] = nil
-            c.stop()
-            DDAudioSessionGate.noteVLCStopping()
-            lingering.append(c)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { lingering.removeAll { $0 === c } }
+            guard pendingStops[key]?.id == id else { return }
+            guard let pending = pendingStops.removeValue(forKey: key) else { return }
+            stop(c, audioProtection: pending.audioProtection)
         }
-        pendingStops[key] = work
+        pendingStops[key] = PendingStop(id: id, work: work, audioProtection: audioProtection)
         DispatchQueue.main.asyncAfter(deadline: .now() + stopDelay, execute: work)
+    }
+
+    private static func stop(_ c: VLCPlayerController, audioProtection: DDAudioSessionGuard.RetiredRelease?) {
+        if c.retiredAudioRelease == nil, let audioProtection { c.retiredAudioRelease = audioProtection }
+        c.retiredAudioRelease?.stopStarted()
+        c.stop()
+        DDAudioSessionGate.noteVLCStopping()
+        lingering.append(c)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { lingering.removeAll { $0 === c } }
     }
 
     /// 划走那一刻就没声：只把音量拉到 0 不够——VLC 已把后面一两秒按原音量排进输出（蓝牙还要再晚一截），
@@ -286,7 +299,7 @@ final class DYFeedLiveWarm {
 
     /// 0.6 秒内又划回这间直播：取消还没执行的停播（否则刚重新开播就被停掉）
     static func cancelPendingStop(_ c: VLCPlayerController) {
-        pendingStops.removeValue(forKey: ObjectIdentifier(c))?.cancel()
+        pendingStops.removeValue(forKey: ObjectIdentifier(c))?.work.cancel()
     }
 
     private static var window: UIWindow? {

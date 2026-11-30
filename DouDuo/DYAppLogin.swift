@@ -303,30 +303,28 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         super.init()
         web.navigationDelegate = self
         #if DEBUG
-        // 诊断（不拦截）：登录页发出的 passport 请求和抖音的回包写进日志（手机号掩码、验证码/票据不记）。
+        // 诊断（不拦截）：只记登录操作和 HTTP 状态。
         web.configuration.userContentController.addUserScript(WKUserScript(source: #"""
         (() => {
-          const hit = u => /passport\/web\/(send_code|sms_login|user\/login|validate_code)/.test(String(u));
-          const red = s => String(s || '').replace(/1[3-9]\d{9}/g, '<phone>').replace(/("(ticket|verify_ticket|mobile|code)":")[^"]+/g, '$1<r>').slice(0, 260);
+          const operation = u => /passport\/web\/(send_code|sms_login|user\/login|validate_code)/.exec(String(u))?.[1];
           const push = m => { window.__ddNet = (window.__ddNet || []).concat([m]).slice(-20); };
           const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
           XMLHttpRequest.prototype.open = function (m, u) { this.__du = String(u); return oo.apply(this, arguments); };
           XMLHttpRequest.prototype.send = function () {
-            if (hit(this.__du)) {
-              const path = this.__du.split('?')[0].replace(/^https?:\/\/[^/]+/, '');
-              push('req ' + path);
-              this.addEventListener('loadend', () => push('resp ' + path + ' http=' + this.status + ' ' + red(this.responseText)));
+            const kind = operation(this.__du);
+            if (kind) {
+              push('req ' + kind);
+              this.addEventListener('loadend', () => push('resp ' + kind + ' http=' + this.status));
             }
             return os.apply(this, arguments);
           };
           const of = window.fetch;
           window.fetch = function (u) {
-            const url = String(u && u.url || u);
-            if (!hit(url)) return of.apply(this, arguments);
-            const path = url.split('?')[0].replace(/^https?:\/\/[^/]+/, '');
-            push('req(fetch) ' + path);
-            return of.apply(this, arguments).then(r => { r.clone().text().then(t => push('resp ' + path + ' http=' + r.status + ' ' + red(t))); return r; },
-                                                   e => { push('err ' + path + ' ' + e); throw e; });
+            const kind = operation(u && u.url || u);
+            if (!kind) return of.apply(this, arguments);
+            push('req(fetch) ' + kind);
+            return of.apply(this, arguments).then(r => { push('resp ' + kind + ' http=' + r.status); return r; },
+                                                   e => { push('err ' + kind); throw e; });
           };
         })();
         """#, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -334,17 +332,16 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         if ProcessInfo.processInfo.environment["DOUDUO_LOGIN_DRYRUN"] == "1" {
             web.configuration.userContentController.addUserScript(WKUserScript(source: #"""
             (() => {
-              const block = u => /passport\/web\/(send_code|sms_login|user\/login)/.test(String(u));
-              const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send, oh = XMLHttpRequest.prototype.setRequestHeader;
-              XMLHttpRequest.prototype.open = function (m, u) { this.__u = String(u); this.__h = {}; return oo.apply(this, arguments); };
-              XMLHttpRequest.prototype.setRequestHeader = function (k, v) { (this.__h = this.__h || {})[k] = v; return oh.apply(this, arguments); };
-              XMLHttpRequest.prototype.send = function (reqBody) {
-                if (block(this.__u)) {
-                  window.__ddDry = (window.__ddDry || []).concat(this.__u.split('?')[0]);
-                  // 抓包：整条请求（URL 全参数 + 头 + 表单）交给原生写日志，用来对齐原生手机号登录的字段
-                  window.__ddCap = (window.__ddCap || []).concat([JSON.stringify({url: this.__u, headers: this.__h || {}, body: String(reqBody || ''), cookie: document.cookie})]);
+              const operation = u => /passport\/web\/(send_code|sms_login|user\/login)/.exec(String(u))?.[1];
+              const record = () => { window.__ddDryCount = (window.__ddDryCount || 0) + 1; };
+              const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
+              XMLHttpRequest.prototype.open = function (m, u) { this.__du = String(u); return oo.apply(this, arguments); };
+              XMLHttpRequest.prototype.send = function () {
+                const kind = operation(this.__du);
+                if (kind) {
+                  record();
                   // 登录请求：照真机那样网页跳走（/jingxuan），但没有 sessionid —— 验证 App 跳走后还能给反馈
-                  if (!/send_code/.test(this.__u)) { setTimeout(() => { location.href = 'https://www.douyin.com/jingxuan'; }, 2600); return; }
+                  if (kind !== 'send_code') { setTimeout(() => { location.href = 'https://www.douyin.com/jingxuan'; }, 2600); return; }
                   // 假装抖音回了「已发送」：让网页照真实流程往下走（倒计时 / 登录后续），但请求没出本机
                   const x = this, body = JSON.stringify({message: 'success', data: {}, error_code: 0});
                   Object.defineProperty(x, 'readyState', {value: 4}); Object.defineProperty(x, 'status', {value: 200});
@@ -355,17 +352,16 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
                 return os.apply(this, arguments);
               };
               const of = window.fetch;
-              window.fetch = function (u, init) {
-                if (block(u && u.url || u)) {
-                  window.__ddDry = (window.__ddDry || []).concat(String(u && u.url || u).replace(/\?.*/, ''));
-                  window.__ddCap = (window.__ddCap || []).concat([JSON.stringify({url: String(u && u.url || u), headers: (init && init.headers) || {}, body: String((init && init.body) || ''), cookie: document.cookie, via: 'fetch'})]);
+              window.fetch = function (u) {
+                const kind = operation(u && u.url || u);
+                if (kind) {
+                  record();
                   return new Promise(() => {});
                 }
                 return of.apply(this, arguments);
               };
             })();
             """#, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            web.configuration.userContentController.add(DYLoginCapture(), name: "ddLoginCap")
         }
         #endif
         Task { @MainActor in
@@ -379,7 +375,9 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
             #endif
             let v = await DYLoginState.sessionValue()
             self.baseline = .some(v)
-            DYLiveModel.log("DDAPPLOGIN baseline sessionid=\(v == nil ? "none" : "old")")
+            #if DEBUG
+            DYLiveModel.log("DDAPPLOGIN baseline hasSession=\(v != nil)")
+            #endif
         }
         web.load(URLRequest(url: Self.url))
         poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -391,7 +389,9 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         ready = webView.url?.path.hasPrefix("/login_page") == true
-        DYLiveModel.log("DDAPPLOGIN page \(webView.url?.path ?? "-") ready=\(ready)")
+        #if DEBUG
+        DYLiveModel.log("DDAPPLOGIN page ready=\(ready)")
+        #endif
         if ready { let p = pending; pending = []; p.forEach { run($0) } }
         // 网页登录成功会跳回 service（/jingxuan 等）：以前这里 ready=false 后轮询就停了，成功没人发现
         else { Task { await confirmLogin() } }
@@ -443,6 +443,19 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         // 不管网页在哪一页，出现了新的 sessionid 就是登录成功
         Task { if await self.hasNewSession() { await self.confirmLogin() } }
         guard ready else { return }
+        #if DEBUG
+        let diagnostics = #"""
+        const diagnostics = {
+          dryCount: window.__ddDryCount || 0, net: (window.__ddNet || []).splice(0),
+          toastCount: leaf.filter(t => /验证码|频繁|失败|错误|稍后|风险|异常|安全/.test(t)).length,
+          leafCount: leaf.length, frameCount: frames,
+          mediaCount: [...document.querySelectorAll('img,canvas,iframe')]
+            .filter(e => { const r = e.getBoundingClientRect(); return r.width > 100 && r.height > 100; }).length
+        };
+        """#
+        #else
+        let diagnostics = "const diagnostics = {};"
+        #endif
         web.callAsyncJavaScript(Self.base + #"""
         const qrs = [...document.querySelectorAll('img')].filter(i => String(i.src).startsWith('data:image/png') && i.naturalWidth >= 100);
         const qrImg = qrs.filter(vis).pop() || qrs[0];
@@ -453,14 +466,11 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         const frames = [...document.querySelectorAll('iframe')].filter(f => { const r = f.getBoundingClientRect(); return r.width > 200 && r.height > 150; }).length;
         const scanAsk = leaf.find(t => /扫码验证|扫码确认|请使用抖音.*扫|抖音App扫码|扫一扫验证/.test(t)) || null;
         const verify = !scanAsk && (frames > 0 || leaf.some(t => /安全验证|身份验证|拖动|滑块|请完成验证/.test(t)));
+        \#(diagnostics)
         return JSON.stringify({
           path: location.pathname,
           qr: qrImg ? qrImg.src : null, cd: cd ? Number(cd) : 0, tip: tip || null, qrTip: qrTip || null, verify,
-          dry: window.__ddDry || [], scanAsk, cap: (window.__ddCap || []).splice(0), net: (window.__ddNet || []).splice(0),
-          toast: leaf.filter(t => /验证码|频繁|失败|错误|稍后|风险|异常|上限|安全/.test(t)).slice(0, 4).join('|'),
-          seen: leaf.slice(0, 60).join('|'),
-          boxes: [...document.querySelectorAll('img,canvas,iframe')].filter(e => { const r = e.getBoundingClientRect(); return r.width > 100 && r.height > 100; })
-                   .map(e => e.tagName + ':' + Math.round(e.getBoundingClientRect().width) + 'x' + Math.round(e.getBoundingClientRect().height) + ':' + String(e.src || '').slice(0, 40)).join(',')
+          scanAsk, ...diagnostics
         });
         """#, arguments: [:], in: nil, in: .page) { [weak self] r in
             guard let self, case .success(let v) = r, let s = v as? String,
@@ -478,29 +488,46 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
             return
         }
         #if DEBUG
-        if let dry = j["dry"] as? [String], dry.count != lastDry { lastDry = dry.count; DYLiveModel.log("DDAPPLOGIN dry " + dry.joined(separator: ",")) }
-        for n in (j["net"] as? [Any]) ?? [] { DYLiveModel.log("DDAPPLOGIN net \(n)") }
-        if let t = j["toast"] as? String, !t.isEmpty, t != lastToast { lastToast = t; DYLiveModel.log("DDAPPLOGIN text \(t)") }
-        if let caps = j["cap"] as? [Any], !caps.isEmpty {
-            for c in caps { DYLoginCapture.write((c as? String) ?? String(describing: c)) }
+        if let dryCount = j["dryCount"] as? Int, dryCount != lastDryCount {
+            lastDryCount = dryCount
+            DYLiveModel.log("DDAPPLOGIN dry count=\(dryCount)")
+        }
+        for event in (j["net"] as? [String]) ?? [] {
+            if event.range(of: #"^(?:req(?:\(fetch\))? |resp |err )(?:send_code|sms_login|user/login|validate_code)(?: http=\d{1,3})?$"#, options: .regularExpression) != nil {
+                DYLiveModel.log("DDAPPLOGIN net \(event)")
+            }
+        }
+        if loginClickedAt != nil {
+            let leaves = j["leafCount"] as? Int ?? 0
+            let frames = j["frameCount"] as? Int ?? 0
+            let media = j["mediaCount"] as? Int ?? 0
+            let prompts = j["toastCount"] as? Int ?? 0
+            let counts = [leaves, frames, media, prompts]
+            if counts != lastPageCounts {
+                lastPageCounts = counts
+                DYLiveModel.log("DDAPPLOGIN after-login leaves=\(leaves) frames=\(frames) media=\(media) prompts=\(prompts)")
+            }
         }
         #endif
-        if loginClickedAt != nil, let seen = j["seen"] as? String {
-            let snap = seen + " ## " + (j["boxes"] as? String ?? "")
-            if snap != lastSeen { lastSeen = snap; DYLiveModel.log("DDAPPLOGIN after-login path=\(path) " + String(snap.prefix(900))) }
-        }
         countdown = j["cd"] as? Int ?? 0
         if let t = j["tip"] as? String, t != message {
             Task {
                 if await self.hasNewSession() { await self.confirmLogin() }
-                else { self.message = t; self.busy = false; DYLiveModel.log("DDAPPLOGIN tip " + t) }
+                else {
+                    self.message = t; self.busy = false
+                    #if DEBUG
+                    DYLiveModel.log("DDAPPLOGIN tip length=\(t.count)")
+                    #endif
+                }
             }
         }
         qrStatus = j["qrTip"] as? String
         if let t = j["scanAsk"] as? String, loginClickedAt != nil, !askScan {
             askScan = true; busy = false
             qrStatus = t
-            DYLiveModel.log("DDAPPLOGIN scan-ask " + t)
+            #if DEBUG
+            DYLiveModel.log("DDAPPLOGIN scan-ask present=true")
+            #endif
         }
         if (j["verify"] as? Bool) == true, !needsWeb { needsWeb = true; busy = false }
         if let src = j["qr"] as? String, src != lastQR,
@@ -511,9 +538,10 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         }
     }
     private var lastQR: String?
-    private var lastDry = 0
-    private var lastToast = ""
-    private var lastSeen = ""
+    #if DEBUG
+    private var lastDryCount = 0
+    private var lastPageCounts: [Int] = []
+    #endif
 
     /// cookie 里真有 sessionid 才算登录成功（网页跳转不一定代表登录了）
     /// 轮询和网页跳转会同时触发确认：同一时间只跑一份（以前两份并发，日志里确认/保存各记两遍）
@@ -528,13 +556,17 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
             for _ in 0..<3 where !ok { try? await Task.sleep(for: .seconds(1)); ok = await hasNewSession() }
         }
         guard !loggedIn else { return }
-        DYLiveModel.log("DDAPPLOGIN confirm newSession=\(ok) path=\(web.url?.path ?? "-")")
+        #if DEBUG
+        DYLiveModel.log("DDAPPLOGIN confirm newSession=\(ok)")
+        #endif
         if ok {
             poll?.invalidate()
             // 别马上关：登录成功后网页会弹「是否保存登录信息？（5）」，等脚本点完「保存」再关（最多 7 秒）
             message = nil; busy = true; savingTrust = true
             let clicked = await DYTrustLogin.waitClicked(in: web, seconds: 7)
-            DYLiveModel.log("DDTRUST login-page clicked=\(clicked) path=\(web.url?.path ?? "-")")
+            #if DEBUG
+            DYLiveModel.log("DDTRUST login-page clicked=\(clicked)")
+            #endif
             savingTrust = false; busy = false; loggedIn = true
             // 网页登录成功：之前原生扫码留下的会话必须作废，后续请求才会按这次网页登录的 cookie / 签名走。
             // ⚠️ 原生扫码成功也会把 cookie 灌进网页（pushToWebKit），这里的隐藏登录页随即看到「新 sessionid」——
@@ -562,8 +594,10 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
     private func run(_ js: String, tag: String = "") {
         guard ready else { pending.append(js); return }
         web.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { r in
-            if case .success(let v) = r { DYLiveModel.log("DDAPPLOGIN \(tag) -> \(String(describing: v ?? "nil"))") }
-            if case .failure(let e) = r { DYLiveModel.log("DDAPPLOGIN \(tag) err \(e.localizedDescription)") }
+            #if DEBUG
+            if case .success(let value) = r { DYLiveModel.log("DDAPPLOGIN \(tag) resultLength=\((value as? String)?.count ?? 0)") }
+            if case .failure = r { DYLiveModel.log("DDAPPLOGIN \(tag) failed=true") }
+            #endif
         }
     }
 
@@ -586,23 +620,6 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
         """
     }
 }
-
-#if DEBUG
-/// DOUDUO_LOGIN_DRYRUN 抓包：网页登录组件发出的 send_code / sms_login 请求原样写 Documents/ddlogincap.txt
-/// （只在本机、只在 DEBUG；手机号按掩码写，验证码字段本来就是网页 XOR 过的，再按长度截短）
-final class DYLoginCapture: NSObject, WKScriptMessageHandler {
-    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        if let s = m.body as? String { Self.write(s) }
-    }
-    static func write(_ s: String) {
-        let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ddlogincap.txt")
-        let line = "\(Date()) \(s)\n"
-        if let h = try? FileHandle(forWritingTo: u) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
-        else { try? Data(line.utf8).write(to: u) }
-        DYLiveModel.log("DDAPPLOGIN cap len=\(s.count)")
-    }
-}
-#endif
 
 /// 把登录页的 WKWebView 放进界面（隐身时也得在窗口里，网页计时器和渲染才正常跑）
 private struct DYLoginWebHost: UIViewRepresentable {

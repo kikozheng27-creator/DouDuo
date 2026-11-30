@@ -55,6 +55,42 @@ enum DDAudioSessionGuard {
         retiredReleases -= 1
     }
 
+    /// Both limits run independently of the main queue and the VLC release worker.
+    final class RetiredRelease: @unchecked Sendable {
+        private final class Hold {
+            init() { DDAudioSessionGuard.beginRetiredRelease() }
+            deinit { DDAudioSessionGuard.endRetiredRelease() }
+        }
+
+        private static let expiryQueue = DispatchQueue(label: "douduo.audio.retired-release")
+        private let lock = NSLock()
+        private var hold: Hold? = Hold()
+        private var stopHasRun = false
+
+        func stopStarted() {
+            let firstStop = lock.withLock {
+                guard !stopHasRun else { return false }
+                stopHasRun = true
+                return true
+            }
+            guard firstStop else { return }
+            // A retained controller may never hand its player to the release worker.
+            Self.expiryQueue.asyncAfter(deadline: .now() + 60) { [weak self] in
+                self?.finish()
+            }
+        }
+
+        func releaseStarted() {
+            Self.expiryQueue.asyncAfter(deadline: .now() + 10) { [weak self] in
+                self?.finish()
+            }
+        }
+
+        func finish() {
+            lock.withLock { hold = nil }
+        }
+    }
+
     /// App 的显式关闭一律放行。第三方仅可在后台、后台播放关闭且没有旧实例释放时关闭会话。
     static func permitsDeactivate() -> Bool {
         lock.lock()

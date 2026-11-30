@@ -122,6 +122,7 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
     private var replacement: VLCReplacement?
     private var stopInFlight = false
     private var releasesInFlight = 0
+    var retiredAudioRelease: DDAudioSessionGuard.RetiredRelease?
     var stallSwitching: Bool { replacement != nil || stopInFlight }
     private static var nextLoadID = 0
     private(set) var loadID = 0
@@ -155,8 +156,11 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         guard release.player != nil else { return }
         release.detach()
         let done = VLCReleaseFlag()
+        let audioProtection = retiredAudioRelease
         VLCPlayerCensus.releaseStarted()
         DispatchQueue.global(qos: .utility).async {
+            audioProtection?.releaseStarted()
+            defer { audioProtection?.finish() }
             release.player = nil   // 析构（含可能卡住的线程 join）在这里发生，卡住也只占一个后台线程
             done.set()
             VLCPlayerCensus.releaseFinished()

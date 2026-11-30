@@ -237,7 +237,7 @@ final class DouyinWebModel: NSObject, ObservableObject, WKNavigationDelegate, WK
             clickedLogin = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 webView.evaluateJavaScript("(()=>{const b=[...document.querySelectorAll('button,div,span,a')].find(e=>e.childElementCount===0&&e.innerText&&e.innerText.trim()==='登录');if(b){b.click();(b.closest('button')||b.parentElement).click();return 'clicked'}return 'none'})()")
-                // 登录框窄屏下藏了扫码栏：放宽布局 + 找「扫码」入口点开，把框里的文字写日志方便排查
+                // 找「扫码」入口点开，只记录提示是否存在和元素数量。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                     let js = """
                     (()=>{
@@ -247,11 +247,18 @@ final class DouyinWebModel: NSObject, ObservableObject, WKNavigationDelegate, WK
                       const ic=all.find(e=>/qrcode|scan|qr-/i.test((e.className&&e.className.baseVal!==undefined?e.className.baseVal:e.className)||''));
                       if(!qr&&ic){ic.click();}
                       const box=all.find(e=>/登录后免费畅享/.test(e.innerText||'')&&e.childElementCount>2&&e.innerText.length<400);
-                      const imgs=[...document.querySelectorAll('img,canvas')].filter(i=>{const r=i.getBoundingClientRect();return r.width>100&&r.width<400&&Math.abs(r.width-r.height)<10}).map(i=>i.tagName+':'+Math.round(i.getBoundingClientRect().width)+':'+(i.src||'').slice(0,40));
-                      return 'qr='+(qr?qr.innerText:'-')+' icon='+(ic?String(ic.className).slice(0,40):'-')+' squares='+imgs.join(',')+' box='+(box?box.innerText.replace(/\\s+/g,' ').slice(0,200):'-');
+                      const squareCount=[...document.querySelectorAll('img,canvas')].filter(i=>{const r=i.getBoundingClientRect();return r.width>100&&r.width<400&&Math.abs(r.width-r.height)<10}).length;
+                      return { qrPresent: !!qr, iconPresent: !!ic, squareCount, popupLength: box ? box.innerText.length : 0 };
                     })()
                     """
-                    webView.evaluateJavaScript(js) { r, _ in DYLiveModel.log("DDLOGIN " + String(describing: r ?? "nil")) }
+                    webView.evaluateJavaScript(js) { result, _ in
+                        guard let stats = result as? [String: Any],
+                              let qrPresent = stats["qrPresent"] as? Bool,
+                              let iconPresent = stats["iconPresent"] as? Bool,
+                              let squareCount = stats["squareCount"] as? Int,
+                              let popupLength = stats["popupLength"] as? Int else { return }
+                        DYLiveModel.log("DDLOGIN qrPresent=\(qrPresent) iconPresent=\(iconPresent) squares=\(squareCount) popupLength=\(popupLength)")
+                    }
                 }
             }
         }
