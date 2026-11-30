@@ -207,14 +207,29 @@ struct DYLiveAutomaticSourcesTests {
 
 struct DYLiveAdaptiveStartTests {
     @Test(arguments: [true, false, nil] as [Bool?])
-    func startOrderAndCeilingFollowNetwork(cellular: Bool?) {
+    func startOrderFollowsNetwork(cellular: Bool?) {
         let network = DYLiveAdaptiveQuality.NetworkClass(cellular: cellular)
         let tail = ["ORIGION", "DEFAULT", "OTHER"]
         let available: Set<String> = ["FULL_HD1", "HD1", "SD2", "SD1"]
         let ladder = cellular == false ? ["HD1", "SD2", "SD1", "FULL_HD1"] : ["SD2", "SD1", "HD1", "FULL_HD1"]
 
         #expect(DYLiveAdaptiveQuality.startOrder(available: available, network: network, tail: tail) == ladder + tail)
-        #expect(network.ceiling == (cellular == false ? "FULL_HD1" : "HD1"))
+    }
+
+    @Test func ceilingsFollowNetwork() {
+        #expect(DYLiveAdaptiveQuality.NetworkClass.cellular.ceiling == "SD2")
+        #expect(DYLiveAdaptiveQuality.NetworkClass.unknown.ceiling == "HD1")
+        #expect(DYLiveAdaptiveQuality.NetworkClass.wifi.ceiling == "FULL_HD1")
+    }
+
+    @Test func cellularWithOnlyHighTiersStartsAtHD1AndCanCapDownToIt() {
+        let available: Set<String> = ["HD1", "FULL_HD1"]
+        let order = DYLiveAdaptiveQuality.startOrder(available: available, network: .cellular, tail: [])
+        #expect(order.first == "HD1")
+        let cappedTiers = DYLiveAdaptiveQuality.networkCapTiers(from: "HD1", network: .cellular)
+        #expect(available.isDisjoint(with: cappedTiers))
+        let cappedFromBluRay = DYLiveAdaptiveQuality.networkCapTiers(from: "FULL_HD1", network: .cellular)
+        #expect(cappedFromBluRay.filter(available.contains) == ["HD1"])
     }
 
     @Test func sparseTiersPreferLowerThenHigherAndPreserveLegacyTail() {
@@ -295,6 +310,18 @@ struct DYLiveUpgradeGateTests {
         #expect(sample(&policy, at: 601, pictures: 5, current: "HD1") == .none)
         #expect(sample(&policy, at: 602, pictures: 6, current: "HD1", ceiling: "FULL_HD1") == .upgrade("FULL_HD1"))
         #expect(sample(&policy, at: 603, pictures: 7, available: ["HD1", "FULL_HD1"]) == .upgrade("HD1"))
+    }
+
+    @Test(arguments: [true, false])
+    func cellularUpgradeFromSD1RequiresSD2(sd2Available: Bool) {
+        var policy = DYLiveUpgradeGate()
+        let ceiling = DYLiveAdaptiveQuality.NetworkClass.cellular.ceiling
+        let available: Set<String> = sd2Available ? ["SD1", "SD2", "HD1"] : ["SD1", "HD1"]
+        _ = sample(&policy, at: 0, pictures: 0, ceiling: ceiling, available: available)
+        _ = sample(&policy, at: 2, pictures: 1, ceiling: ceiling, available: available)
+        let decision = sample(&policy, at: 3, pictures: 2, ceiling: ceiling, available: available)
+        #expect(policy.credit == 3)
+        #expect(decision == (sd2Available ? .upgrade("SD2") : .none))
     }
 
     private func sample(_ policy: inout DYLiveUpgradeGate, at time: TimeInterval, pictures: Int32?,
@@ -409,11 +436,15 @@ struct DYLiveAdaptiveTrialOutcomeTests {
         #expect(history.permits(tier: "HD1", url: target))
     }
 
-    @Test func cellularCapFromOriginalUsesEntireCappedLadder() {
-        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "ORIGION", network: .cellular) == ["HD1", "SD2", "SD1"])
-        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "OTHER", network: .cellular) == ["HD1", "SD2", "SD1"])
-        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "HD1", network: .cellular).isEmpty)
+    @Test func cellularCapPrefersWithinCeilingThenFallsBackToLowerTiers() {
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "ORIGION", network: .cellular) == ["SD2", "SD1", "HD1", "FULL_HD1"])
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "OTHER", network: .cellular) == ["SD2", "SD1", "HD1", "FULL_HD1"])
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "FULL_HD1", network: .cellular) == ["SD2", "SD1", "HD1"])
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "HD1", network: .cellular) == ["SD2", "SD1"])
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "SD2", network: .cellular).isEmpty)
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "SD1", network: .cellular).isEmpty)
         #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "ORIGION", network: .wifi).isEmpty)
+        #expect(DYLiveAdaptiveQuality.networkCapTiers(from: "ORIGION", network: .unknown).isEmpty)
         #expect(DYLiveAdaptiveQuality.lowerTiers(after: "ORIGION", available: ["HD1", "SD2", "SD1"]).isEmpty)
     }
 }

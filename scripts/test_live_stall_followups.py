@@ -509,21 +509,23 @@ precondition(deferral.permitsPreparation(isCellular: false, roomEntered: false, 
 precondition(!deferral.deferredThisGeneration)
 precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 101))
 precondition(deferral.deferredThisGeneration)
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: true, at: 105))
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 106))
-precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 107))
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 109))
-precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 110)) // retry
+for time in [101.0, 160.0, 700.0] {
+    precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: time))
+}
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: true, at: 701))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 702))
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: true, at: 703))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 704))
+precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 705)) // retry
 
 deferral = DYLivePiPDeferral()
 deferral.noteReady(at: 100)
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 100))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 101))
+precondition(deferral.deferredThisGeneration)
 precondition(!deferral.permitsPreparation(isCellular: false, roomEntered: false, manual: false, at: 105))
 precondition(deferral.permitsPreparation(isCellular: false, roomEntered: true, manual: false, at: 106))
 deferral.noteReady(at: 150) // resume in the same generation
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 159))
-precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 160))
-precondition(deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 160))
+precondition(!deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 750))
 
 deferral = DYLivePiPDeferral()
 deferral.noteReady(at: 100)

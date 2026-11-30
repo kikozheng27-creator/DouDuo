@@ -40,19 +40,13 @@ struct DYLivePiPPreparationTests {
         #expect(decision(vlcQuality: nil) == .skip(.hlsMissingAtQuality))
     }
 
-    @Test func reentryUsesTheOriginalReadyDeadline() {
+    @Test(arguments: [1.0, 60.0, 600.0])
+    func cellularPreparationWaitsForManualRequestRegardlessOfElapsedTime(elapsed: TimeInterval) {
         var deferral = DYLivePiPDeferral()
         deferral.noteReady(at: 100)
-        let beforeEntering = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 100)
-        #expect(beforeEntering == false)
+        let automatic = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 100 + elapsed)
+        #expect(automatic == false)
         #expect(deferral.deferredThisGeneration)
-        deferral.noteReady(at: 150)
-        let beforeDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 159.99)
-        #expect(beforeDeadline == false)
-        let outsideAtDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: false, at: 160)
-        #expect(outsideAtDeadline == false)
-        let insideAtDeadline = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 160)
-        #expect(insideAtDeadline)
     }
 
     @Test func wifiReleasesDeferredPreparationOnlyInTheRoom() {
@@ -69,7 +63,7 @@ struct DYLivePiPPreparationTests {
         #expect(wifiInside)
     }
 
-    @Test func manualPreparationInTheRoomBypassesTheDeadlineForItsRetry() {
+    @Test func manualPreparationInTheRoomAllowsRetryUntilTheGenerationChanges() {
         var deferral = DYLivePiPDeferral()
         deferral.noteReady(at: 100)
         let manualOutside = deferral.permitsPreparation(isCellular: true, roomEntered: false, manual: true, at: 100)
@@ -82,6 +76,12 @@ struct DYLivePiPPreparationTests {
         #expect(retryOutside == false)
         let retryInside = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 112)
         #expect(retryInside)
+
+        deferral = DYLivePiPDeferral()
+        deferral.noteReady(at: 200)
+        let newGeneration = deferral.permitsPreparation(isCellular: true, roomEntered: true, manual: false, at: 201)
+        #expect(newGeneration == false)
+        #expect(deferral.deferredThisGeneration)
     }
 
     @Test func firstManualPreparationKeepsItsRetryInsideTheRoom() {

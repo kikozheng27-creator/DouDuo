@@ -102,6 +102,7 @@ enum DYLivePiPIndicator: String, Equatable {
 }
 
 struct DYLivePiPDeferral {
+    // Keep the ready timestamp for the existing noteReady call site.
     private var readyAt: TimeInterval?
     private var manualBypass = false
     private(set) var deferredThisGeneration = false
@@ -110,11 +111,10 @@ struct DYLivePiPDeferral {
         if readyAt == nil { readyAt = time }
     }
 
-    mutating func permitsPreparation(isCellular: Bool, roomEntered: Bool, manual: Bool, at now: TimeInterval) -> Bool {
-        let withinCellularWindow = isCellular && readyAt.map { now < $0 + 60 } == true
-        if withinCellularWindow { deferredThisGeneration = true }
+    mutating func permitsPreparation(isCellular: Bool, roomEntered: Bool, manual: Bool, at _: TimeInterval) -> Bool {
+        if isCellular { deferredThisGeneration = true }
         guard !deferredThisGeneration || roomEntered else { return false }
-        guard withinCellularWindow, !manualBypass else { return true }
+        guard isCellular, !manualBypass else { return true }
         guard manual else { return false }
         manualBypass = true
         return true

@@ -34,13 +34,21 @@ struct DYLiveAdaptiveQuality {
             }
         }
 
-        var ceiling: String { self == .wifi ? "FULL_HD1" : "HD1" }
+        var ceiling: String {
+            switch self {
+            case .wifi: return "FULL_HD1"
+            case .cellular: return "SD2"
+            case .unknown: return "HD1"
+            }
+        }
     }
 
     static func networkCapTiers(from current: String, network: NetworkClass) -> [String] {
         let cappedTiers = tiers(from: network.ceiling)
         guard network == .cellular, !cappedTiers.contains(current) else { return [] }
-        return Array(cappedTiers)
+        let firstLowerIndex = ladder.firstIndex(of: current).map { $0 + 1 } ?? ladder.startIndex
+        let fallbackTiers = ladder[firstLowerIndex...].prefix { !cappedTiers.contains($0) }
+        return Array(cappedTiers) + fallbackTiers.reversed()
     }
 
     static func startOrder(available: Set<String>, network: NetworkClass, tail: [String]) -> [String] {
