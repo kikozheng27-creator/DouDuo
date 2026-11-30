@@ -6,6 +6,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 FEED = (ROOT / "DouDuo/DouyinFeedView.swift").read_text()
 APP = (ROOT / "DouDuo/DouDuoApp.swift").read_text()
+DUO_LAYOUT = (ROOT / "DouDuo/DouyinDuoLayout.swift").read_text()
 
 
 def section(source, start, end):
@@ -34,26 +35,38 @@ class ChromeCleanMenuTests(unittest.TestCase):
         actions = section(page, "private func actions(", "private func railSlots(")
         self.assertIn("DYRailCapsule(slots: railSlots(fg)", actions)
         self.assertIn("blocksTap: { boost.blocksTap }", actions)
-        self.assertIn("DYImmersiveExitButton", actions)
+        self.assertRegex(actions, r"\.overlay\(alignment: \.bottom\)\s*\{\s*"
+                                  r"if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil \{\s*"
+                                  r"cleanExitButton\(fg\)")
         slots = section(page, "private func railSlots(", "private func cleanExitButton(")
         self.assertLess(slots.index("DYRailSlot.fit"), slots.index('"douyin.cleanScreen"'))
-        self.assertIn("setCleanScreen(true, fromCapsule: true)", slots)
+        self.assertIn("setCleanScreen(true)", slots)
         exit_button = section(page, "private func cleanExitButton(", "private func setCleanScreen(")
         self.assertIn('systemName: "eye"', exit_button)
-        self.assertIn("if !boost.blocksTap { setCleanScreen(false, fromCapsule: true) }", exit_button)
+        self.assertIn("if !boost.blocksTap { setCleanScreen(false) }", exit_button)
 
-    def test_work_players_share_feed_immersion_and_scope_standalone_state(self):
+    def test_work_players_share_local_clean_screen_and_scope_standalone_state(self):
         feed = section(FEED, "struct DYUpstreamFeedScreen:", "struct DYWebTarget:")
-        self.assertEqual(feed.count(r".environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)"), 2)
-        self.assertIn("DYImmersiveState.shared.on && tab != .live", feed)
+        self.assertIn("@State private var cleanScreen = false", feed)
+        self.assertIn("var shortCleanScreen: Bool { cleanScreen }", feed)
+        self.assertIn("DYUpstreamWorkCleanScreen(selection: $cleanScreen)", feed)
+        self.assertEqual(feed.count(".modifier(workCleanScreen)"), 2)
+        for guard in ("hasWorkControls && !commentsOpen && tab != .live",
+                      "!(tab == .recommend && current?.live != nil)", "if selector && !cleansWorkChrome",
+                      "!commentsOpen, !cleansWorkChrome"):
+            self.assertIn(guard, feed)
+        modifier = feed.split("private struct DYUpstreamWorkCleanScreen:", 1)[1]
+        self.assertIn(r".environment(\.duoCleanScreen, selection.wrappedValue)", modifier)
+        self.assertIn(r".environment(\.dyUpstreamCleanScreen, selection)", modifier)
         live = section(feed, "if tab == .live {\n                DYLiveFeed(", "} else if tab == .follow")
-        self.assertNotIn("dyPersonalCleanExit", live)
+        self.assertNotIn("workCleanScreen", live)
+        self.assertIn(r".environment(\.duoCleanScreen, cleanScreen)", DUO_LAYOUT)
+        self.assertIn(r".environment(\.dyUpstreamCleanScreen, usesClassicLayout ? nil : $cleanScreen)", DUO_LAYOUT)
         page = section(FEED, "struct DYUpstreamVideoPage:", "struct DYClassicVideoPage:")
-        self.assertIn("immersive.on && onBack == nil", page)
+        self.assertIn(r"@Environment(\.duoCleanScreen) private var cleanScreen", page)
         self.assertIn(r".environment(\.duoCleanScreen, cleanScreen)", page)
-        self.assertIn("cleanScreenSelection.wrappedValue = enabled", page)
-        self.assertIn("immersive.on = enabled", page)
-        self.assertIn("setCleanScreen(true, fromCapsule: false)", page)
+        self.assertIn("cleanScreenSelection?.wrappedValue = enabled", page)
+        self.assertIn("value: isCurrent && onBack == nil && cleanScreenSelection != nil", page)
 
     def test_mode_submenu_precedes_speed_and_saves_handoff(self):
         page = section(FEED, "struct DYUpstreamVideoPage:", "struct DYClassicVideoPage:")

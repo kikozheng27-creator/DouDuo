@@ -244,12 +244,6 @@ struct DouDuoApp: App {
             .task(id: scenePhase) {
                 if scenePhase == .active { await DYOfflineDownloads.shared.refreshRetention() }
             }
-            // 我的反馈：回到前台拉一次处理进度（有进行中的反馈才请求）
-            .task(id: scenePhase) {
-                guard scenePhase == .active else { return }
-                try? await Task.sleep(for: .seconds(8))
-                await FCFeedbackStore.shared.refresh()
-            }
         }
         // 退到后台 / 锁屏：短视频按「后台播放」停声。直播走同一条恢复，是否出声看「后台直播声音」。
         // 回到前台会先经过 inactive。这里如果当成后台，会把刚刚恢复的直播立刻停掉。

@@ -1885,7 +1885,6 @@ private struct DYFeedHostFrameKey: PreferenceKey {
 
 extension EnvironmentValues {
     @Entry var duoSystemBars = false
-    @Entry var dyClassicBottomBar: CGFloat = 0
     @Entry var dyOfflineVideoPlayback: DYOfflinePlaybackContext? = nil
     /// 全屏播放器打开时的遮罩层级（见 DDPlayback.coverLevels）；首页为 0
     @Entry var ddCoverLevel = 0
@@ -1894,7 +1893,6 @@ extension EnvironmentValues {
     @Entry var duoVisibleVideo: Binding<DYAweme?> = .constant(nil)
     @Entry var duoCleanScreen = false
     @Entry var dyUpstreamCleanScreen: Binding<Bool>? = nil
-    @Entry var dyPersonalCleanExit: Binding<Bool>? = nil
 }
 
 private struct DYFeedWorkControlsPreference: PreferenceKey {
@@ -1999,8 +1997,12 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// 本视图在 `douduo.feed` 里的框，用来把窗格坐标换成 overlay 的本地坐标。
     @State private var feedHost = CGRect.zero
     @State private var railInputActive = false
-    @State private var showsPersonalCleanExit = false
+    @State private var cleanScreen = false
     @State private var hasWorkControls = false
+    // Keep navigation available when the current work has no clean-screen exit.
+    private var cleansWorkChrome: Bool {
+        cleanScreen && hasWorkControls && !commentsOpen && tab != .live && !(tab == .recommend && current?.live != nil)
+    }
     /// 极简模式：长按模块入口时显示当前视频的作者和标题，松开消失
     private let peek = DDPeekInfo.shared
     /// 播放速度（更多 → 倍速）：全局速度，长按锁定只作用于单条视频，不写这里
@@ -2016,14 +2018,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     var shortHostSelected: Bool { tab == .recommend }
     var shortPresenterBusy: Bool { web != nil || overlayOpen || showSettings || showAppLogin || showMessages }
-    var shortCleanScreen: Bool { DYImmersiveState.shared.on }
+    var shortCleanScreen: Bool { cleanScreen }
     var shortCommentsOpen: Bool { commentsOpen }
     var shortVideoInteractive: Bool { !shortCommentsOpen && !shortCleanScreen && !showSearch }
-
-    private var immersiveOn: Bool {
-        DYImmersiveState.shared.on && tab != .live && !(tab == .recommend && current?.live != nil)
-            && (!showsPersonalCleanExit || hasWorkControls)
-    }
 
     private var chrome: some View {
         let railMode = chromeMode.usesRail
@@ -2031,7 +2028,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             layoutRoot
                 .ignoresSafeArea(edges: [.top, .horizontal])
                 .environment(\.dyRootRailTab, (railMode && tab != .live) ? tab : nil)
-            if !hidesShortChrome, !railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !immersiveOn {
+            if !hidesShortChrome, !railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !cleansWorkChrome {
                 VStack(spacing: 6) {
                     topBar
                 }
@@ -2065,7 +2062,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }
         // 放在全部菜单栏 overlay 之后，确保发送键视觉和触摸层级都在最前。
         .overlayPreferenceValue(DYFeedComposerPreference.self) { entries in
-            if !hidesShortChrome,
+            if !hidesShortChrome, !cleanScreen,
                let composer = entries.first(where: { $0.tab == tab && (tab != .recommend || $0.id == currentID) }) {
                 composer.content
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -2538,7 +2535,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onToast: { showToast($0) }, onComments: { item in
                                  followCommentItem = item; showComments = true
                              }, onSelection: { followCommentItem = $0 })
-                    .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
+                    .modifier(workCleanScreen)
             } else {
                 recommendArea
             }
@@ -2715,11 +2712,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                     // 长按加速时整列淡出（入口 + 按钮 + 进度环），和默认模式一致（issue #4）
                     DDBoostFade {
                         VStack(spacing: theme.media.actionGroupSpacing) {
-                            if selector {
+                            if selector && !cleansWorkChrome {
                                 moduleMenu(edge: edge)
-                                    .opacity(immersiveOn ? 0 : 1)
-                                    .allowsHitTesting(!immersiveOn)
-                                    .accessibilityHidden(immersiveOn)
                             } else {
                                 Color.clear.frame(height: DDRailMetrics.entryDiameter).allowsHitTesting(false)
                             }
@@ -3004,8 +2998,12 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            chromeModeSelection: tab == .recommend ? Binding(
                                get: { chromeModeRaw }, set: switchChromeMode) : nil,
                            shortLandscape: shortLandscapeActions(for: item.id))
-            .environment(\.dyPersonalCleanExit, $showsPersonalCleanExit)
+            .modifier(workCleanScreen)
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+    }
+
+    private var workCleanScreen: some ViewModifier {
+        DYUpstreamWorkCleanScreen(selection: $cleanScreen)
     }
 
     private func switchChromeMode(_ rawValue: String) {
@@ -3026,6 +3024,17 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         Section { DYSettingsButton() }
     }
 
+}
+
+private struct DYUpstreamWorkCleanScreen: ViewModifier {
+    let selection: Binding<Bool>
+
+    func body(content: Content) -> some View {
+        // Feed chrome and the work player share the local selection, including native audio binding.
+        content
+            .environment(\.duoCleanScreen, selection.wrappedValue)
+            .environment(\.dyUpstreamCleanScreen, selection)
+    }
 }
 
 struct DYWebTarget: Identifiable { let id = UUID(); let url: URL }
@@ -3817,7 +3826,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     layoutRoot
                         .modifier(DYAIHostLifetime(host: aiHost,
                                                    selection: .init(channel: tab, awemeID: mainTab == .home ? selectedCommentWork?.id : nil)))
-                        .background { DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false) }
+                        .background {
+                            DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) },
+                                                   onDockResolved: { aiBubbleAnchors.dock = $0 })
+                                .allowsHitTesting(false)
+                        }
                         .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
                                          : hidesCommentStatus ? .horizontal : [])
                         .coordinateSpace(.named("douduo.feed"))
@@ -3825,7 +3838,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
                         .environment(\.duoVisibleVideo, $visibleVideo)
                         .environment(\.duoCleanScreen, cleanScreen)
-                        .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
+                        .overlayPreferenceValue(DYActiveVideoActionsKey.self) { actions in
+                            DYNativeVideoActions(actions: hidesVideoChrome ? nil : actions,
+                                                 isClean: cleanScreen,
+                                                 onToggleClean: { cleanScreen.toggle() },
+                                                 inlineTopInset: headerTopInset,
+                                                 bubbleAnchors: currentBubbleAnchors)
+                                .id(horizontalCommentStatus || hidesCommentStatus)
+                        }
                         // Non-folding devices use the custom header. An empty native
                         // navigation bar would intercept its taps and cover Search.
                         .toolbarVisibility(hidesShortChrome || liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
@@ -3836,28 +3856,12 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         // Hide the underlying native selector for compact
                         // sheets too, so dismissing comments does not restore
                         // a previously expanded tab picker over the video rail.
-                        .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
+                        .modifier(DYSystemTabBar(hidden: hidesVideoChrome || cleanScreen))
                         .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
                                                      usesHorizontalStatus: horizontalCommentStatus,
                                                      liveControlsVisible: landscapeControlsVisible))
                 }
                 .tint(nil)
-            }
-        }
-        .environment(\.dyForwardOpenChat, { receipt in
-            forwardedChat = receipt
-            mainTab = .messages
-        })
-        .overlay(alignment: .bottom) {
-            if !hidesShortChrome, !DYClassicBarState.shared.hidden.contains(mainTab) {
-                DYClassicBottomBarHost(tab: mainTab, unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
-                                   onSelect: { target in
-                                       mainTab = target
-                                   },
-                                   onImmersive: {
-                                       if mainTab != .home { mainTab = .home }
-                                       cleanScreen.toggle()
-                                   }, bubbleAnchors: currentBubbleAnchors) { moreExtrasMenu }
             }
         }
         // Only the tab selector inherits this accent. Every tab restores the
@@ -4139,12 +4143,27 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             GeometryReader { header in
                 let headerInsets = compactDuoHeader && showComments ? compactHeaderInsets : insets
                 // This is a sibling of the pager, never a child of a video page.
-                topBar
-                    .frame(maxWidth: 440)
-                    .frame(maxWidth: .infinity)
+                ZStack {
+                    HStack {
+                        DYVideoMoreMenu(extras: AnyView(moreExtrasMenu))
+                        Spacer(minLength: 0)
+                        if !innerPortrait { headerSearch }
+                    }
+                    if innerPortrait {
+                        // Leave the system controls at the trailing edge and keep the tabs centered.
+                        HStack(spacing: 8) {
+                            Color.clear.frame(width: 44, height: 1).accessibilityHidden(true)
+                            topBar
+                            headerSearch
+                        }
+                    } else {
+                        topBar.offset(x: titleCentersOnScreen ? (headerInsets.trailing - headerInsets.leading) / 2 : 0)
+                    }
+                }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .padding(.horizontal, 8 + (sidePanelOpen && !compactDuoHeader ? 0 : max(headerInsets.leading, headerInsets.trailing,
+                .padding(.leading, 8 + (sidePanelOpen && !compactDuoHeader ? 0 : headerInsets.leading))
+                .padding(.trailing, 8 + (sidePanelOpen && !compactDuoHeader ? 0 : max(headerInsets.trailing,
                     hingeClosed && !showComments ? DYDuoMetrics.trailingOcclusionInset(header,
                         pane: CGRect(x: 0, y: 0, width: header.size.width, height: 96)) : 0)))
                 // The adjacent pane owns the horizontal status bar in landscape.
@@ -4203,7 +4222,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     /// 保留原版频道切换；两侧操作及安全区由系统导航栏管理。
     private var topBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 14) {
             ForEach(DYClassicChannelDrag.order, id: \.self) { channel in
                 Button { tapChannel(channel) } label: {
                     VStack(spacing: 3) {
@@ -4212,17 +4231,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         Capsule().fill(.white).frame(width: 16, height: 3)
                             .opacity(tab == channel ? 1 : 0)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    .frame(minHeight: 44).contentShape(Rectangle())
                     .accessibilityIdentifier("douyin.channel.\(channel == .follow ? "follow" : channel == .recommend ? "recommend" : "live")")
                 }
                 .buttonStyle(.plain)
-                .frame(maxWidth: .infinity)
                 .accessibilityValue(channel == .recommend && refreshing ? "正在刷新" : tab == channel ? "已选择" : "")
                 .accessibilityHint(channel == .recommend && tab == .recommend ? "再次点击刷新推荐" : "切换频道")
             }
-            headerSearch.frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: true, vertical: false)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("douduo.feed")) } action: { topChrome = $0 }
         .themeShadow(.mediaLabel)
     }
@@ -4401,14 +4418,8 @@ struct DYUpstreamVideoPage: View {
         return max(insets.trailing, windowInset)
     }
     @Environment(\.dyCommentsOpen) private var commentsOpen
-    @Environment(\.duoCleanScreen) private var standaloneCleanScreen
+    @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.dyUpstreamCleanScreen) private var cleanScreenSelection
-    @Environment(\.dyPersonalCleanExit) private var personalCleanExit
-    private var cleanScreen: Bool { immersed || standaloneCleanScreen }
-    private var hasCleanControl: Bool { onBack == nil || cleanScreenSelection != nil }
-    private var showsCleanExitInCapsule: Bool {
-        cleanScreen && !showsOnlyBack && (onBack != nil || personalCleanExit?.wrappedValue == true)
-    }
     private var showsOnlyBack: Bool { cleanScreen && commentsOpen && onBack != nil }
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
@@ -4459,8 +4470,6 @@ struct DYUpstreamVideoPage: View {
     @ObservedObject private var peek = DDPeekInfo.shared
     /// 长按加速时右侧按钮/作者区淡出；这些控件按住也能触发加速（见 DYHoldBoost）。
     @StateObject private var boost = DYBoostControl()
-    private var immersive: DYImmersiveState { DYImmersiveState.shared }
-    private var immersed: Bool { immersive.on && onBack == nil }
 
     init(item: DYAweme, isCurrent: Bool, insets: EdgeInsets, resume: Double?, liked: Bool, collected: Bool,
          onLike: @escaping () -> Void, onCollect: @escaping () -> Void, onDoubleTap: @escaping () -> Void,
@@ -4590,7 +4599,7 @@ struct DYUpstreamVideoPage: View {
             }
         }
         .preference(key: DYFeedInputActivePreference.self, value: !shortFullscreen && isCurrent && !cleanScreen && dm.showInput)
-        .preference(key: DYFeedWorkControlsPreference.self, value: isCurrent && onBack == nil)
+        .preference(key: DYFeedWorkControlsPreference.self, value: isCurrent && onBack == nil && cleanScreenSelection != nil)
         .preference(key: DYFeedComposerPreference.self, value: composerEntry)
         .preference(key: DYFeedRailPreference.self, value: railEntry(fg))
         .preference(key: DYTouchpadActionsKey.self, value: !shortFullscreen && isCurrent && onBack == nil ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg))) : nil)
@@ -4747,16 +4756,12 @@ struct DYUpstreamVideoPage: View {
             DYRailCapsule(slots: railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost)
                 .hiddenWhenClean(cleanScreen)
                 .overlay(alignment: .bottom) {
-                    if showsCleanExitInCapsule {
+                    if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil {
                         cleanExitButton(fg)
                             .padding(.bottom, 8)
                     }
                 }
-            if immersed && !showsCleanExitInCapsule {
-                DYImmersiveExitButton(tint: fg) { setCleanScreen(false, fromCapsule: false) }
-            } else {
-                moreMenu(fg).hiddenWhenClean(cleanScreen)
-            }
+            moreMenu(fg).hiddenWhenClean(cleanScreen)
         }
         .themeShadow(.mediaLabel)
     }
@@ -4773,9 +4778,9 @@ struct DYUpstreamVideoPage: View {
         if item.images.isEmpty {
             out.append(DYRailSlot.fit(fill: autoFit, tint: fg) { autoFit.toggle(); onToast?(autoFit ? "铺满：开" : "完整画面") })
         }
-        if hasCleanControl {
+        if cleanScreenSelection != nil {
             out.append(DYRailSlot(id: "douyin.cleanScreen", icon: "eye.slash", tint: fg, label: "清屏") {
-                setCleanScreen(true, fromCapsule: true)
+                setCleanScreen(true)
             })
         }
         return out
@@ -4783,7 +4788,7 @@ struct DYUpstreamVideoPage: View {
 
     private func cleanExitButton(_ fg: Color) -> some View {
         Button {
-            if !boost.blocksTap { setCleanScreen(false, fromCapsule: true) }
+            if !boost.blocksTap { setCleanScreen(false) }
         } label: {
             Image(systemName: "eye")
                 .font(.title3)
@@ -4798,15 +4803,9 @@ struct DYUpstreamVideoPage: View {
         .modifier(DYHoldBoost(control: boost))
     }
 
-    private func setCleanScreen(_ enabled: Bool, fromCapsule: Bool) {
+    private func setCleanScreen(_ enabled: Bool) {
         withAnimation(.easeOut(duration: 0.2)) {
-            if let cleanScreenSelection {
-                cleanScreenSelection.wrappedValue = enabled
-            } else {
-                // 「更多」仍用上游暂停后显现的退出键。右侧清屏键在原处退出。
-                personalCleanExit?.wrappedValue = enabled && fromCapsule
-                immersive.on = enabled
-            }
+            cleanScreenSelection?.wrappedValue = enabled
         }
     }
 
@@ -4882,12 +4881,6 @@ struct DYUpstreamVideoPage: View {
                 Button("稍后再看", systemImage: "clock") { addWatchLater() }
                     .accessibilityIdentifier("douyin.watchlater.add")
             }
-            if onBack == nil {
-                Button("沉浸模式", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    setCleanScreen(true, fromCapsule: false)
-                }
-                .accessibilityIdentifier("douyin.immersive")
-            }
 
             if item.images.isEmpty, bridge != nil {
                 Button("发弹幕", systemImage: "text.bubble") {
@@ -4925,7 +4918,6 @@ struct DYClassicVideoPage: View {
     @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.duoSystemBars) private var systemBars
     @Environment(\.toolbarVerticalEdge) private var verticalBarEdge
-    @Environment(\.dyClassicBottomBar) private var bottomBar
     @Environment(\.duoInlineVideoNavigation) private var inlineNavigation
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
     @Environment(\.dyHingeClosed) private var hingeClosed
@@ -4934,7 +4926,7 @@ struct DYClassicVideoPage: View {
     @Environment(\.horizontalSizeClass) private var hSize
     @Environment(\.verticalSizeClass) private var vSize
     private var lowersActionRail: Bool {
-        bottomBar > 0 || systemBars && ((stacksLandscapeComments && !hingeClosed)
+        systemBars && ((stacksLandscapeComments && !hingeClosed)
             || (!DYDuoMetrics.isDuoHardware && vSize == .regular))
     }
     private var railWidth: CGFloat { hSize == .compact ? 50 : 54 }
@@ -4952,7 +4944,7 @@ struct DYClassicVideoPage: View {
         max(insets.trailing, videoWindow?.safeAreaInsets.right ?? 0)
     }
     private var actionRailTrailingPadding: CGFloat {
-        guard !inlineNavigation, bottomBar == 0 else { return chromeSidePadding }
+        guard !inlineNavigation else { return chromeSidePadding }
         // Follow the runtime system column, including the existing optical inset
         // used by Duo chrome. The column midpoint includes the outer side margin.
         return max(chromeSidePadding, systemColumnInset / 2 - railWidth / 2
@@ -4962,16 +4954,14 @@ struct DYClassicVideoPage: View {
         // A vertical system toolbar already occupies the side column. After
         // rotation NavigationStack can retain its previous bottom-bar inset;
         // only the physical home-indicator inset belongs below this video.
-        bottomBar > 0 ? bottomBar + 4
-            : systemBars && verticalBarEdge != nil ? DYDuoMetrics.windowBottomInset : insets.bottom
+        systemBars && verticalBarEdge != nil ? DYDuoMetrics.windowBottomInset : insets.bottom
     }
     private var contentInsets: EdgeInsets {
         guard systemBars else { return EdgeInsets() }
         let left = DYDuoMetrics.windowLeftInset   // 缓存值，body 里别同步问窗口（AttributeGraph 环）
         // The 24 pt edge tuck is for the trailing Duo column. Restore the
         // complete system bottom inset when tabs become horizontal in portrait.
-        let bottom = bottomBar > 0 ? 0 : verticalBarEdge == nil && !inlineNavigation ? min(insets.bottom, 24) : 0
-        if bottomBar > 0 { return EdgeInsets(top: 0, leading: max(insets.leading, left), bottom: 0, trailing: 0) }
+        let bottom = verticalBarEdge == nil && !inlineNavigation ? min(insets.bottom, 24) : 0
         return EdgeInsets(top: 0, leading: max(insets.leading, left),
                           bottom: bottom, trailing: inlineNavigation ? 0 : max(systemColumnInset, railWidth + chromeSidePadding))
     }
@@ -5065,7 +5055,7 @@ struct DYClassicVideoPage: View {
                 let url = usesOfflineFile ? source : (DYVideoCache.localURL(item.id) ?? source)
                 // 复用播放器：左右切换作者/关注、双击点赞、分区长按、竖滑切视频、底部拖动进度及 VLC 兜底
                 PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
-                                    isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset + (bottomBar > 0 ? 14 : 0),
+                                    isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset,
                                     resumePosition: resume, compactChrome: true,
                                     preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
                                     returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
@@ -5126,17 +5116,15 @@ struct DYClassicVideoPage: View {
 
             if !shortFullscreen && !cleanScreen && !inlineCommentVisible {
                 info(fg)
-                    .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .leading)
-                    .padding(.trailing, bottomBar > 0 ? railWidth + chromeSidePadding * 2 : 0)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, chromeSidePadding)
                     .padding(contentInsets)
-                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 14 : 0))
+                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16))
             }
         }
         .overlay(alignment: .trailing) {
-            if !shortFullscreen && !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
-                let rail = actionCapsule(fg, anchors: systemBars && isCurrent ? bubbleAnchors : nil)
+            if !shortFullscreen && !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil) {
+                let rail = actionCapsule(fg)
+                    .measureAIBubbleAnchor(systemBars && isCurrent ? bubbleAnchors : nil, role: \.capsule, path: .inline)
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
                 if lowersActionRail {
@@ -5144,7 +5132,7 @@ struct DYClassicVideoPage: View {
                         let viewportBottom = viewport.frame(in: .global).maxY
                         let windowBottom = videoWindow?.bounds.maxY ?? viewportBottom
                         // Keep the rail beside the description and clear of the home dock.
-                        let bottomPadding = max(0, viewportBottom - windowBottom + 96) + bottomBar
+                        let bottomPadding = max(0, viewportBottom - windowBottom + 96)
                         rail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                             .padding(.bottom, bottomPadding)
                     }
@@ -5274,13 +5262,12 @@ struct DYClassicVideoPage: View {
         } catch { onToast?("关注失败：" + error.localizedDescription) }
     }
 
-    private func actionCapsule(_ foreground: Color, anchors: DYAIBubbleAnchors?) -> some View {
-        actions(foreground, anchors: anchors)
+    private func actionCapsule(_ foreground: Color) -> some View {
+        actions(foreground)
             .padding(.vertical, 8)
             .frame(width: DYRailCapsule.width)
             .ddMediaGlassCapsule()
             .frame(width: DYRailCapsule.columnWidth)
-            .measureAIBubbleAnchor(anchors, role: \.capsule, workID: item.id)
             .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
     }
 
@@ -5314,21 +5301,15 @@ struct DYClassicVideoPage: View {
 
     /// One set of actions for the current work. Home hosts it above the native
     /// tab selector; standalone work players retain their per-page controls.
-    private func actions(_ fg: Color, anchors: DYAIBubbleAnchors? = nil) -> some View {
-        let railBoost = item.images.isEmpty ? boost : nil
-        return VStack(spacing: theme.media.actionItemSpacing) {
+    private func actions(_ fg: Color) -> some View {
+        VStack(spacing: theme.media.actionItemSpacing) {
             authorButton
-                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
                      tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", onLike)
-                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem("ellipsis.bubble", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", onComments)
-                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                      tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)
-                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
             railItem("arrowshape.turn.up.right", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }
-                .measureAIBubbleAnchor(anchors, role: \.railControls, workID: item.id, boost: railBoost)
         }
         .foregroundStyle(fg)
         .accessibilityElement(children: .contain)

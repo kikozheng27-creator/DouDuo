@@ -679,8 +679,7 @@ struct DYMessagesScreen: View {
                     .onAppear { if startsOnMine, mineContent != nil { showingMine = true } }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.messages.root")
-                    .modifier(DYSystemTabBar(hidden: !sidebarVisible && navigation.hasDetail && !keepsSharedChatDock,
-                                             owner: onClose == nil ? .messages : nil))
+                    .modifier(DYSystemTabBar(hidden: !sidebarVisible && navigation.hasDetail && !keepsSharedChatDock))
                     .ignoresSafeArea(.container, edges: keepsSharedChatDock ? [.top] : [.top, .bottom])
                     .navigationTitle("")
                     .navigationBarTitleDisplayMode(.inline)
@@ -728,7 +727,7 @@ struct DYMessagesScreen: View {
                                     .axisBehavior(.verticalPreferred)
                                     .visibilityPriority(.high)
                             }
-                            ToolbarItem(placement: .bottomBar) { DYVerticalBarOnly { classicCategoryCapsule } }
+                            ToolbarItem(placement: .bottomBar) { classicCategoryCapsule }
                                 .sharedBackgroundVisibility(.hidden)
                                 .axisBehavior(.verticalPreferred)
                                 .visibilityPriority(.high)
@@ -1931,7 +1930,7 @@ struct DYMessagesScreen: View {
             List {
                 Group {
                     friendStrip
-                    if #unavailable(iOS 27.1) { categoryStrip } else if isClassicChrome { DYHorizontalBarOnly { categoryStrip } }
+                    if #unavailable(iOS 27.1) { categoryStrip }
                     conversationRows
                     if let error, recent.isEmpty {
                         VStack(spacing: 10) {
@@ -4861,23 +4860,3 @@ private extension UIView {
         return nil
     }
 }
-
-@available(iOS 27.1, *)
-private struct DYVerticalBarOnly<Content: View>: View {
-    @Environment(\.toolbarVerticalEdge) private var edge
-    @ViewBuilder var content: () -> Content
-    var body: some View {
-        if edge != nil { content() }
-    }
-}
-
-@available(iOS 27.1, *)
-private struct DYHorizontalBarOnly<Content: View>: View {
-    @Environment(\.toolbarVerticalEdge) private var edge
-    @ViewBuilder var content: () -> Content
-    var body: some View {
-        if edge == nil { content() }
-    }
-}
-
-

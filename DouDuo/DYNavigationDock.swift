@@ -13,9 +13,11 @@ enum DYMainTab: String, CaseIterable, Hashable {
 /// 单击已选中的「首页」什么都不做（不让系统把推荐流拉回首条）；**双击**（0.4 秒内连点两下）= 刷新视频。
 struct DYHomeReselectionGuard: UIViewControllerRepresentable {
     var onDoubleTap: () -> Void = {}
+    var onDockResolved: ((UITabBar) -> Void)? = nil
     func makeUIViewController(context: Context) -> Controller { Controller() }
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.onDoubleTap = onDoubleTap
+        controller.onDockResolved = onDockResolved
         controller.install()
     }
 
@@ -26,6 +28,7 @@ struct DYHomeReselectionGuard: UIViewControllerRepresentable {
     final class Controller: UIViewController, UITabBarControllerDelegate {
         private weak var installedOn: UITabBarController?
         var onDoubleTap: () -> Void = {}
+        var onDockResolved: ((UITabBar) -> Void)?
         private var lastReselect: CFTimeInterval = 0
         static let doubleTapWindow: CFTimeInterval = 0.4
         private nonisolated(unsafe) weak var previousDelegate: (any UITabBarControllerDelegate)?
@@ -43,6 +46,7 @@ struct DYHomeReselectionGuard: UIViewControllerRepresentable {
 
         func install() {
             guard let tabs = tabBarController else { return }
+            onDockResolved?(tabs.tabBar)
             if installedOn !== tabs { uninstall() }
             guard tabs.delegate !== self else { return }
             previousDelegate = tabs.delegate
@@ -97,186 +101,14 @@ struct DYHomeReselectionGuard: UIViewControllerRepresentable {
 /// column runs out of room. The expanded selector remains a native TabView.
 struct DYSystemTabBar: ViewModifier {
     var hidden = false
-    var owner: DYMainTab? = nil
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
-            content.toolbarVisibility(.hidden, for: .tabBar)
-                .toolbarVerticalBehavior(.disabled)
+            content.toolbarVisibility(hidden ? .hidden : .visible, for: .tabBar)
+                .toolbarVerticalCompressionBehavior(.prefersToolbarItems)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
-                .safeAreaPadding(.bottom, hidden || owner == nil ? 0 : DYClassicBottomBarHeight)
-                .onChange(of: hidden, initial: true) { _, h in
-                    if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
-                }
+                .tabBarMinimizeBehavior(.never)
         } else { content }
-    }
-}
-
-@MainActor @Observable
-final class DYClassicBarState {
-    static let shared = DYClassicBarState()
-    private(set) var hidden: Set<DYMainTab> = []
-    var immersive = false
-    func set(_ tab: DYMainTab, hidden h: Bool) {
-        if h { hidden.insert(tab) } else { hidden.remove(tab) }
-    }
-}
-
-let DYClassicBottomBarHeight: CGFloat = 50
-
-@MainActor @Observable
-final class DYPlaybackVisibility {
-    static let shared = DYPlaybackVisibility()
-    private(set) var paused = false
-    @ObservationIgnored private var owner: UUID?
-    func report(_ id: UUID, active: Bool, userPaused: Bool) {
-        if active {
-            owner = id
-            if paused != userPaused { paused = userPaused }
-        } else if owner == id {
-            owner = nil
-            if paused { paused = false }
-        }
-    }
-}
-
-@MainActor @Observable
-final class DYImmersiveState {
-    static let shared = DYImmersiveState()
-    var on = false
-}
-
-struct DYImmersiveExitButton: View {
-    let tint: Color
-    let action: () -> Void
-    @Environment(\.appTheme) private var theme
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                .font(.system(size: theme.media.moreGlyphSize * 0.8, weight: .semibold, design: .rounded))
-                .foregroundStyle(tint)
-                .frame(width: DYRailCapsule.width, height: DYRailCapsule.width)
-                .contentShape(Circle())
-                .ddMediaGlassCircle()
-                .modifier(DYHiddenWhilePlaying(enabled: true))
-                .frame(width: DYRailCapsule.columnWidth)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("退出沉浸")
-        .accessibilityIdentifier("douyin.immersive.exit")
-    }
-}
-
-struct DYHiddenWhilePlaying: ViewModifier {
-    let enabled: Bool
-    func body(content: Content) -> some View {
-        let hidden = enabled && !DYPlaybackVisibility.shared.paused
-        content
-            .opacity(hidden ? 0 : 1)
-            .animation(.easeOut(duration: 0.2), value: hidden)
-            .background(Color.clear.contentShape(Rectangle()))
-            .contentShape(Rectangle())
-    }
-}
-
-@available(iOS 27.1, *)
-struct DYClassicBottomBar<More: View>: View {
-    static var height: CGFloat { DYClassicBottomBarHeight }
-    let tab: DYMainTab
-    let unread: Int
-    let immersive: Bool
-    let onSelect: (DYMainTab) -> Void
-    let onImmersive: () -> Void
-    @ViewBuilder let more: () -> More
-    @Environment(\.appTheme) private var theme
-    @Environment(\.colorScheme) private var scheme
-
-    private var overVideo: Bool { tab == .home }
-    private var ink: Color { overVideo ? .white : Color.primary }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            if !immersive {
-                item("首页", .home)
-                Menu { more() } label: { label("更多", selected: false) }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("douyin.more")
-            }
-            immersiveButton
-            if !immersive {
-                item("消息", .messages, badge: unread)
-                item("我", .mine)
-            }
-        }
-        .frame(height: Self.height)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity)
-        .ignoresSafeArea(.container, edges: .horizontal)
-        .background {
-            if immersive {
-                Color.clear
-            } else if overVideo {
-                Color.clear
-            } else {
-                Rectangle().fill(.bar).ignoresSafeArea(edges: .bottom)
-            }
-        }
-        .animation(.easeOut(duration: 0.2), value: immersive)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("douyin.bottomBar")
-    }
-
-    private func label(_ title: String, selected: Bool) -> some View {
-        Text(title)
-            .font(.system(size: 17, weight: selected ? .semibold : .regular))
-            .foregroundStyle(ink.opacity(selected ? 1 : 0.6))
-            .frame(maxWidth: .infinity, minHeight: Self.height)
-            .contentShape(Rectangle())
-            .shadow(color: .black.opacity(overVideo ? 0.45 : 0), radius: 3, y: 1)
-    }
-
-    private func item(_ title: String, _ target: DYMainTab, badge: Int = 0) -> some View {
-        Button { onSelect(target) } label: {
-            Text(title)
-                .font(.system(size: 17, weight: tab == target ? .semibold : .regular))
-                .foregroundStyle(ink.opacity(tab == target ? 1 : 0.6))
-                .shadow(color: .black.opacity(overVideo ? 0.45 : 0), radius: 3, y: 1)
-                .overlay(alignment: .topTrailing) {
-                    if badge > 0 {
-                        Text(badge > 99 ? "99+" : String(badge))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .frame(minWidth: 17, minHeight: 17)
-                            .background(Capsule().fill(theme.status.danger.color(for: scheme)))
-                            .fixedSize()
-                            .offset(x: 12, y: -8)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: Self.height)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("douyin.tab.\(target)")
-        .accessibilityValue(tab == target ? "已选择" : "")
-    }
-
-    private var immersiveButton: some View {
-        Button(action: onImmersive) {
-            Image(systemName: immersive ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(ink.opacity(immersive ? 0.7 : 1))
-                .frame(width: 40, height: 28)
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ink.opacity(immersive ? 0.5 : 0.95), lineWidth: 2))
-                .padding(.bottom, 14)
-                .frame(maxWidth: immersive ? nil : .infinity, minHeight: Self.height)
-                .contentShape(Rectangle())
-                .modifier(DYHiddenWhilePlaying(enabled: immersive))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(immersive ? "退出沉浸" : "沉浸模式")
-        .accessibilityIdentifier("douyin.immersive")
     }
 }
 
@@ -314,6 +146,7 @@ struct DYNativeVideoActions: View {
     var onBack: (() -> Void)? = nil
     var backIdentifier = "douyin.list.back"
     var inlineTopInset: CGFloat? = nil
+    var bubbleAnchors: DYAIBubbleAnchors? = nil
     @State private var anchorFrame: CGRect = .zero
     @State private var windowHeight: CGFloat = 0
 
@@ -363,6 +196,7 @@ struct DYNativeVideoActions: View {
     private func standaloneControls(_ onBack: @escaping () -> Void) -> some View {
         VStack(spacing: 4) {
             backButton(onBack)
+            if actions != nil { cleanButton }
         }
     }
 
@@ -375,6 +209,15 @@ struct DYNativeVideoActions: View {
                     .padding(.leading, 8)
                     .padding(.top, 8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else if showsInlineCleanControl, actions != nil {
+                cleanButton
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular, in: .circle)
+                    .measureAIBubbleAnchor(bubbleAnchors, role: \.clean, path: .inline, boost: actions?.boost)
+                    .padding(.trailing, 17)
+                    .padding(.top, DYDuoMetrics.isDuoHardware ? 8 : max(inlineTopInset ?? DYDuoMetrics.windowSafeTop, 8) + 52)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .ignoresSafeArea(.container, edges: DYDuoMetrics.isDuoHardware ? [] : .top)
             } else {
                 Color.clear.frame(width: 0, height: 0).allowsHitTesting(false)
             }
@@ -383,18 +226,22 @@ struct DYNativeVideoActions: View {
             ToolbarItem(placement: .primaryAction) {
                 Group {
                     if let onBack { standaloneControls(onBack) }
-                    else { cleanButton }
+                    else {
+                        cleanButton.measureAIBubbleAnchor(actions != nil && verticalEdge != nil ? bubbleAnchors : nil,
+                                                          role: \.clean, path: .native, boost: actions?.boost)
+                    }
                 }
                 .background(DYToolbarFrameReader { frame, height in
                     withTransaction(Transaction(animation: nil)) {
                         anchorFrame = frame
                         windowHeight = height
                     }
+                    if onBack == nil { bubbleAnchors?.geometryChanged() }
                 })
             }
             .axisBehavior(.verticalPreferred)
             .visibilityPriority(.high)
-            .hidden(onBack == nil || verticalEdge == nil)
+            .hidden(onBack == nil ? actions == nil || showsInlineCleanControl : verticalEdge == nil)
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
@@ -413,6 +260,7 @@ struct DYNativeVideoActions: View {
                     .environment(\.colorScheme, .dark)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.video.actions")
+                    .measureAIBubbleAnchor(onBack == nil && !isClean ? bubbleAnchors : nil, role: \.capsule, path: .native)
                     .padding(.bottom, standaloneBottomClearance)
                     .frame(height: slotHeight, alignment: .bottom)
                     .modifier(DYHoldBoostArea(control: actions.boost))
@@ -433,9 +281,11 @@ extension EnvironmentValues {
 
 @MainActor
 final class DYAIBubbleAnchors {
-    var railControls = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
+    var clean = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
     var capsule = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
-    var dock = DYAIBubbleCandidates<DYAIBubbleAnchor.Marker>()
+    weak var dock: UITabBar? {
+        didSet { if dock !== oldValue { geometryChanged() } }
+    }
     fileprivate weak var probe: DYAIBubblePositionReader.Probe?
 
     func geometryChanged() { probe?.resync() }
@@ -462,22 +312,17 @@ struct DYAIBubbleCandidates<Marker: AnyObject> {
         return contained
     }
 
-    func visible(using measure: (Marker) -> CGRect?) -> [(marker: Marker, frame: CGRect)] {
-        entries.reversed().compactMap { entry in
-            guard let marker = entry.marker, let frame = measure(marker) else { return nil }
-            return (marker, frame)
+    func matchingPair<Path: Equatable>(with capsules: Self, path: (Marker) -> Path,
+                                       visibleFrame: (Marker) -> CGRect?)
+        -> (clean: Marker, cleanFrame: CGRect, capsuleFrame: CGRect)? {
+        let visibleCapsules = capsules.entries.reversed().compactMap { entry -> (path: Path, frame: CGRect)? in
+            guard let marker = entry.marker, let frame = visibleFrame(marker) else { return nil }
+            return (path(marker), frame)
         }
-    }
-
-    func matchingRail(with capsules: Self, workID: (Marker) -> String?, visibleFrame: (Marker) -> CGRect?)
-        -> (last: Marker, lastFrame: CGRect, capsuleFrame: CGRect, hitAreas: [CGRect])? {
-        let visibleControls = visible(using: visibleFrame)
-        let visibleCapsules = capsules.visible(using: visibleFrame)
-        for capsule in visibleCapsules {
-            guard let id = workID(capsule.marker) else { continue }
-            let controls = visibleControls.filter { workID($0.marker) == id && capsule.frame.contains($0.frame) }
-            guard let last = controls.max(by: { $0.frame.maxY < $1.frame.maxY }) else { continue }
-            return (last.marker, last.frame, capsule.frame, visibleControls.map(\.frame) + visibleCapsules.map(\.frame))
+        for entry in entries.reversed() {
+            guard let clean = entry.marker, let cleanFrame = visibleFrame(clean),
+                  let capsule = visibleCapsules.first(where: { $0.path == path(clean) }) else { continue }
+            return (clean, cleanFrame, capsule.frame)
         }
         return nil
     }
@@ -486,11 +331,10 @@ struct DYAIBubbleCandidates<Marker: AnyObject> {
 extension View {
     func measureAIBubbleAnchor(_ anchors: DYAIBubbleAnchors?,
                                role: DYAIBubbleAnchor.Role,
-                               workID: String? = nil,
-                               boost: DYBoostControl? = nil) -> some View {
+                               path: DYAIBubbleAnchor.Path, boost: DYBoostControl? = nil) -> some View {
         background {
             if let anchors {
-                DYAIBubbleAnchor(anchors: anchors, role: role, workID: workID, boost: boost)
+                DYAIBubbleAnchor(anchors: anchors, role: role, path: path, boost: boost)
             }
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { _ in anchors?.geometryChanged() }
@@ -498,17 +342,18 @@ extension View {
 }
 
 struct DYAIBubbleAnchor: UIViewRepresentable {
+    enum Path { case inline, native }
     typealias Role = ReferenceWritableKeyPath<DYAIBubbleAnchors, DYAIBubbleCandidates<Marker>>
     let anchors: DYAIBubbleAnchors
     let role: Role
-    var workID: String? = nil
+    let path: Path
     var boost: DYBoostControl? = nil
 
     final class Marker: UIView {
+        var path: Path = .inline
         weak var boost: DYBoostControl?
         weak var anchors: DYAIBubbleAnchors?
         var role: Role?
-        var workID: String?
         private var lastFrame: CGRect?
 
         override func didMoveToWindow() {
@@ -549,11 +394,11 @@ struct DYAIBubbleAnchor: UIViewRepresentable {
 
     func updateUIView(_ view: Marker, context: Context) {
         if view.anchors !== anchors || view.role != role { view.unregister() }
-        let changed = view.workID != workID || view.boost !== boost
+        let changed = view.path != path || view.boost !== boost
+        view.path = path
         view.boost = boost
         view.anchors = anchors
         view.role = role
-        view.workID = workID
         view.register(needsResync: changed)
     }
 
@@ -568,23 +413,36 @@ private enum DYAIBubbleFit {
     static let side: CGFloat = 44
     private static let gap: CGFloat = 4
     private static let showBuffer: CGFloat = 8
+    private static let columnTolerance: CGFloat = 2
 
     static func visibleFrame(_ frame: CGRect, window: CGRect, clipping: [CGRect]) -> CGRect? {
         let visible = clipping.reduce(frame.intersection(window)) { $0.intersection($1) }
         return visible.isEmpty ? nil : visible
     }
 
-    static func frame(railEnd: CGRect, capsule: CGRect, hitAreas: [CGRect], docks: [CGRect], window: CGRect,
-                      reserved: [CGRect], wasVisible: Bool) -> CGRect? {
-        let candidate = CGRect(x: railEnd.midX - side / 2, y: capsule.maxY + gap, width: side, height: side)
+    static func frame(clean: CGRect, capsule: CGRect, dock: (raw: CGRect, visible: CGRect)?,
+                      window: CGRect, reserved: [CGRect], wasVisible: Bool, usesNativeBar: Bool) -> CGRect? {
+        // Toolbar glass draws a circle around the shorter measured content; space from its visible bottom.
+        let cleanBottom = max(clean.maxY, clean.midY + max(clean.width, clean.height) / 2)
+        let candidate = CGRect(x: clean.midX - side / 2, y: cleanBottom + gap, width: side, height: side)
         let requiredGap = gap + (wasVisible ? 0 : showBuffer)
-        guard window.contains(candidate), !hitAreas.contains(where: candidate.intersects),
-              !reserved.contains(where: candidate.intersects) else { return nil }
-        for dock in docks where dock.maxX > candidate.minX && dock.minX < candidate.maxX {
-            guard !candidate.intersects(dock) else { return nil }
-            if dock.minY >= candidate.maxY, dock.minY - candidate.maxY < requiredGap { return nil }
+        guard capsule.minY - candidate.maxY >= requiredGap,
+              window.contains(candidate), !reserved.contains(where: candidate.intersects) else { return nil }
+
+        if let dock, !isSharedColumn(dock.raw, clean: clean, capsule: capsule, usesNativeBar: usesNativeBar),
+           dock.visible.minX < candidate.maxX && dock.visible.maxX > candidate.minX {
+            guard !candidate.intersects(dock.visible) else { return nil }
+            if dock.visible.minY >= candidate.maxY && dock.visible.minY - candidate.maxY < requiredGap { return nil }
         }
         return candidate
+    }
+
+    private static func isSharedColumn(_ dock: CGRect, clean: CGRect, capsule: CGRect, usesNativeBar: Bool) -> Bool {
+        // UITabBar can report the full shared vertical column. Classify its original width before clipping.
+        usesNativeBar && dock.width <= max(clean.width, capsule.width) * 2
+            && dock.minX < clean.maxX && dock.maxX > clean.minX
+            && dock.minX < capsule.maxX && dock.maxX > capsule.minX
+            && dock.minY <= clean.minY + columnTolerance && dock.maxY >= capsule.maxY - columnTolerance
     }
 }
 
@@ -652,6 +510,8 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         var onChange: ((Placement?) -> Void)?
         private var placement: Placement?
         private var lastFrame: CGRect?
+        private weak var observedDock: UITabBar?
+        private var dockObservations: [NSKeyValueObservation] = []
         private var displayLink: CADisplayLink?
         private var sampleStartedAt: CFTimeInterval = 0
         private var sampleUntil: CFTimeInterval = 0
@@ -693,6 +553,7 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         }
 
         func resync() {
+            observeDock(window == nil ? nil : anchors?.dock)
             refresh()
             guard window != nil, anchors != nil else { return }
             let now = CACurrentMediaTime()
@@ -718,9 +579,22 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
 
         func stopTracking() {
             stopSampling()
+            observeDock(nil)
             if anchors?.probe === self { anchors?.probe = nil }
             anchors = nil
             onChange = nil
+        }
+
+        private func observeDock(_ dock: UITabBar?) {
+            if let dock, observedDock === dock { return }
+            dockObservations.removeAll()
+            observedDock = dock
+            guard let dock else { return }
+            dockObservations = [
+                dock.layer.observe(\.bounds) { [weak self] _, _ in DispatchQueue.main.async { self?.resync() } },
+                dock.layer.observe(\.position) { [weak self] _, _ in DispatchQueue.main.async { self?.resync() } },
+                dock.layer.observe(\.isHidden) { [weak self] _, _ in DispatchQueue.main.async { self?.resync() } }
+            ]
         }
 
         private func refresh() {
@@ -734,21 +608,22 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         }
 
         private func measure() -> Placement? {
-            guard #available(iOS 27.1, *), let window, !bounds.isEmpty, let anchors else { return nil }
-            let measure = { (marker: DYAIBubbleAnchor.Marker) in self.visibleFrame(of: marker, in: window) }
-            guard let rail = anchors.railControls.matchingRail(with: anchors.capsule, workID: \.workID, visibleFrame: measure) else { return nil }
-            let dockFrames = anchors.dock.visible(using: measure).map(\.frame)
+            guard #available(iOS 27.1, *), let window, !bounds.isEmpty, let anchors, let dock = anchors.dock,
+                  dock.window === window,
+                  let pair = anchors.clean.matchingPair(with: anchors.capsule, path: \.path,
+                                                        visibleFrame: { measuredFrame(of: $0, in: window)?.visible })
+            else { return nil }
+            let dockFrame = measuredFrame(of: dock, in: window)
             let reserved = window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion)
-            guard let frame = DYAIBubbleFit.frame(railEnd: rail.lastFrame, capsule: rail.capsuleFrame,
-                                                 hitAreas: rail.hitAreas, docks: dockFrames,
+            guard let frame = DYAIBubbleFit.frame(clean: pair.cleanFrame, capsule: pair.capsuleFrame, dock: dockFrame,
                                                  window: window.bounds, reserved: reserved.filter(\.isActive).map(\.frame),
-                                                 wasVisible: placement != nil) else { return nil }
+                                                 wasVisible: placement != nil, usesNativeBar: pair.clean.path == .native) else { return nil }
             let localFrame = convert(frame, from: window)
             guard bounds.contains(localFrame) else { return nil }
-            return Placement(frame: localFrame, boost: rail.last.boost)
+            return Placement(frame: localFrame, boost: pair.clean.boost)
         }
 
-        private func visibleFrame(of view: UIView, in window: UIWindow) -> CGRect? {
+        private func measuredFrame(of view: UIView, in window: UIWindow) -> (raw: CGRect, visible: CGRect)? {
             guard view.window === window,
                   !sequence(first: view, next: \.superview).contains(where: {
                       $0.isHidden || ($0.layer.presentation()?.opacity ?? Float($0.alpha)) < 0.01
@@ -761,7 +636,9 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
             }
             let clipping = sequence(first: view, next: \.superview).dropFirst()
                 .filter(\.clipsToBounds).map(windowFrame)
-            return DYAIBubbleFit.visibleFrame(windowFrame(view), window: window.bounds, clipping: clipping)
+            let raw = windowFrame(view)
+            guard let visible = DYAIBubbleFit.visibleFrame(raw, window: window.bounds, clipping: clipping) else { return nil }
+            return (raw, visible)
         }
     }
 }
@@ -873,30 +750,5 @@ struct DYAuthorFollowMark: View {
         .overlay {
             if busy { ProgressView().controlSize(.mini).tint(.white) }
         }
-    }
-}
-
-@available(iOS 27.1, *)
-struct DYClassicBottomBarHost<More: View>: View {
-    let tab: DYMainTab
-    let unread: Int
-    let immersive: Bool
-    let onSelect: (DYMainTab) -> Void
-    let onImmersive: () -> Void
-    var bubbleAnchors: DYAIBubbleAnchors? = nil
-    @ViewBuilder let more: () -> More
-    var body: some View {
-        GeometryReader { g in
-            DYClassicBottomBar(tab: tab, unread: unread, immersive: immersive, onSelect: onSelect,
-                               onImmersive: onImmersive, more: more)
-                .padding(.leading, g.safeAreaInsets.leading)
-                .frame(width: g.size.width + g.safeAreaInsets.leading + g.safeAreaInsets.trailing)
-                .measureAIBubbleAnchor(bubbleAnchors, role: \.dock)
-                .offset(x: -g.safeAreaInsets.leading)
-                .frame(maxHeight: .infinity, alignment: .bottom)
-        }
-        .frame(height: DYClassicBottomBarHeight)
-        .padding(.bottom, 4)
-        .ignoresSafeArea(.container, edges: .bottom)
     }
 }

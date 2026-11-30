@@ -63,6 +63,18 @@ if failures.isEmpty {
 
 
 class ClassicChannelNavigationTests(unittest.TestCase):
+    def test_native_tab_navigation_and_header(self):
+        classic = FEED.split("struct DYClassicFeedScreen:", 1)[1].split("struct DYUpstreamVideoPage:", 1)[0]
+        tabs = classic.split("private var classicTabs:", 1)[1].split("private var layoutRoot:", 1)[0]
+        self.assertIn("TabView(selection:", tabs)
+        for title, tab in (("我的", "mine"), ("消息", "messages"), ("首页", "home")):
+            self.assertRegex(tabs, rf'Tab\("{title}", systemImage: "[^"]+", value: DYMainTab\.{tab}\)')
+        self.assertIn("DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }", tabs)
+        self.assertIn("DYSystemTabBar(hidden: hidesVideoChrome || cleanScreen)", tabs)
+        header = classic.split(".accessibilityIdentifier(\"douyin.feed.header\")", 1)[0]
+        self.assertIn("DYVideoMoreMenu(extras: AnyView(moreExtrasMenu))", header)
+        self.assertNotIn("moreExtrasMenu", tabs)
+
     def test_selection_and_drag(self):
         start = FEED.index(START)
         end = FEED.index(END, start)

@@ -35,7 +35,6 @@ struct DYSettingsScreen: View {
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
     @State private var showsLandscapeHelp = false
     @State private var cacheBytes: Int64?
-    @State private var feedback = FCFeedbackStore.shared
 
     private var accent: Color { theme.accent.color(for: scheme) }
     private var ambientOn: Binding<Bool> {
@@ -191,25 +190,6 @@ struct DYSettingsScreen: View {
                     }
                     .accessibilityIdentifier("settings.storage")
                 } header: { Text("存储") }
-
-                Section {
-                    NavigationLink { FCFeedbackScreen() } label: {
-                        DDSettingRow(icon: "exclamationmark.bubble.fill", tint: .orange, title: "问题反馈", subtitle: "遇到 Bug 或有建议，告诉开发者") { EmptyView() }
-                    }
-                    .accessibilityIdentifier("settings.feedback")
-                    NavigationLink { FCMyFeedbackScreen() } label: {
-                        DDSettingRow(icon: "tray.full.fill", tint: .blue, title: "我的反馈",
-                                     subtitle: feedback.unreadCount > 0 ? "有 \(feedback.unreadCount) 条新进度" : nil) {
-                            if feedback.unreadCount > 0 {
-                                Text("\(feedback.unreadCount)").font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
-                                    .frame(minWidth: 20, minHeight: 20).background(accent, in: Capsule())
-                            } else if feedback.records.count > 0 {
-                                Text("\(feedback.records.count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .accessibilityIdentifier("settings.myFeedback")
-                } header: { Text("反馈") }
 
                 Section {
                     NavigationLink {

@@ -442,6 +442,9 @@ final class DouDuoUITests: XCTestCase {
         }
         attach(app, "share-\(mode)-destination")
         if mode == "duoClassic" {
+            if #available(iOS 27.1, *) {
+                assertClassicChatComposerClearsBars(app, keepsTabBar: true)
+            }
             app.buttons["douyin.messages.back"].tap()
             let row = app.buttons.matching(identifier: "douyin.conversation.row").firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 8))
@@ -5727,10 +5730,13 @@ extension DouDuoUITests {
         XCTAssertNotEqual(current.label, refreshed)
         let second = current.label
         let home = app.buttons["首页"].firstMatch
-        home.tap()
+        let refreshCount = app.staticTexts["douyin.refreshCount"].firstMatch
+        XCTAssertTrue(refreshCount.waitForExistence(timeout: 5))
+        let beforeSingleTap = refreshCount.label
         home.tap()
         Thread.sleep(forTimeInterval: 2)
-        XCTAssertEqual(current.label, second, "Dock reselection must not change the video")
+        XCTAssertEqual(current.label, second, "A single Home reselection must not change the video")
+        XCTAssertEqual(refreshCount.label, beforeSingleTap, "A single Home reselection must not refresh")
         let mine = app.buttons["我的"].firstMatch
         if !mine.isHittable { home.tap() }
         mine.tap()
@@ -5749,6 +5755,15 @@ extension DouDuoUITests {
         XCTAssertTrue(waitUntil(timeout: 75) { recommend.value as? String == "已选择" })
         XCTAssertNotEqual(current.label, second, "Successful online refresh must replace the current recommendation")
         print("REFRESH_ONLINE window=\(window.frame) before=\(second) after=\(current.label)")
+
+        guard let beforeDoubleTap = Int(refreshCount.label) else {
+            XCTFail("The refresh counter must be readable")
+            return
+        }
+        let expected = String(beforeDoubleTap + 1)
+        home.doubleTap()
+        XCTAssertTrue(wait(label: expected, on: refreshCount, timeout: 5), "Double-tapping Home must request a refresh")
+        XCTAssertFalse(waitUntil(timeout: 1) { refreshCount.label != expected }, "A Home double tap must request exactly one refresh")
         pauseRegressionVideo(app)
         attach(app, "regression-refresh")
     }
@@ -6007,6 +6022,81 @@ extension DouDuoUITests {
 }
 
 extension DouDuoUITests {
+    func testClassicMessagesTabComposerClearsNativeBar() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("经典私信原生栏需要 iOS 27.1") }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = ["DOUDUO_CHROME_MODE": "duoClassic", "DOUDUO_HASHTAG_FIXTURE": "1",
+                                 "DOUDUO_MESSAGE_FIXTURE": "1"]
+        app.launchArguments = ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO",
+                               "-douduo_dismissed_update_v1", "9.9.9", "-duoduomain_tab_v1", "首页"]
+        addTeardownBlock { app.terminate() }
+        app.launch()
+
+        let home = app.buttons["首页"].firstMatch
+        XCTAssertTrue(home.waitForExistence(timeout: 20))
+        let messages = app.buttons["消息"].firstMatch
+        if !messages.isHittable { home.tap() }
+        XCTAssertTrue(waitUntil(timeout: 5) { messages.isHittable })
+        messages.tap()
+        let row = app.buttons.matching(identifier: "douyin.conversation.row")
+            .matching(NSPredicate(format: "label CONTAINS %@", "青禾")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+
+        assertClassicChatComposerClearsBars(app, keepsTabBar: false)
+    }
+
+    private func assertClassicChatComposerClearsBars(_ app: XCUIApplication, keepsTabBar: Bool) {
+        let editor = app.textViews["douyin.messages.composer.editor"].firstMatch
+        let keyboard = app.keyboards.firstMatch
+        let hide = app.buttons["douyin.messages.composer.hideKeyboard"].firstMatch
+        let tabBars = app.tabBars
+        let categoryBars = app.descendants(matching: .any).matching(identifier: "douyin.messages.rail")
+        let categoryButtons = ["interactive", "fans", "system", "stranger"].map {
+            app.buttons["douyin.messages.rail.\($0)"].firstMatch
+        }
+        let tabButtons = ["我的", "消息", "首页"].map { app.buttons[$0].firstMatch }
+
+        func visibleFrame(_ element: XCUIElement) -> CGRect? {
+            guard element.exists else { return nil }
+            let frame = element.frame.intersection(app.windows.firstMatch.frame)
+            return frame.isEmpty ? nil : frame
+        }
+
+        func composerClearsBars(keyboardOpen: Bool) -> Bool {
+            guard editor.isHittable, !keyboardOpen || hide.isHittable else { return false }
+            let input = keyboardOpen ? editor.frame.union(hide.frame) : editor.frame
+            let bars = (tabBars.allElementsBoundByIndex + categoryBars.allElementsBoundByIndex).compactMap(visibleFrame)
+            let buttons = (tabButtons + categoryButtons).filter { $0.exists && $0.isHittable }.map(\.frame)
+            return (bars + buttons).allSatisfy { input.intersection($0).isEmpty }
+                && (!keyboardOpen || input.maxY <= keyboard.frame.minY + 2)
+        }
+
+        func assertComposerClearsBars(keyboardOpen: Bool, _ message: String) {
+            if !keyboardOpen {
+                XCTAssertTrue(waitUntil(timeout: 5) {
+                    categoryBars.allElementsBoundByIndex.contains { visibleFrame($0) != nil }
+                }, "键盘收起时应显示原生分类工具栏")
+            }
+            if keepsTabBar && !keyboardOpen {
+                XCTAssertTrue(waitUntil(timeout: 5) {
+                    tabBars.allElementsBoundByIndex.contains { visibleFrame($0) != nil && $0.isHittable }
+                }, "分享跳转且键盘收起时，原生标签栏应可见且可点")
+            }
+            XCTAssertTrue(waitUntil(timeout: 5) { composerClearsBars(keyboardOpen: keyboardOpen) }, message)
+        }
+
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        assertComposerClearsBars(keyboardOpen: keyboard.exists, "输入区应避开可见的原生标签栏和分类工具栏")
+        if !keyboard.exists { editor.tap() }
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        assertComposerClearsBars(keyboardOpen: true, "输入框和收键盘按钮都应避开标签栏、分类工具栏和键盘")
+        hide.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        assertComposerClearsBars(keyboardOpen: false, "收起键盘后输入区应避开可见的原生栏")
+    }
+
     /// 离线聊天样张，不联网、不发送。
     func testChatKeyboardLiftsComposerAndCanDismiss() throws {
         continueAfterFailure = false
