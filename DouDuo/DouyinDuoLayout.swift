@@ -72,6 +72,11 @@ enum DYDuoMetrics {
         max(max(containerInset - 16, 8), windowBottomInset - 8)
     }
 
+    static func shortVideoSeekBandHeight(progressBottomPadding: CGFloat, chromeBottom: CGFloat, scale: CGFloat) -> CGFloat {
+        let lineFromBottom = chromeBottom + progressBottomPadding + 8 * scale
+        return max(64, lineFromBottom + max(22, 28 * scale))
+    }
+
     static func bottomSafeAreaOverlap(in proxy: GeometryProxy) -> CGFloat {
         guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows).first(where: \.isKeyWindow) else { return 0 }
@@ -266,13 +271,21 @@ struct DYRailInputLock: ViewModifier {
 
 /// Read the system bar edge beside the controls; older systems keep the trailing rail.
 struct DYAdaptiveActionRail<Content: View>: View {
-    @ViewBuilder var content: (HorizontalEdge) -> Content
+    private let content: (HorizontalEdge, Bool) -> Content
+
+    init(@ViewBuilder content: @escaping (HorizontalEdge) -> Content) {
+        self.content = { edge, _ in content(edge) }
+    }
+
+    init(@ViewBuilder systemColumnContent: @escaping (HorizontalEdge, Bool) -> Content) {
+        content = systemColumnContent
+    }
 
     var body: some View {
         if #available(iOS 27.1, *) {
             DYSystemActionRail(content: content)
         } else {
-            content(.trailing)
+            content(.trailing, false)
         }
     }
 }
@@ -280,19 +293,155 @@ struct DYAdaptiveActionRail<Content: View>: View {
 @available(iOS 27.1, *)
 private struct DYSystemActionRail<Content: View>: View {
     @Environment(\.toolbarVerticalEdge) private var systemEdge
-    @ViewBuilder var content: (HorizontalEdge) -> Content
+    let content: (HorizontalEdge, Bool) -> Content
 
-    private var edge: HorizontalEdge {
+    private var edge: HorizontalEdge? {
         #if DEBUG
         if ProcessInfo.processInfo.environment["DOUDUO_RAIL_EDGE"] == "leading" { return .leading }
         #endif
-        return systemEdge ?? .trailing
+        return systemEdge
     }
 
-    var body: some View { content(edge) }
+    var body: some View { content(edge ?? .trailing, edge != nil) }
 }
 
 // MARK: - 折痕 / 摄像头：整组小幅平移，不大挪
+
+enum DYRailCapsuleDensity: Sendable {
+    case full, compact
+}
+
+enum DYShortVideoRailFit {
+    static func resolve(fullRail: CGRect, compactHeight: CGFloat, occlusions: [CGRect],
+                        usableBottom: CGFloat, previous: DYRailCapsuleDensity)
+        -> (density: DYRailCapsuleDensity, offset: CGFloat, cleared: Bool) {
+        let full = avoidOcclusions(rail: fullRail, occlusions: occlusions, usableBottom: usableBottom)
+        guard compactHeight < fullRail.height else { return (.full, full.offset, full.cleared) }
+
+        // Restore counts once the full rail can also clear eight points of extra occlusion.
+        let canRestore = previous == .full || avoidOcclusions(
+            rail: fullRail,
+            occlusions: occlusions.filter { !$0.isEmpty }.map {
+                CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height + 8)
+            },
+            usableBottom: usableBottom
+        ).cleared
+        if full.cleared && canRestore { return (.full, full.offset, true) }
+
+        let compactRail = CGRect(x: fullRail.minX, y: fullRail.maxY - compactHeight,
+                                 width: fullRail.width, height: compactHeight)
+        let compact = avoidOcclusions(rail: compactRail, occlusions: occlusions, usableBottom: usableBottom)
+        return (.compact, compact.offset, compact.cleared)
+    }
+
+    static func avoidOcclusions(rail: CGRect, occlusions: [CGRect], usableBottom: CGFloat)
+        -> (offset: CGFloat, cleared: Bool) {
+        let column = occlusions.filter { !$0.isEmpty && $0.minX < rail.maxX && $0.maxX > rail.minX }
+        let verticalSpace = max(0, usableBottom - rail.maxY)
+        var offset: CGFloat = 0
+        for region in column.sorted(by: { $0.minY < $1.minY }) {
+            let shifted = rail.offsetBy(dx: 0, dy: offset)
+            if shifted.minY < region.maxY && shifted.maxY > region.minY {
+                offset = min(verticalSpace, region.maxY - rail.minY)
+            }
+        }
+        let shifted = rail.offsetBy(dx: 0, dy: offset)
+        let cleared = !column.contains { shifted.minY < $0.maxY && shifted.maxY > $0.minY }
+        return (offset, cleared)
+    }
+}
+
+enum DYClassicRailDensity: String {
+    case full, compact
+
+    static let avatarHeight: CGFloat = 52
+    static let rowCount = 4
+    static let spacing: CGFloat = 4
+    static let verticalPadding: CGFloat = 5
+
+    var rowHeight: CGFloat { self == .compact ? 36 : 50 }
+    var capsuleHeight: CGFloat {
+        Self.avatarHeight + CGFloat(Self.rowCount) * (rowHeight + Self.spacing) + 2 * Self.verticalPadding
+    }
+
+    func fitting(availableHeight: CGFloat, minimumGap: CGFloat, restoreGap: CGFloat) -> Self {
+        let requiredGap = self == .full ? minimumGap : restoreGap
+        return availableHeight - Self.full.capsuleHeight >= requiredGap ? .full : .compact
+    }
+}
+
+struct DYShortVideoRailOcclusion: Equatable, Sendable {
+    var occlusions: [CGRect] = []
+    var usableBottom: CGFloat = 0
+    var leftInset: CGFloat = 0
+    var rightInset: CGFloat = 0
+
+    @available(iOS 27.1, *)
+    static func read(in pane: GeometryProxy, progressClearance: CGFloat, windowSafeFrame: CGRect?,
+                     layoutDirection: LayoutDirection) -> Self {
+        let frame = pane.frame(in: .global)
+        var occlusions = pane.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed)
+            .filter(\.isActive).map { $0.frame.offsetBy(dx: frame.minX, dy: frame.minY) }
+        #if DEBUG
+        if let fakeIsland = DYFakeIsland.frame { occlusions.append(fakeIsland) }
+        #endif
+        let safe = windowSafeFrame.flatMap { $0.isEmpty ? nil : $0 } ?? frame
+        let insets = pane.safeAreaInsets
+        let rtl = layoutDirection == .rightToLeft
+        let safeArea = max(insets.bottom, frame.maxY - safe.maxY)
+        return Self(occlusions: occlusions, usableBottom: frame.maxY - max(safeArea, progressClearance),
+                    leftInset: max(rtl ? insets.trailing : insets.leading, safe.minX - frame.minX),
+                    rightInset: max(rtl ? insets.leading : insets.trailing, frame.maxX - safe.maxX))
+    }
+}
+
+@available(iOS 27.1, *)
+struct DYShortVideoColumnRail<Content: View>: View {
+    let occlusion: DYShortVideoRailOcclusion
+    let fullHeight: CGFloat
+    let compactHeight: CGFloat
+    let railEdge: HorizontalEdge?
+    @ViewBuilder var content: (DYRailCapsuleDensity) -> Content
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var placement = Placement()
+
+    private struct Placement: Equatable, Sendable {
+        var density: DYRailCapsuleDensity = .full
+        var offset: CGSize = .zero
+    }
+
+    var body: some View {
+        content(placement.density)
+            .fixedSize()
+            .offset(placement.offset)
+            .background {
+                Color.clear.onGeometryChange(for: Placement.self) { proxy in
+                    let frame = proxy.frame(in: .global)
+                    // Both densities share the same unshifted bottom, even while the rows resize.
+                    let full = CGRect(x: frame.minX, y: frame.maxY - fullHeight, width: frame.width, height: fullHeight)
+                    let fit = DYShortVideoRailFit.resolve(fullRail: full, compactHeight: compactHeight,
+                                                         occlusions: occlusion.occlusions, usableBottom: occlusion.usableBottom,
+                                                         previous: placement.density)
+                    let offset = DYReservedNudge.offset(in: proxy, railEdge: railEdge, layoutDirection: layoutDirection,
+                                                        occlusionOffset: fit.offset)
+                    return Placement(density: fit.density, offset: offset)
+                } action: { placement = $0 }
+            }
+    }
+}
+
+#if DEBUG
+enum DYFakeIsland {
+    static let frame: CGRect? = {
+        guard let value = ProcessInfo.processInfo.environment["DOUDUO_FAKE_ISLAND"] else { return nil }
+        let fields = value.split(separator: ",", omittingEmptySubsequences: false)
+        let coordinates = fields.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard fields.count == 4, coordinates.count == 4,
+              coordinates.allSatisfy(\.isFinite), coordinates[2] > 0, coordinates[3] > 0 else { return nil }
+        return CGRect(x: coordinates[0], y: coordinates[1], width: coordinates[2], height: coordinates[3])
+    }()
+}
+#endif
 
 /// 自定义按钮栏避开 active 的 occlusion（外屏摄像头）和 division（折痕）。
 /// 测量放在未平移的布局框上，平移只作用于内容，避免来回抖。
@@ -337,16 +486,22 @@ private struct DYRailReservedNudgeBox<Content: View>: View {
 enum DYReservedNudge {
     /// 在视图自己的坐标里，把和遮挡区相交的部分挪到最近的一侧。摄像头优先向下，符合外屏「小幅下移」。
     static func offset(in proxy: GeometryProxy, railEdge: HorizontalEdge? = nil,
-                       layoutDirection: LayoutDirection = .leftToRight, verticalSpace: ClosedRange<CGFloat>? = nil) -> CGSize {
+                       layoutDirection: LayoutDirection = .leftToRight, verticalSpace: ClosedRange<CGFloat>? = nil,
+                       occlusionOffset: CGFloat? = nil) -> CGSize {
         let local = CGRect(origin: .zero, size: proxy.size)
         guard local.width > 1, local.height > 1 else { return .zero }
         var box = local
         var acc = CGSize.zero
-        for region in proxy.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed) where region.isActive && region.frame.intersects(box) {
-            let d = clear(box, region.frame, preferDown: true, railEdge: railEdge, layoutDirection: layoutDirection, verticalSpace: verticalSpace.map { ($0.lowerBound - acc.height)...($0.upperBound - acc.height) })
-            acc.width += d.width
-            acc.height += d.height
-            box = box.offsetBy(dx: d.width, dy: d.height)
+        if let occlusionOffset {
+            acc.height = occlusionOffset
+            box = box.offsetBy(dx: 0, dy: occlusionOffset)
+        } else {
+            for region in proxy.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed) where region.isActive && region.frame.intersects(box) {
+                let d = clear(box, region.frame, preferDown: true, railEdge: railEdge, layoutDirection: layoutDirection, verticalSpace: verticalSpace.map { ($0.lowerBound - acc.height)...($0.upperBound - acc.height) })
+                acc.width += d.width
+                acc.height += d.height
+                box = box.offsetBy(dx: d.width, dy: d.height)
+            }
         }
         for region in proxy.reservedRegions(kind: .division, layoutDirectionBehavior: .fixed) where region.isActive && region.frame.intersects(box) {
             let d = clear(box, region.frame, preferDown: false, railEdge: railEdge, layoutDirection: layoutDirection, verticalSpace: verticalSpace.map { ($0.lowerBound - acc.height)...($0.upperBound - acc.height) })

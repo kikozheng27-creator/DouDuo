@@ -24,8 +24,14 @@ check("touching" not in stage and "lastTouch = Date()" in stage and "func touche
 check("DYTouchpadHold.shared.composing = busy" in feed and "replyTo != nil || !draft.isEmpty" not in feed, "存着的草稿不挡触控板，只有选了回复对象才挡")
 check(".background(DYTouchSniffer" in stage and "cancelsTouchesInView = false" in pad and "shouldRecognizeSimultaneouslyWith" in pad,
       "碰评论区重新计时且不拦截评论区手势")
-check("DYTouchpadPane(onTap: {" in stage and "padShown = false" in stage[stage.index("DYTouchpadPane(onTap: {"):stage.index("DYTouchpadPane(onTap: {")+320],
-      "单击触控板回评论")
+tap = stage.split("DYTouchpadPane(onTap: {", 1)[1].split("}, onPage:", 1)[0]
+reveal = stage.split("private func revealPadComments()", 1)[1].split("fileprivate func armPad()", 1)[0]
+check("revealPadComments()" in tap and "padShown = false" in reveal, "单击触控板回评论")
+ai_open = stage.split(".onReceive(aiHost?.openAI.eraseToAnyPublisher()", 1)[1].split(".onReceive", 1)[0]
+check("guard padActive, aweme?.id == id, aiHost?.selectedID == id else { return }" in ai_open
+      and "revealPadComments()" in ai_open and "showComments" not in ai_open
+      and "lastTouch = Date()" in reveal and "armPad()" in reveal,
+      "点当前作品 AI 时退出触控板并重计时，即使评论开关没有变化")
 check(stage.index("DYTouchpadPane(onTap:") < stage.index(".dyDeskLight(layout.resident"), "倒影在触控板上方投（黑底上看得见）")
 check("Color.black" in pad and "DYCornerBrackets()" in pad, "黑底 + 四角取景框")
 # 1B 手势

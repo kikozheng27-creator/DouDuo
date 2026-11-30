@@ -3584,8 +3584,19 @@ final class DouDuoUITests: XCTestCase {
         XCTAssertTrue(waitBadge(app, "1.5×", timeout: 8), "选 1.5 倍后当前视频应立刻 1.5×")
         sleep(3)
         attach(app, "quick-speed-applied")
-        let fit = app.buttons.matching(identifier: "douyin.fit").allElementsBoundByIndex.first { $0.isHittable }
-        XCTAssertNotNil(fit, "搜索下面应有铺满按钮")
+        let fitMode = app.staticTexts.matching(identifier: "douyin.video.fitMode").firstMatch
+        XCTAssertTrue(fitMode.waitForExistence(timeout: 5))
+        let originalFitMode = fitMode.label
+        func toggleFitInMore() {
+            more[0].tap()
+            let fit = app.descendants(matching: .any).matching(identifier: "douyin.quick.fit").firstMatch
+            XCTAssertTrue(fit.waitForExistence(timeout: 5), "「更多」第一层应有铺满宽度开关")
+            fit.tap()
+        }
+        toggleFitInMore()
+        XCTAssertTrue(wait(label: originalFitMode == "fill" ? "fit" : "fill", on: fitMode, timeout: 5))
+        toggleFitInMore()
+        XCTAssertTrue(wait(label: originalFitMode, on: fitMode, timeout: 5))
     }
 
     /// 复现：滑到下一条视频后，在「更多」里改倍速，当前视频应立刻变速（看 ddlog 里的 DDRATETEST）。
@@ -3640,19 +3651,18 @@ final class DouDuoUITests: XCTestCase {
             XCTAssertFalse(q.isEmpty, "\(id) 不可点")
             return q.first?.frame ?? .zero
         }
-        let ids = ["douyin.like", "douyin.comments", "douyin.collect", "douyin.search", "douyin.fit"]
+        let ids = ["douyin.like", "douyin.comments", "douyin.collect", "douyin.search", "douyin.rail.ai"]
         let f = ids.map(frame)
         print("DDRAIL frames=\(f)")
         for r in f { XCTAssertEqual(r.midX, f[0].midX, accuracy: 1.0, "水平没对齐") }
-        // 有数字的三个按钮之间等距；无数字的搜索/铺满之间更紧（没有文字那一截）
+        // 有数字的三个按钮之间等距；无数字的搜索与 AI 之间更紧。
         let pitches = zip(f, f.dropFirst()).map { $1.midY - $0.midY }
         print("DDRAIL pitches=\(pitches)")
         XCTAssertEqual(pitches[0], pitches[1], accuracy: 1.0, "赞→评论 与 评论→收藏 间距不等")
         XCTAssertLessThan(pitches[3], pitches[0], "无文字的按钮之间应比有文字的更紧")
-        // 搜索与铺满之间的空隙 = 「图标—文字」间距那一级（约 2~12pt），不再是一整块空白
-        let gapSearchFit = f[4].minY - f[3].maxY
-        print("DDRAIL gapSearchFit=\(gapSearchFit)")
-        XCTAssertLessThanOrEqual(gapSearchFit, 12)
+        let gapSearchAI = f[4].minY - f[3].maxY
+        print("DDRAIL gapSearchAI=\(gapSearchAI)")
+        XCTAssertLessThanOrEqual(gapSearchAI, 12)
         attach(app, "rail-aligned")
     }
 
@@ -4188,11 +4198,11 @@ final class DouDuoUITests: XCTestCase {
             app.buttons.matching(identifier: id).allElementsBoundByIndex.first { $0.isHittable }
         }
         let like = vis("douyin.like")!.frame
-        let fit = vis("douyin.fit")!.frame
+        let ai = vis("douyin.rail.ai")!.frame
         let clean = vis("douyin.cleanScreen")!.frame
         let more = vis("douyin.more")!.frame
-        XCTAssertGreaterThan(clean.minY, fit.maxY)
-        print("DDGEO ring=\(ring.frame) menu=\(menu.frame) like=\(like) fit=\(fit) more=\(more)")
+        XCTAssertGreaterThan(clean.minY, ai.maxY)
+        print("DDGEO ring=\(ring.frame) menu=\(menu.frame) like=\(like) ai=\(ai) more=\(more)")
         // 胶囊整体：赞的上沿 - 8（内边距）= 胶囊上沿；清屏下沿 + 8 = 胶囊下沿
         let capsuleTop = like.minY - 8, capsuleBottom = clean.maxY + 8
         let gapA = capsuleTop - ring.frame.maxY, gapB = more.minY - capsuleBottom

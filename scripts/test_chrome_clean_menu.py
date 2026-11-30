@@ -30,16 +30,16 @@ class ChromeCleanMenuTests(unittest.TestCase):
         self.assertNotIn("#if DEBUG", launch)
         self.assertIn("mode == legacyMode ? DDChromeMode.rail.rawValue : mode", APP)
 
-    def test_clean_button_is_after_fit_in_capsule(self):
+    def test_clean_button_is_after_ai_in_capsule(self):
         page = section(FEED, "struct DYUpstreamVideoPage:", "struct DYClassicVideoPage:")
         actions = section(page, "private func actions(", "private func railSlots(")
-        self.assertIn("DYRailCapsule(slots: railSlots(fg)", actions)
+        self.assertIn("DYRailCapsule(slots: slots ?? railSlots(fg)", actions)
         self.assertIn("blocksTap: { boost.blocksTap }", actions)
         self.assertRegex(actions, r"\.overlay\(alignment: \.bottom\)\s*\{\s*"
                                   r"if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil \{\s*"
                                   r"cleanExitButton\(fg\)")
         slots = section(page, "private func railSlots(", "private func cleanExitButton(")
-        self.assertLess(slots.index("DYRailSlot.fit"), slots.index('"douyin.cleanScreen"'))
+        self.assertLess(slots.index('"douyin.rail.ai"'), slots.index('"douyin.cleanScreen"'))
         self.assertIn("setCleanScreen(true)", slots)
         exit_button = section(page, "private func cleanExitButton(", "private func setCleanScreen(")
         self.assertIn('systemName: "eye"', exit_button)

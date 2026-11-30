@@ -574,17 +574,23 @@ def verify_classic_controls():
     assert capsule.index(".padding(.vertical, 8)") < capsule.index(".ddMediaGlassCapsule()")
     assert capsule.index(".frame(width: DYRailCapsule.columnWidth)") < capsule.index(".modifier(DYHoldBoostArea")
     native = dock.split("struct DYNativeVideoActions:", 1)[1].split("extension EnvironmentValues", 1)[0]
-    assert "private var railHeight: CGFloat { 262 }" in native
+    assert "private var railHeight: CGFloat { capsuleDensity.capsuleHeight }" in native
     assert "private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }" in native
+    budget = native.split("private var capsuleAndBubbleBudget:", 1)[1].split("private var standaloneBottomClearance:", 1)[0]
+    assert "guard hostsNativeBubble, !anchorFrame.isEmpty else { return nil }" in budget
+    assert "(windowHeight - dockClearance - DYAIBubbleFit.cleanBottom(anchorFrame)).rounded(.down)" in budget
     slot = native.split("private var slotHeight: CGFloat {", 1)[1].split("private var cleanButton:", 1)[0]
     assert slot.strip() == """let minimum = railHeight + standaloneBottomClearance
         guard !anchorFrame.isEmpty else { return minimum }
         let preferred = (availableBelowControls - 112 + standaloneBottomClearance).rounded(.down)
-        let dockClearance: CGFloat = onBack == nil ? 90 : 66
-        return max(minimum, min(preferred, availableBelowControls - dockClearance))
+        return max(minimum, min(preferred, (availableBelowControls - dockClearance).rounded(.down)))
     }"""
-    assert r'ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar)' in native
-    assert ".frame(height: slotHeight, alignment: .bottom)" in native
+    assert "private var dockClearance: CGFloat { onBack == nil ? 90 : 66 }" in native
+    cache_height = native.split("private var toolbarSlotHeight:", 1)[1].split("private var slotHeight:", 1)[0]
+    assert "guard hostsNativeBubble else { return slotHeight }" in cache_height
+    assert "max(railHeight, (slotHeight / 4).rounded(.down) * 4)" in cache_height
+    assert r'ToolbarItem(id: "video-actions-\(Int(toolbarSlotHeight))-\(Int(standaloneBottomClearance))-\(capsuleDensity.rawValue)", placement: .bottomBar)' in native
+    assert ".frame(height: toolbarSlotHeight, alignment: .bottom)" in native
     assert "DYAIBubbleOverlay" not in native and "aiButton" not in native and "onOpenAI" not in native
     assert "var bubbleAnchors: DYAIBubbleAnchors? = nil" in native
     assert r".measureAIBubbleAnchor(bubbleAnchors, role: \.clean, path: .inline" in native
@@ -612,8 +618,16 @@ def verify_classic_controls():
     assert "DYAIBubbleFit.frame(clean: pair.cleanFrame, capsule: pair.capsuleFrame, dock: dockFrame," in probe
     assert "usesNativeBar: pair.clean.path == .native" in probe
     assert "Placement(frame: localFrame, boost: pair.clean.boost)" in probe
-    assert r"reserved: reserved.filter(\.isActive).map(\.frame)" in probe and "window.reservedRegions(kind: .division)" in probe
+    assert re.search(r"var reserved = \(window.reservedRegions\(kind: \.division\) \+ window.reservedRegions\(kind: \.occlusion\)\)"
+                     r"\s*\.filter\(\\.isActive\).map\(\\.frame\)", probe)
+    assert "window: window.bounds, reserved: reserved," in probe
     assert "wasVisible: placement != nil" in probe
+    assert "DYAIBubbleVisibility" not in dock
+    publish = probe.split("private func refresh()", 1)[1].split("private func measure()", 1)[0]
+    assert re.search(r"DispatchQueue.main.async \{ \[weak self\] in\s*"
+                     r"guard let self, let onChange = self.onChange else \{ return \}\s*"
+                     r"let next = self.measure\(\)\s*guard next != self.placement else \{ return \}\s*"
+                     r"self.placement = next\s*onChange\(next\)", publish)
     assert "Timer" not in probe and "repeats: true" not in probe
     assert "if view.anchors !== anchors { view.attach(to: anchors) }" in probe
     assert r"dock.layer.observe(\.bounds)" in probe and r"dock.layer.observe(\.position)" in probe

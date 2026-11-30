@@ -7,14 +7,17 @@ struct DYRailSlot {
     var text: String = ""
     let tint: Color
     var label: String? = nil
+    var countActionLabel: String? = nil
     var reservesText = false
     var iconScale: CGFloat = 1
     let action: () -> Void
+    var hasCountRow: Bool { !text.isEmpty || reservesText }
 
-    init(id: String, icon: String, text: String = "", tint: Color, label: String? = nil, reservesText: Bool = false,
+    init(id: String, icon: String, text: String = "", tint: Color, label: String? = nil, countActionLabel: String? = nil,
+         reservesText: Bool = false,
          iconScale: CGFloat = 1, action: @escaping () -> Void) {
         self.id = id; glyph = .symbol(icon); self.text = text; self.tint = tint; self.label = label
-        self.reservesText = reservesText; self.iconScale = iconScale; self.action = action
+        self.countActionLabel = countActionLabel; self.reservesText = reservesText; self.iconScale = iconScale; self.action = action
     }
     init(id: String, glyph: Glyph, text: String = "", tint: Color, label: String? = nil, action: @escaping () -> Void) {
         self.id = id; self.glyph = glyph; self.text = text; self.tint = tint; self.label = label; self.action = action
@@ -29,6 +32,7 @@ struct DYRailCapsule: View {
     let slots: [DYRailSlot]
     var blocksTap: () -> Bool = { false }
     var boost: DYBoostControl? = nil
+    var density: DYRailCapsuleDensity = .full
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @Environment(\.horizontalSizeClass) private var hSize
@@ -40,9 +44,9 @@ struct DYRailCapsule: View {
 
     var body: some View {
         VStack(spacing: theme.media.actionItemSpacing) {
-            ForEach(slots.indices, id: \.self) { i in item(slots[i]) }
+            ForEach(slots, id: \.id) { slot in item(slot) }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, DDRailMetrics.capsulePadding)
         .frame(width: railWidth)
         .ddMediaGlassCapsule()
         .frame(width: Self.columnWidth)
@@ -65,21 +69,24 @@ struct DYRailCapsule: View {
                     }
                 }
                 .frame(width: 34, height: 34)
-                if !slot.text.isEmpty {
+                if density == .full && !slot.text.isEmpty {
                     Text(slot.text).font(.caption2.weight(.medium)).monospacedDigit()
                         .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
             }
-            .frame(width: railWidth, height: slot.text.isEmpty && !slot.reservesText ? 36 : 50, alignment: .top)
+            .frame(width: railWidth, height: DDRailMetrics.rowHeight(hasCount: slot.hasCountRow, density: density), alignment: .top)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(slot.id)
+        let label = density == .compact && !slot.text.isEmpty
+            ? [slot.countActionLabel ?? slot.label, slot.text].compactMap { $0 }.joined(separator: "，")
+            : slot.label
         if let boost {
-            button.modifier(DYHoldBoost(control: boost)).modifier(DYRailSlotLabel(label: slot.label))
+            button.modifier(DYHoldBoost(control: boost)).modifier(DYRailSlotLabel(label: label))
         } else {
-            button.modifier(DYRailSlotLabel(label: slot.label))
+            button.modifier(DYRailSlotLabel(label: label))
         }
     }
 }

@@ -3074,6 +3074,25 @@ private struct DDRailProgressRing: View {
 enum DDRailMetrics {
     static let entryDiameter: CGFloat = DYRailCapsule.width
     static let iconRowHeight: CGFloat = 36
+    static let countRowHeight: CGFloat = 50
+    static let capsulePadding: CGFloat = 8
+    static let videoRailBottomPadding: CGFloat = 56
+
+    static func rowHeight(hasCount: Bool, density: DYRailCapsuleDensity) -> CGFloat {
+        hasCount && density == .full ? countRowHeight : iconRowHeight
+    }
+
+    static func actionRailHeight(countRows: [Bool], density: DYRailCapsuleDensity,
+                                 itemSpacing: CGFloat, groupSpacing: CGFloat, hasBack: Bool) -> CGFloat {
+        let rowsHeight = countRows.reduce(0) { $0 + rowHeight(hasCount: $1, density: density) }
+        let separateButtons: CGFloat = hasBack ? 2 : 1
+        return rowsHeight + CGFloat(max(0, countRows.count - 1)) * itemSpacing + 2 * capsulePadding
+            + separateButtons * (entryDiameter + groupSpacing)
+    }
+
+    static func actionRailBottomPadding(inset: CGFloat, isVideo: Bool, usesRail: Bool) -> CGFloat {
+        max(inset, 18) + (isVideo ? (usesRail ? 8 : 36) : 24)
+    }
 }
 
 /// 按住 ≥ threshold 秒算「长按」，抬手前一直保持；不满 threshold 抬手算「单击」。
@@ -4409,6 +4428,11 @@ struct DYUpstreamVideoPage: View {
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
     @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.dyHingeClosed) private var hingeClosed
+    @Environment(\.duoContentInsets) private var chromeInsets
+    @Environment(\.ddScale) private var ui
+    @State private var railOcclusion = DYShortVideoRailOcclusion()
     private var actionColumnWidth: CGFloat { 54 }
     private var chromeSidePadding: CGFloat { 12 }
     // Full-bleed ancestors may report zero safe-area insets. Read the app's
@@ -4416,6 +4440,30 @@ struct DYUpstreamVideoPage: View {
     private var systemColumnInset: CGFloat {
         let windowInset = DYDuoMetrics.windowRightInset   // 缓存值，body 里别同步问窗口（AttributeGraph 环）
         return max(insets.trailing, windowInset)
+    }
+    private var usesOuterColumn: Bool { DYDuoMetrics.isDuoHardware && hingeClosed }
+
+    private func columnInset(for edge: HorizontalEdge) -> CGFloat {
+        let onLeft = (edge == .leading) == (layoutDirection == .leftToRight)
+        let paneInset = onLeft ? railOcclusion.leftInset : railOcclusion.rightInset
+        return max(edge == .leading ? insets.leading : insets.trailing, paneInset)
+    }
+
+    private var readsRailPane: Bool {
+        if #available(iOS 27.1, *) { return !chromeMode.usesRail || rootRailTab == nil || onBack != nil }
+        return false
+    }
+    private var columnBottomPadding: CGFloat {
+        DDRailMetrics.actionRailBottomPadding(inset: insets.bottom, isVideo: item.images.isEmpty,
+                                              usesRail: chromeMode.usesRail)
+    }
+
+    private var railProgressClearance: CGFloat {
+        guard item.images.isEmpty, isCurrent, !cleanScreen, !shareCoversOfflineVideo,
+              !chromeMode.usesRail || usesOfflineFile else { return 0 }
+        let padding = DYDuoMetrics.mediaBottomPadding(insets.bottom)
+        return DYDuoMetrics.shortVideoSeekBandHeight(progressBottomPadding: padding,
+                                                     chromeBottom: chromeInsets.bottom, scale: ui)
     }
     @Environment(\.dyCommentsOpen) private var commentsOpen
     @Environment(\.duoCleanScreen) private var cleanScreen
@@ -4568,29 +4616,28 @@ struct DYUpstreamVideoPage: View {
                         if edge == .trailing { actionRail(fg, edge: edge) }
                     }
                     .padding(.horizontal, chromeSidePadding)
-                    // 简洁/极简没有底部进度条（进度画在入口外圈），底部不用再给它留 36pt（issue #4）
-                    .padding(.bottom, max(insets.bottom, 18) + (item.images.isEmpty ? 8 : 24))
+                    // 简洁的在线进度画在入口外圈，离线列表的进度条由侧栏避让预算保留。
+                    .padding(.bottom, columnBottomPadding)
                 }
                 // 长按加速时淡出按钮和信息，画面干净；不禁用点击区，手指按在按钮上也能继续加速。
                 .opacity(boost.boosting ? 0 : 1)
                 .animation(.easeOut(duration: 0.15), value: boost.boosting)
             } else {
-                HStack(alignment: .bottom, spacing: 12) {
-                    info(fg).hiddenWhenClean(cleanScreen)
-                    Spacer(minLength: 0)
-                    actions(fg)
-                        .offset(x: DYDuoMetrics.actionRailHorizontalOffset(
-                            isRegular: hSize == .regular, trailingInset: systemColumnInset,
-                            columnWidth: actionColumnWidth, outerPadding: chromeSidePadding,
-                            opticalLeadingInset: theme.media.expandedRailOpticalInset))
-                        .modifier(DYRailReservedNudge())
-                        .offset(x: hSize == .compact ? -9 : 0)
-                        .padding(.bottom, item.images.isEmpty ? 56 : 0)
+                DYAdaptiveActionRail { edge, hasSystemEdge in
+                    defaultVideoChrome(fg, edge: edge, hasSystemEdge: hasSystemEdge)
                 }
-                .padding(.horizontal, chromeSidePadding)
-                .padding(.bottom, max(insets.bottom, 18) + (item.images.isEmpty ? 36 : 24))
                 .opacity(boost.boosting ? 0 : 1)
                 .animation(.easeOut(duration: 0.15), value: boost.boosting)
+            }
+        }
+        .background {
+            if #available(iOS 27.1, *), readsRailPane, !shortFullscreen, !commentsOpen || showsOnlyBack {
+                let progressClearance = railProgressClearance
+                let windowSafeFrame = landscapeSession?.windowSafeFrame
+                Color.clear.onGeometryChange(for: DYShortVideoRailOcclusion.self) { pane in
+                    DYShortVideoRailOcclusion.read(in: pane, progressClearance: progressClearance,
+                                                  windowSafeFrame: windowSafeFrame, layoutDirection: layoutDirection)
+                } action: { railOcclusion = $0 }
             }
         }
         .overlay(alignment: .bottom) {
@@ -4712,24 +4759,79 @@ struct DYUpstreamVideoPage: View {
         .themeShadow(.mediaLabel)
     }
 
-    /// 小红书式右侧栏：一根竖向液态玻璃胶囊（赞 / 评论 / 收藏 / 搜索，数字在图标下），下方单独一颗「更多」圆按钮
     @Environment(\.dyRootRailTab) private var rootRailTab
+
+    private func defaultVideoChrome(_ fg: Color, edge: HorizontalEdge, hasSystemEdge: Bool) -> some View {
+        let inset = usesOuterColumn ? columnInset(for: edge) : 0
+        let isInColumn = usesOuterColumn && (hasSystemEdge || inset > 0)
+        let railEdge: HorizontalEdge = isInColumn ? edge : .trailing
+        return HStack(alignment: .bottom, spacing: 12) {
+            if railEdge == .leading { defaultActionRail(fg, edge: railEdge, columnInset: inset, isInColumn: isInColumn) }
+            info(fg).hiddenWhenClean(cleanScreen)
+            Spacer(minLength: 0)
+            if railEdge == .trailing { defaultActionRail(fg, edge: railEdge, columnInset: inset, isInColumn: isInColumn) }
+        }
+        .padding(.horizontal, chromeSidePadding)
+        .padding(.bottom, columnBottomPadding)
+    }
+
+    @ViewBuilder
+    private func defaultActionRail(_ fg: Color, edge: HorizontalEdge, columnInset: CGFloat, isInColumn: Bool) -> some View {
+        let bottomPadding = item.images.isEmpty ? DDRailMetrics.videoRailBottomPadding : 0
+        if #available(iOS 27.1, *), isInColumn {
+            let onLeft = (edge == .leading) == (layoutDirection == .leftToRight)
+            let outward: CGFloat = onLeft ? -1 : 1
+            let alignment = DYDuoMetrics.actionRailHorizontalOffset(
+                isRegular: true, trailingInset: columnInset, columnWidth: actionColumnWidth,
+                outerPadding: chromeSidePadding, opticalLeadingInset: theme.media.expandedRailOpticalInset)
+            // Measure inside the horizontal offset, using the rail's aligned window frame.
+            columnActionRail(fg, railEdge: nil)
+                .offset(x: outward * (columnInset > 0 ? alignment : (hSize == .compact ? -9 : 0)))
+                .padding(.bottom, bottomPadding)
+        } else {
+            actions(fg)
+                .offset(x: DYDuoMetrics.actionRailHorizontalOffset(
+                    isRegular: hSize == .regular, trailingInset: systemColumnInset,
+                    columnWidth: actionColumnWidth, outerPadding: chromeSidePadding,
+                    opticalLeadingInset: theme.media.expandedRailOpticalInset))
+                .modifier(DYRailReservedNudge(railEdge: nil))
+                .offset(x: hSize == .compact ? -9 : 0)
+                .padding(.bottom, bottomPadding)
+        }
+    }
 
     private func actionRail(_ fg: Color, edge: HorizontalEdge) -> some View {
         Group {
             if rootRailTab != nil && onBack == nil {
                 Color.clear.frame(width: actionColumnWidth, height: 0).allowsHitTesting(false)
             } else {
-                actions(fg)
-                    .fixedSize()
-                    .modifier(DYRailReservedNudge(railEdge: edge))
-                    .padding(.bottom, item.images.isEmpty ? 56 : 0)
+                Group {
+                    if #available(iOS 27.1, *) { columnActionRail(fg, railEdge: edge) }
+                    else { actions(fg).fixedSize() }
+                }
+                .padding(.bottom, item.images.isEmpty ? DDRailMetrics.videoRailBottomPadding : 0)
             }
         }
         .padding(.horizontal, hSize == .compact ? 9 : 0)
     }
 
-    private func actions(_ fg: Color) -> some View {
+    @available(iOS 27.1, *)
+    private func columnActionRail(_ fg: Color, railEdge: HorizontalEdge?) -> some View {
+        let slots = railSlots(fg)
+        let countRows = slots.map(\.hasCountRow)
+        func height(_ density: DYRailCapsuleDensity) -> CGFloat {
+            DDRailMetrics.actionRailHeight(countRows: countRows, density: density,
+                                           itemSpacing: theme.media.actionItemSpacing,
+                                           groupSpacing: theme.media.actionGroupSpacing, hasBack: onBack != nil)
+        }
+        return DYShortVideoColumnRail(occlusion: railOcclusion, fullHeight: height(.full),
+                                      compactHeight: height(.compact), railEdge: railEdge) { density in
+            actions(fg, slots: slots, density: density)
+        }
+    }
+
+    /// 小红书式侧栏：互动按钮共用一根竖向液态玻璃胶囊，下方是单独的「更多」圆按钮。
+    private func actions(_ fg: Color, slots: [DYRailSlot]? = nil, density: DYRailCapsuleDensity = .full) -> some View {
         VStack(spacing: theme.media.actionGroupSpacing) {
             if let onBack {
                 // 简洁 / 极简：点开的视频（搜索、博主主页、我的、消息）没有底部进度条，
@@ -4753,7 +4855,7 @@ struct DYUpstreamVideoPage: View {
                 .accessibilityLabel("返回上一层")
                 .accessibilityIdentifier(backIdentifier)
             }
-            DYRailCapsule(slots: railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost)
+            DYRailCapsule(slots: slots ?? railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost, density: density)
                 .hiddenWhenClean(cleanScreen)
                 .overlay(alignment: .bottom) {
                     if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil {
@@ -4769,14 +4871,18 @@ struct DYUpstreamVideoPage: View {
     private func railSlots(_ fg: Color) -> [DYRailSlot] {
         var out = [
             DYRailSlot(id: "douyin.like", icon: liked ? "heart.fill" : "heart", text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
-                       tint: liked ? theme.status.danger.color(for: scheme) : fg, action: onLike),
-            DYRailSlot(id: "douyin.comments", icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment), tint: fg, action: onComments),
+                       tint: liked ? theme.status.danger.color(for: scheme) : fg, countActionLabel: "点赞", action: onLike),
+            DYRailSlot(id: "douyin.comments", icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment),
+                       tint: fg, countActionLabel: "评论", action: onComments),
             DYRailSlot(id: "douyin.collect", icon: collected ? "star.fill" : "star", text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
-                       tint: collected ? theme.status.warning.color(for: scheme) : fg, action: onCollect),
+                       tint: collected ? theme.status.warning.color(for: scheme) : fg, countActionLabel: "收藏", action: onCollect),
         ]
         if !chromeMode.usesRail { out.append(DYRailSlot(id: "douyin.search", icon: "magnifyingglass", tint: fg, action: onSearch)) }
-        if item.images.isEmpty {
-            out.append(DYRailSlot.fit(fill: autoFit, tint: fg) { autoFit.toggle(); onToast?(autoFit ? "铺满：开" : "完整画面") })
+        if let aiHost, isCurrent, item.live == nil, aiHost.selectedID == item.id,
+           offlinePlayback?.onlineActionsAllowed != false, item.images.isEmpty {
+            out.append(DYRailSlot(id: "douyin.rail.ai", icon: "sparkles", tint: fg, label: "AI 抖音") {
+                aiHost.openAI.send(item.id)
+            })
         }
         if cleanScreenSelection != nil {
             out.append(DYRailSlot(id: "douyin.cleanScreen", icon: "eye.slash", tint: fg, label: "清屏") {
@@ -4836,7 +4942,7 @@ struct DYUpstreamVideoPage: View {
                 .disabled(saving)
                 .accessibilityIdentifier("douyin.save")
             }
-            if let aiHost, isCurrent, item.live == nil,
+            if !item.images.isEmpty, let aiHost, isCurrent, item.live == nil,
                aiHost.selectedID == item.id, offlinePlayback?.onlineActionsAllowed != false {
                 DYAIMenuButton { aiHost.openAI.send(item.id) }
             }
@@ -5275,12 +5381,18 @@ struct DYClassicVideoPage: View {
         DYVideoToolbarActions(
             avatarImage: authorImage, authorName: item.author.name,
             onAuthor: guardedAuthor, follow: followBadge,
-            like: AnyView(railItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
-                                  tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", onLike)),
-            comments: AnyView(railItem("ellipsis.bubble", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", onComments)),
-            collect: AnyView(railItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
-                                     tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)),
-            share: AnyView(railItem("arrowshape.turn.up.right", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }),
+            rows: { density in
+                AnyView(VStack(spacing: DYClassicRailDensity.spacing) {
+                    railItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                             tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", density: density, onLike)
+                    railItem("ellipsis.bubble", DYFormat.count(item.stats.comment),
+                             tint: fg, "douyin.comments", density: density, onComments)
+                    railItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
+                             tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", density: density, onCollect)
+                    railItem("arrowshape.turn.up.right", DYFormat.count(item.stats.share),
+                             tint: fg, "douyin.share", density: density) { showShare = true }
+                })
+            },
             boost: item.images.isEmpty ? boost : nil
         )
     }
@@ -5319,20 +5431,21 @@ struct DYClassicVideoPage: View {
     /// 长按加速后松手不进作者页。
     private func guardedAuthor() { if !boost.blocksTap { onAuthor() } }
 
-    private func railItem(_ icon: String, _ text: String, tint: Color, _ id: String, _ act: @escaping () -> Void) -> some View {
+    private func railItem(_ icon: String, _ text: String, tint: Color, _ id: String,
+                          density: DYClassicRailDensity = .full, _ act: @escaping () -> Void) -> some View {
         Button(action: { if !boost.blocksTap { act() } }) {
             VStack(spacing: 2) {
                 Image(systemName: icon)
                     .font(.system(size: theme.media.actionGlyphSize, weight: .regular, design: .rounded))
                     .foregroundStyle(tint)
                     .frame(width: 34, height: 34)
-                if !text.isEmpty {
+                if density == .full && !text.isEmpty {
                     Text(text).font(.caption2.weight(.medium)).monospacedDigit()
                         .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
             }
-            .frame(width: DYRailCapsule.width, height: text.isEmpty ? 36 : 50, alignment: .top)
+            .frame(width: DYRailCapsule.width, height: text.isEmpty ? DYClassicRailDensity.compact.rowHeight : density.rowHeight, alignment: .top)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

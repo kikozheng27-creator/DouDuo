@@ -127,10 +127,7 @@ struct DYVideoToolbarActions {
     let authorName: String
     let onAuthor: () -> Void
     let follow: AnyView?
-    let like: AnyView
-    let comments: AnyView
-    let collect: AnyView
-    let share: AnyView
+    let rows: (DYClassicRailDensity) -> AnyView
     /// 当前视频的长按加速；图集没有播放器，为 nil。
     var boost: DYBoostControl? = nil
 }
@@ -149,25 +146,38 @@ struct DYNativeVideoActions: View {
     var bubbleAnchors: DYAIBubbleAnchors? = nil
     @State private var anchorFrame: CGRect = .zero
     @State private var windowHeight: CGFloat = 0
+    @State private var density: DYClassicRailDensity?
 
-    // Start with the capsule's natural size. A Live Activity can push the
-    // primary controls down far enough that the usual empty spacing no longer fits.
-    private var railHeight: CGFloat { 262 }
+    private var hostsNativeBubble: Bool {
+        onBack == nil && !isClean && actions != nil && verticalEdge != nil && bubbleAnchors != nil
+    }
+    private var capsuleDensity: DYClassicRailDensity { hostsNativeBubble ? (density ?? .full) : .full }
+    private var railHeight: CGFloat { capsuleDensity.capsuleHeight }
+    private var dockClearance: CGFloat { onBack == nil ? 90 : 66 }
     private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }
+    // The clean control and the dock allowance are independent of the capsule's current size.
+    private var capsuleAndBubbleBudget: CGFloat? {
+        guard hostsNativeBubble, !anchorFrame.isEmpty else { return nil }
+        return (windowHeight - dockClearance - DYAIBubbleFit.cleanBottom(anchorFrame)).rounded(.down)
+    }
     private var standaloneBottomClearance: CGFloat {
         guard onBack != nil, !anchorFrame.isEmpty else { return 0 }
-        return min(60, max(0, availableBelowControls - railHeight - 70))
+        return min(60, max(0, availableBelowControls - railHeight - 70)).rounded(.down)
     }
     private var showsInlineCleanControl: Bool {
         onBack == nil && verticalEdge == nil
             && (!DYDuoMetrics.isDuoHardware || (stacksLandscapeComments && !hingeClosed))
     }
+    private var toolbarSlotHeight: CGFloat {
+        guard hostsNativeBubble else { return slotHeight }
+        // Keep the rendered size and the native cache key in the same four-point steps.
+        return max(railHeight, (slotHeight / 4).rounded(.down) * 4)
+    }
     private var slotHeight: CGFloat {
         let minimum = railHeight + standaloneBottomClearance
         guard !anchorFrame.isEmpty else { return minimum }
         let preferred = (availableBelowControls - 112 + standaloneBottomClearance).rounded(.down)
-        let dockClearance: CGFloat = onBack == nil ? 90 : 66
-        return max(minimum, min(preferred, availableBelowControls - dockClearance))
+        return max(minimum, min(preferred, (availableBelowControls - dockClearance).rounded(.down)))
     }
 
     private var cleanButton: some View {
@@ -245,24 +255,21 @@ struct DYNativeVideoActions: View {
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
-            ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
+            ToolbarItem(id: "video-actions-\(Int(toolbarSlotHeight))-\(Int(standaloneBottomClearance))-\(capsuleDensity.rawValue)", placement: .bottomBar) {
                 if verticalEdge != nil, let actions {
-                    VStack(spacing: 4) {
+                    VStack(spacing: DYClassicRailDensity.spacing) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
-                        actions.like
-                        actions.comments
-                        actions.collect
-                        actions.share
+                        actions.rows(capsuleDensity)
                     }
-                    .padding(.vertical, 5)
+                    .padding(.vertical, DYClassicRailDensity.verticalPadding)
                     .glassEffect(.regular, in: .capsule)
                     .environment(\.colorScheme, .dark)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.video.actions")
                     .measureAIBubbleAnchor(onBack == nil && !isClean ? bubbleAnchors : nil, role: \.capsule, path: .native)
                     .padding(.bottom, standaloneBottomClearance)
-                    .frame(height: slotHeight, alignment: .bottom)
+                    .frame(height: toolbarSlotHeight, alignment: .bottom)
                     .modifier(DYHoldBoostArea(control: actions.boost))
                 }
             }
@@ -272,6 +279,12 @@ struct DYNativeVideoActions: View {
             .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
+        .onChange(of: capsuleAndBubbleBudget, initial: true) { _, budget in
+            guard let budget else { return }
+            // The first measurement also needs room for the bubble to appear.
+            density = (density ?? .compact).fitting(availableHeight: budget, minimumGap: DYAIBubbleFit.minimumCapsuleGap,
+                                                    restoreGap: DYAIBubbleFit.restoreCapsuleGap)
+        }
     }
 }
 
@@ -414,6 +427,13 @@ private enum DYAIBubbleFit {
     private static let gap: CGFloat = 4
     private static let showBuffer: CGFloat = 8
     private static let columnTolerance: CGFloat = 2
+    static var minimumCapsuleGap: CGFloat { side + 2 * gap }
+    static var restoreCapsuleGap: CGFloat { minimumCapsuleGap + showBuffer }
+
+    static func cleanBottom(_ clean: CGRect) -> CGFloat {
+        // Toolbar glass draws a circle around the shorter measured content.
+        max(clean.maxY, clean.midY + max(clean.width, clean.height) / 2)
+    }
 
     static func visibleFrame(_ frame: CGRect, window: CGRect, clipping: [CGRect]) -> CGRect? {
         let visible = clipping.reduce(frame.intersection(window)) { $0.intersection($1) }
@@ -422,9 +442,7 @@ private enum DYAIBubbleFit {
 
     static func frame(clean: CGRect, capsule: CGRect, dock: (raw: CGRect, visible: CGRect)?,
                       window: CGRect, reserved: [CGRect], wasVisible: Bool, usesNativeBar: Bool) -> CGRect? {
-        // Toolbar glass draws a circle around the shorter measured content; space from its visible bottom.
-        let cleanBottom = max(clean.maxY, clean.midY + max(clean.width, clean.height) / 2)
-        let candidate = CGRect(x: clean.midX - side / 2, y: cleanBottom + gap, width: side, height: side)
+        let candidate = CGRect(x: clean.midX - side / 2, y: cleanBottom(clean) + gap, width: side, height: side)
         let requiredGap = gap + (wasVisible ? 0 : showBuffer)
         guard capsule.minY - candidate.maxY >= requiredGap,
               window.contains(candidate), !reserved.contains(where: candidate.intersects) else { return nil }
@@ -598,12 +616,13 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
         }
 
         private func refresh() {
-            let next = measure()
-            guard next != placement else { return }
-            placement = next
+            // Measure when publishing so an unpublished fit cannot lower the next threshold.
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.placement == next else { return }
-                self.onChange?(next)
+                guard let self, let onChange = self.onChange else { return }
+                let next = self.measure()
+                guard next != self.placement else { return }
+                self.placement = next
+                onChange(next)
             }
         }
 
@@ -614,9 +633,13 @@ private struct DYAIBubblePositionReader: UIViewRepresentable {
                                                         visibleFrame: { measuredFrame(of: $0, in: window)?.visible })
             else { return nil }
             let dockFrame = measuredFrame(of: dock, in: window)
-            let reserved = window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion)
+            var reserved = (window.reservedRegions(kind: .division) + window.reservedRegions(kind: .occlusion))
+                .filter(\.isActive).map(\.frame)
+            #if DEBUG
+            if let fakeIsland = DYFakeIsland.frame { reserved.append(fakeIsland) }
+            #endif
             guard let frame = DYAIBubbleFit.frame(clean: pair.cleanFrame, capsule: pair.capsuleFrame, dock: dockFrame,
-                                                 window: window.bounds, reserved: reserved.filter(\.isActive).map(\.frame),
+                                                 window: window.bounds, reserved: reserved,
                                                  wasVisible: placement != nil, usesNativeBar: pair.clean.path == .native) else { return nil }
             let localFrame = convert(frame, from: window)
             guard bounds.contains(localFrame) else { return nil }
@@ -667,7 +690,7 @@ struct DYAuthorAvatarControl: View {
                 follow.frame(maxHeight: .infinity, alignment: .bottom)
             }
         }
-        .frame(width: 44, height: 52)
+        .frame(width: 44, height: DYClassicRailDensity.avatarHeight)
     }
 }
 

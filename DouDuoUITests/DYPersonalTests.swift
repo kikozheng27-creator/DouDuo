@@ -79,11 +79,11 @@ final class DYPersonalTests: XCTestCase {
         assertLabel(selectedID, on: current)
     }
 
-    func testDefaultRailCleanScreenBelowFitKeepsCurrentItem() throws {
+    func testDefaultRailCleanScreenBelowAIKeepsCurrentItem() throws {
         try verifyRailCleanScreen(mode: "classic")
     }
 
-    func testCompactRailCleanScreenBelowFitKeepsCurrentItem() throws {
+    func testCompactRailCleanScreenBelowAIKeepsCurrentItem() throws {
         try verifyRailCleanScreen(mode: "rail")
     }
 
@@ -135,39 +135,39 @@ final class DYPersonalTests: XCTestCase {
         let current = app.staticTexts["douyin.currentID"].firstMatch
         assertFixtureItem(current)
 
-        let fit = app.buttons["douyin.fit"].firstMatch
+        let ai = app.buttons["douyin.rail.ai"].firstMatch
         let more = app.buttons["douyin.more"].firstMatch
         let clean = app.buttons["douyin.cleanScreen"].firstMatch
         let module = app.buttons["douyin.module.menu"].firstMatch
         let compact = mode == "rail"
-        assertTappable(fit, in: app)
+        assertTappable(ai, in: app)
         assertTappable(more, in: app)
         if compact { assertTappable(module, in: app) }
         assertTappable(clean, in: app)
         XCTAssertEqual(clean.label, "清屏")
-        XCTAssertEqual(clean.frame.midX, fit.frame.midX, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(clean.frame.minY, fit.frame.maxY, "清屏键应在同一侧栏的铺满键下方")
+        XCTAssertEqual(clean.frame.midX, ai.frame.midX, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(clean.frame.minY, ai.frame.maxY, "清屏键应在同一侧栏的 AI 下方")
 
         let window = app.windows.firstMatch
         let windowFrame = window.frame
         let origin = window.coordinate(withNormalizedOffset: .zero)
-        let fitPosition = origin.withOffset(CGVector(dx: fit.frame.midX - windowFrame.minX,
-                                                     dy: fit.frame.midY - windowFrame.minY))
+        let aiPosition = origin.withOffset(CGVector(dx: ai.frame.midX - windowFrame.minX,
+                                                    dy: ai.frame.midY - windowFrame.minY))
         let morePosition = origin.withOffset(CGVector(dx: more.frame.midX - windowFrame.minX,
                                                       dy: more.frame.midY - windowFrame.minY))
         tap(clean, in: app)
         assertLabel("退出清屏", on: clean)
         let railHidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             if compact { return !module.exists || !module.isHittable }
-            return (!fit.exists || !fit.isHittable) && (!more.exists || !more.isHittable)
+            return (!ai.exists || !ai.isHittable) && (!more.exists || !more.isHittable)
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [railHidden], timeout: 5), .completed,
                        "清屏时侧栏的其他控件应不可点")
         if compact {
             // XCUITest reports stale hit targets for the compact rail. Probe the original touch positions.
-            fitPosition.tap()
-            XCTAssertFalse(app.staticTexts["douyin.toast"].firstMatch.waitForExistence(timeout: 1),
-                           "清屏时点击原铺满位置不应切换铺满")
+            aiPosition.tap()
+            XCTAssertFalse(app.descendants(matching: .any)["douyin.ai.panel"].firstMatch.waitForExistence(timeout: 1),
+                           "清屏时点击原 AI 位置不应打开 AI 面板")
             morePosition.tap()
             let modePicker = app.buttons.matching(NSPredicate(
                 format: "identifier == %@ OR label BEGINSWITH %@", "douyin.quick.chromeMode", "界面模式 ·"
@@ -178,7 +178,7 @@ final class DYPersonalTests: XCTestCase {
 
         tap(clean, in: app)
         assertLabel("清屏", on: clean)
-        assertTappable(fit, in: app)
+        assertTappable(ai, in: app)
         assertTappable(more, in: app)
         if compact { assertTappable(module, in: app) }
         assertFixtureItem(current)

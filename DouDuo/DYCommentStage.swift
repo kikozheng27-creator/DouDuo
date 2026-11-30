@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// 推荐页评论排布：四种界面同一份。
@@ -100,9 +101,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                     if padActive {
                         DYTouchpadPane(onTap: {
                             if liveHere { DYLiveModel.log("DDTOUCHPAD tap → 进直播间"); onLiveTap?(); return }
-                            withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
-                            lastTouch = Date()
-                            armPad()
+                            revealPadComments()
                         }, onPage: onPage, hint: liveHere ? "轻点进入直播间" : nil)
                         .transition(.opacity)
                     }
@@ -147,7 +146,12 @@ struct DYCommentStage<Feed: View, Author: View>: View {
         }
         // 点了右侧菜单的评论键（它是 toggle）：不管开关往哪边变，都回到评论
         .onChange(of: showComments) { _, _ in
-            if padShown, padLayout { withAnimation(.easeInOut(duration: 0.25)) { padShown = false }; lastTouch = Date(); armPad() }
+            if padShown, padLayout { revealPadComments() }
+        }
+        .onReceive(aiHost?.openAI.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { id in
+            // The comments binding can still be true while the touchpad covers the panel.
+            guard padActive, aweme?.id == id, aiHost?.selectedID == id else { return }
+            revealPadComments()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
@@ -174,6 +178,12 @@ struct DYCommentStage<Feed: View, Author: View>: View {
 }
 
 extension DYCommentStage {
+    private func revealPadComments() {
+        withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
+        lastTouch = Date()
+        armPad()
+    }
+
     /// 重新计时：评论区 4 秒没人碰、没在打字 / 写回复 → 淡成触控板。每 0.5 秒看一次，不靠「按下 / 抬起」配对
     fileprivate func armPad() {
         padTimer?.cancel()

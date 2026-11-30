@@ -724,8 +724,8 @@ struct PlayerPage: View {
         let usableChapters = seeking ? DYAweme.Chapter.usable(chapters, duration: duration) : []
         let chapterIndex = seeking ? DYAweme.Chapter.index(at: seekPreview, in: usableChapters) : nil
         let progressBottomPadding = showsProgressBar ? DYDuoMetrics.mediaBottomPadding(bottomInset) : 0
-        let lineFromBottom = chromeInsets.bottom + progressBottomPadding + 8 * ui
-        let seekBandHeight = showsProgressBar ? max(64, lineFromBottom + max(22, 28 * ui)) : nil
+        let seekBandHeight = showsProgressBar ? DYDuoMetrics.shortVideoSeekBandHeight(
+            progressBottomPadding: progressBottomPadding, chromeBottom: chromeInsets.bottom, scale: ui) : nil
         ZStack {
             // 视频画面区出画前与留边一律纯黑，不随亮色外观变白
             Color.black
