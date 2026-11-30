@@ -42,11 +42,18 @@ def check_wiring():
     assert ".padding(.bottom, item.images.isEmpty ? DDRailMetrics.videoRailBottomPadding : 0)" in standalone
     column_height = section(page, "private func columnActionRail(", "private func actions(")
     assert r"slots.map(\.hasCountRow)" in column_height and "hasBack: onBack != nil" in column_height
-    assert "fullHeight: height(.full)" in column_height and "compactHeight: height(.compact)" in column_height
-    assert ".full) -> some View" in page.split("private func actions(", 1)[1].split("VStack", 1)[0]
+    assert all(f"{tier}Height: height(.{tier})" in column_height for tier in ("full", "tight", "compact"))
+    assert "allowsDensityChanges: usesOuterColumn" in column_height
+    assert "usesOuterColumn: Bool { DYDuoMetrics.isDuoHardware && hingeClosed }" in page
+    actions = section(page, "private func actions(", "private func railSlots(")
+    assert ".full) -> some View" in actions.split("VStack", 1)[0]
+    assert actions.index("VStack(spacing: theme.media.actionGroupSpacing)") < actions.index("if let onBack")
+    more_stack = actions.split("VStack(spacing: DDRailMetrics.moreSpacing(theme.media.actionGroupSpacing, density: density))", 1)[1]
+    assert more_stack.index("DYRailCapsule(") < more_stack.index("moreMenu(fg).hiddenWhenClean(cleanScreen)")
     column = declaration(LAYOUT, "struct DYShortVideoColumnRail<")
     assert "frame.maxY - fullHeight" in column and "occlusionOffset: fit.offset" in column
-    assert "content(placement.density)" in column and "Placement(density: fit.density, offset: offset)" in column
+    assert "content(allowsDensityChanges ? placement.density : .full)" in column
+    assert "Placement(density: fit.density, offset: offset)" in column
     assert "usableBottom: frame.maxY - max(safeArea, progressClearance)" in LAYOUT
     assert "verticalSpace = max(0, usableBottom - rail.maxY)" in LAYOUT
     assert "DYShortVideoRailOcclusion.read(in: pane, progressClearance: progressClearance," in page
@@ -92,9 +99,11 @@ def check_wiring():
     assert slots.index('"douyin.search"') < slots.index('"douyin.rail.ai"') < slots.index('"douyin.cleanScreen"')
     assert "DYRailSlot.fit" not in slots
     assert r"ForEach(slots, id: \.id)" in CAPSULE
-    assert "density == .full && !slot.text.isEmpty" in CAPSULE
+    assert "density.showsCounts && !slot.text.isEmpty" in CAPSULE
     assert "rowHeight(hasCount: slot.hasCountRow, density: density)" in CAPSULE
-    assert "capsulePadding" in CAPSULE and "slot.countActionLabel ?? slot.label, slot.text" in CAPSULE
+    assert "DDRailMetrics.rowSpacing(theme.media.actionItemSpacing, density: density)" in CAPSULE
+    assert "DDRailMetrics.verticalPadding(for: density)" in CAPSULE
+    assert "slot.countActionLabel ?? slot.label, slot.text" in CAPSULE
     for action in ("点赞", "评论", "收藏"):
         assert f'countActionLabel: "{action}"' in slots
     assert "DYTouchpadActions(id: item.id, view: AnyView(actions(fg)))" in page
@@ -120,10 +129,11 @@ def check_wiring():
     native = declaration(DOCK, "struct DYNativeVideoActions:")
     assert "262" not in native
     assert "onBack == nil && !isClean && actions != nil && verticalEdge != nil && bubbleAnchors != nil" in native
-    assert "(density ?? .compact).fitting(" in native
+    assert "bubbleLayout?.density ?? .full" in native
+    assert ".onChange(of: bubbleLayout?.density, initial: true)" in native
     assert "capsuleDensity.capsuleHeight" in native and "actions.rows(capsuleDensity)" in native
-    assert "VStack(spacing: DYClassicRailDensity.spacing)" in native
-    assert ".padding(.vertical, DYClassicRailDensity.verticalPadding)" in native
+    assert "VStack(spacing: capsuleDensity.avatarSpacing)" in native
+    assert ".padding(.vertical, capsuleDensity.verticalPadding)" in native
     assert "height: DYClassicRailDensity.avatarHeight" in declaration(DOCK, "struct DYAuthorAvatarControl:")
     classic = FEED.split("struct DYClassicVideoPage:", 1)[1]
     rows = section(classic, "rows: { density in", "boost: item.images.isEmpty")
@@ -178,9 +188,20 @@ let seekBand = DYDuoMetrics.shortVideoSeekBandHeight(progressBottomPadding: prog
 precondition(seekBand == 64)
 let progressLimit = window.maxY - seekBand
 
+precondition(DYRailCapsuleDensity.full.showsCounts && DYRailCapsuleDensity.tight.showsCounts)
+precondition(!DYRailCapsuleDensity.compact.showsCounts)
+precondition(DDRailMetrics.rowHeight(hasCount: true, density: .tight) == 50)
+precondition(DDRailMetrics.rowHeight(hasCount: false, density: .tight) == 36)
+precondition(DDRailMetrics.rowSpacing(itemSpacing, density: .full) == 9)
+precondition(DDRailMetrics.rowSpacing(itemSpacing, density: .tight) == 5)
+precondition(DDRailMetrics.verticalPadding(for: .full) == 8 && DDRailMetrics.verticalPadding(for: .tight) == 6)
+precondition(DDRailMetrics.moreSpacing(groupSpacing, density: .full) == 12)
+precondition(DDRailMetrics.moreSpacing(groupSpacing, density: .tight) == 6)
+precondition(DDRailMetrics.moreSpacing(groupSpacing, density: .compact) == 12)
+
 let scenarios: [(name: String, hasBack: Bool, usesRail: Bool, hasProgress: Bool,
                  clockDensity: DYRailCapsuleDensity, clockOffset: CGFloat, clearsTall: Bool)] = [
-    ("default recommendation", false, false, true, .compact, 22, false),
+    ("default recommendation", false, false, true, .tight, 34, false),
     ("standalone compact chrome", true, true, false, .full, 47, true),
     ("offline library with progress", true, true, true, .compact, 5, false),
 ]
@@ -196,8 +217,10 @@ for edge: HorizontalEdge in [.leading, .trailing] {
                                                itemSpacing: itemSpacing, groupSpacing: groupSpacing, hasBack: scenario.hasBack)
             }
             let fullHeight = height(.full)
+            let tightHeight = height(.tight)
             let compactHeight = height(.compact)
             precondition(fullHeight == (scenario.hasBack ? 386 : 375))
+            precondition(tightHeight == (scenario.hasBack ? 360 : 345))
             precondition(compactHeight == (scenario.hasBack ? 344 : 333))
             let railBottom = window.maxY - DDRailMetrics.videoRailBottomPadding
                 - DDRailMetrics.actionRailBottomPadding(inset: paneBottomInset, isVideo: true, usesRail: scenario.usesRail)
@@ -209,9 +232,10 @@ for edge: HorizontalEdge in [.leading, .trailing] {
             precondition(limit == (scenario.hasProgress ? progressLimit : homeLimit))
             for bottom: CGFloat? in [nil, 60, 120, 180, rail.minY, 257, 300] {
                 let regions = bottom.map { [CGRect(x: x - 4, y: 0, width: 62, height: $0)] } ?? []
-                let fit = DYShortVideoRailFit.resolve(fullRail: rail, compactHeight: compactHeight, occlusions: regions,
-                                                     usableBottom: limit, previous: .full)
-                let fittedHeight = fit.density == .full ? fullHeight : compactHeight
+                let fit = DYShortVideoRailFit.resolve(fullRail: rail, tightHeight: tightHeight, compactHeight: compactHeight,
+                                                     occlusions: regions, usableBottom: limit, previous: .full,
+                                                     allowsDensityChanges: true)
+                let fittedHeight = height(fit.density)
                 let fitted = CGRect(x: x, y: rail.maxY - fittedHeight, width: rail.width, height: fittedHeight)
                 let move = DYReservedNudge.offset(in: GeometryProxy(globalFrame: fitted), railEdge: edge,
                                                   layoutDirection: direction, occlusionOffset: fit.offset)
@@ -220,6 +244,9 @@ for edge: HorizontalEdge in [.leading, .trailing] {
                 if bottom == 257 {
                     precondition(fit.density == scenario.clockDensity && fit.offset == scenario.clockOffset && fit.cleared, scenario.name)
                     precondition(fitted.minY + move.height == 257)
+                    if !scenario.hasBack {
+                        precondition(fit.density.showsCounts && fitted.maxY + move.height == 602 && limit == 614)
+                    }
                 } else if bottom == 300 {
                     precondition(fit.density == .compact && fit.cleared == scenario.clearsTall, scenario.name)
                     if !fit.cleared {
@@ -229,21 +256,47 @@ for edge: HorizontalEdge in [.leading, .trailing] {
                     precondition(fit.density == .full && fit.offset == 0 && fit.cleared, scenario.name)
                 }
             }
-            // At the full rail's last feasible point, keep full or retain compact according to previous density.
+            // Keep a tier at its limit, and require four additional points before enlarging it again.
             func fit(at bottom: CGFloat, previous: DYRailCapsuleDensity) -> DYRailCapsuleDensity {
                 let regions = [CGRect(x: x, y: 0, width: rail.width, height: bottom)]
-                return DYShortVideoRailFit.resolve(fullRail: rail, compactHeight: compactHeight, occlusions: regions,
-                                                   usableBottom: limit, previous: previous).density
+                return DYShortVideoRailFit.resolve(fullRail: rail, tightHeight: tightHeight, compactHeight: compactHeight,
+                                                   occlusions: regions, usableBottom: limit, previous: previous,
+                                                   allowsDensityChanges: true).density
             }
-            let threshold = limit - fullHeight
-            precondition(fit(at: threshold, previous: .full) == .full)
-            precondition(fit(at: threshold + 1, previous: .full) == .compact)
-            precondition(fit(at: threshold - 7, previous: .compact) == .compact)
-            precondition(fit(at: threshold - 8, previous: .compact) == .full)
+            let fullThreshold = limit - fullHeight
+            precondition(fit(at: fullThreshold, previous: .full) == .full)
+            precondition(fit(at: fullThreshold + 1, previous: .full) == .tight)
+            precondition(fit(at: fullThreshold - 3, previous: .tight) == .tight)
+            precondition(fit(at: fullThreshold - 4, previous: .tight) == .full)
+            let tightThreshold = limit - tightHeight
+            precondition(fit(at: tightThreshold, previous: .tight) == .tight)
+            precondition(fit(at: tightThreshold + 1, previous: .tight) == .compact)
+            precondition(fit(at: tightThreshold - 3, previous: .compact) == .compact)
+            precondition(fit(at: tightThreshold - 4, previous: .compact) == .tight)
+            precondition(fit(at: fullThreshold - 4, previous: .compact) == .full)
+            if !scenario.hasBack {
+                for (bottom, fromFull, fromCompact): (CGFloat, DYRailCapsuleDensity, DYRailCapsuleDensity) in [
+                    (257, .tight, .tight), (264, .tight, .tight), (265, .tight, .tight),
+                    (266, .tight, .compact), (269, .tight, .compact), (270, .compact, .compact),
+                ] {
+                    let regions = [CGRect(x: x, y: 0, width: 62, height: bottom)]
+                    for (previous, expected) in [(DYRailCapsuleDensity.full, fromFull), (.compact, fromCompact)] {
+                        let fit = DYShortVideoRailFit.resolve(fullRail: rail, tightHeight: tightHeight, compactHeight: compactHeight,
+                            occlusions: regions, usableBottom: limit, previous: previous, allowsDensityChanges: true)
+                        let railEnd = rail.maxY + fit.offset
+                        precondition(fit.density == expected && fit.cleared && fit.offset >= 0)
+                        precondition(railEnd <= limit && railEnd - height(fit.density) == bottom)
+                    }
+                }
+                let taller = [CGRect(x: x, y: 0, width: 62, height: 270)]
+                let inner = DYShortVideoRailFit.resolve(fullRail: rail, tightHeight: tightHeight, compactHeight: compactHeight,
+                    occlusions: taller, usableBottom: limit, previous: .compact, allowsDensityChanges: false)
+                precondition(inner.density == .full && rail.maxY + inner.offset == limit && !inner.cleared)
+            }
             let otherColumn = CGRect(x: onLeft ? 400 : 0, y: 0, width: 62, height: 300)
             let xTangent = CGRect(x: rail.maxX, y: 160, width: 12, height: 100)
-            let other = DYShortVideoRailFit.resolve(fullRail: rail, compactHeight: compactHeight,
-                occlusions: [otherColumn, xTangent], usableBottom: limit, previous: .compact)
+            let other = DYShortVideoRailFit.resolve(fullRail: rail, tightHeight: tightHeight, compactHeight: compactHeight,
+                occlusions: [otherColumn, xTangent], usableBottom: limit, previous: .compact, allowsDensityChanges: true)
             precondition(other.density == .full && other.offset == 0 && other.cleared)
         }
     }
@@ -277,9 +330,10 @@ let recommendationBottom = paneFrame.maxY - DDRailMetrics.videoRailBottomPadding
     - DDRailMetrics.actionRailBottomPadding(inset: paneBottomInset, isVideo: true, usesRail: false)
 let recommendationRail = CGRect(x: 398, y: recommendationBottom - recommendationHeight(.full),
                                 width: 54, height: recommendationHeight(.full))
-let paneFit = DYShortVideoRailFit.resolve(fullRail: recommendationRail, compactHeight: recommendationHeight(.compact),
-    occlusions: paneOcclusion.occlusions, usableBottom: paneOcclusion.usableBottom, previous: .full)
-precondition(paneFit.density == .compact && paneFit.offset == 22 && paneFit.cleared)
+let paneFit = DYShortVideoRailFit.resolve(fullRail: recommendationRail, tightHeight: recommendationHeight(.tight),
+    compactHeight: recommendationHeight(.compact), occlusions: paneOcclusion.occlusions,
+    usableBottom: paneOcclusion.usableBottom, previous: .full, allowsDensityChanges: true)
+precondition(paneFit.density == .tight && paneFit.offset == 34 && paneFit.cleared)
 print("PASS offset pane translates live occlusion before choosing density and displacement")
 
 let blockedRail = CGRect(x: 398, y: 180, width: 54, height: progressLimit - 180)
@@ -291,7 +345,7 @@ let upper = CGRect(x: 398, y: 0, width: 54, height: 200)
 let lower = CGRect(x: 398, y: 225, width: 54, height: 250)
 let chained = DYShortVideoRailFit.avoidOcclusions(rail: shortRail, occlusions: [lower, upper], usableBottom: progressLimit)
 precondition(chained.offset == 295 && chained.cleared)
-print("PASS 466×678 production rail heights: Clock compaction, limits, hysteresis, split pane, leading/trailing and RTL")
+print("PASS default 345 pt tight rail: enters through 269 pt, restores through 265 pt; measured 264–265 pt clears")
 
 for (region, expected) in [
     (CGRect(x: 430, y: 0, width: 6, height: 678), CGSize(width: -24, height: 0)),
@@ -309,34 +363,106 @@ print("PASS horizontal and vertical divisions retain their direction and budget"
 
 let full = DYClassicRailDensity.full
 let compact = DYClassicRailDensity.compact
-precondition(full.capsuleHeight == 278 && compact.capsuleHeight == 222 && compact.rowHeight >= 36)
+precondition(full.capsuleHeight == 278 && compact.capsuleHeight == 212 && compact.rowHeight == 36)
 precondition(DYAIBubbleFit.minimumCapsuleGap == 52 && DYAIBubbleFit.restoreCapsuleGap == 60)
-func density(_ current: DYClassicRailDensity, _ available: CGFloat) -> DYClassicRailDensity {
-    current.fitting(availableHeight: available, minimumGap: DYAIBubbleFit.minimumCapsuleGap,
-                    restoreGap: DYAIBubbleFit.restoreCapsuleGap)
+let dockClearance: CGFloat = 90
+let dockLimit = window.maxY - dockClearance
+func classicLayout(cleanBottom: CGFloat, previous: DYClassicRailDensity? = nil)
+    -> (density: DYClassicRailDensity, slotHeight: CGFloat) {
+    DYClassicRailDensity.toolbarLayout(cleanBottom: cleanBottom, controlsBottom: cleanBottom,
+        windowHeight: window.height, dockClearance: dockClearance, previous: previous,
+        minimumGap: DYAIBubbleFit.minimumCapsuleGap, restoreGap: DYAIBubbleFit.restoreCapsuleGap)
+}
+func density(_ previous: DYClassicRailDensity?, _ available: CGFloat) -> DYClassicRailDensity {
+    classicLayout(cleanBottom: dockLimit - available, previous: previous).density
 }
 let threshold = full.capsuleHeight + 52
 precondition(density(full, threshold) == .full && density(full, threshold - 1) == .compact)
 precondition(density(compact, threshold) == .compact && density(compact, threshold + 7) == .compact)
 precondition(density(compact, threshold + 8) == .full)
+precondition(density(nil, threshold + 7) == .compact && density(nil, threshold + 8) == .full)
 
-let dockTop = window.maxY - 90
-var currentDensity = full
+// 5007dfb's native-bubble slot used the old capsule height as its minimum.
+func headSlotHeight(density: DYClassicRailDensity, controlsBottom: CGFloat,
+                    windowHeight: CGFloat, dockClearance: CGFloat) -> CGFloat {
+    let minimum: CGFloat = density == .full ? 278 : 222
+    let available = max(0, windowHeight - controlsBottom)
+    let preferred = (available - 112).rounded(.down)
+    let slot = max(minimum, min(preferred, (available - dockClearance).rounded(.down)))
+    return max(minimum, (slot / 4).rounded(.down) * 4)
+}
+var comparedFull = false
+var comparedCompact = false
+for height: CGFloat in [320, 678, 850] {
+    for clearance: CGFloat in [90, 128] {
+        for controlsBottom in stride(from: CGFloat(0.25), through: height + 20, by: 3.25) {
+            for offset: CGFloat in [0, 1.5, 12] {
+                let cleanBottom = controlsBottom + offset
+                for previous: DYClassicRailDensity? in [nil, .full, .compact] {
+                    let layout = DYClassicRailDensity.toolbarLayout(cleanBottom: cleanBottom, controlsBottom: controlsBottom,
+                        windowHeight: height, dockClearance: clearance, previous: previous, minimumGap: 52, restoreGap: 60)
+                    let headBudget = (height - clearance - cleanBottom).rounded(.down)
+                    let expected: DYClassicRailDensity = headBudget - 278 >= (previous == .full ? 52 : 60) ? .full : .compact
+                    let slot = headSlotHeight(density: expected, controlsBottom: controlsBottom,
+                                              windowHeight: height, dockClearance: clearance)
+                    precondition(layout.density == expected && layout.slotHeight == slot)
+                    if expected == .full { comparedFull = true } else { comparedCompact = true }
+                }
+            }
+        }
+    }
+}
+precondition(comparedFull && comparedCompact)
+print("PASS classic full and compact slots match 5007dfb across the control/clean-bottom sweep")
+
+var currentDensity: DYClassicRailDensity?
 var bubbleVisible = false
 for (islandBottom, expectedDensity, expectedBubble): (CGFloat, DYClassicRailDensity, Bool) in [
     (0, .full, true), (60, .full, true), (120, .full, true), (180, .full, true),
     (257, .compact, true), (300, .compact, false), (60, .full, true),
 ] {
     let clean = CGRect(x: 402, y: max(80, islandBottom), width: 44, height: 44)
-    currentDensity = density(currentDensity, dockTop - DYAIBubbleFit.cleanBottom(clean))
-    let capsule = CGRect(x: 402, y: dockTop - currentDensity.capsuleHeight,
-                         width: 44, height: currentDensity.capsuleHeight)
+    let cleanBottom = DYAIBubbleFit.cleanBottom(clean)
+    let layout = classicLayout(cleanBottom: cleanBottom, previous: currentDensity)
+    currentDensity = layout.density
+    let capsule = CGRect(x: 402, y: dockLimit - layout.density.capsuleHeight,
+                         width: 44, height: layout.density.capsuleHeight)
+    if islandBottom == 60 {
+        precondition(layout.density == .full && layout.slotHeight == 440)
+    }
     bubbleVisible = DYAIBubbleFit.frame(clean: clean, capsule: capsule, dock: nil,
         window: window, reserved: [CGRect(x: 398, y: 0, width: 60, height: islandBottom)],
         wasVisible: bubbleVisible, usesNativeBar: true) != nil
     precondition(currentDensity == expectedDensity && bubbleVisible == expectedBubble, "island bottom \(islandBottom)")
 }
-print("PASS classic 278/222 pt, 52/60 pt hysteresis, overflow fallback and counts restored")
+print("PASS classic 278/212 pt, 52/60 pt hysteresis, and the 440 pt small-island slot matches HEAD")
+
+// In the Clock screenshot the prior capsule ends near 588 pt, independently of the clean control.
+let homeTab = CGRect(x: 400, y: 607, width: 48, height: 48)
+for (cleanBottom, measuredBottom, expectedSlot, canAppear): (CGFloat, CGFloat, CGFloat, Bool) in [
+    (312, 588, 252, true), (312, 589, 252, true), (350, 588, 222, false),
+] {
+    let clean = CGRect(x: 400, y: cleanBottom - 48, width: 48, height: 48)
+    let layout = classicLayout(cleanBottom: cleanBottom)
+    let headSlot = headSlotHeight(density: .compact, controlsBottom: cleanBottom,
+                                  windowHeight: window.height, dockClearance: dockClearance)
+    precondition(layout.density == .compact && layout.slotHeight == expectedSlot)
+    let oldGap = measuredBottom - 222 - cleanBottom
+    let bottomFixed = CGRect(x: 402, y: measuredBottom - layout.slotHeight, width: 44, height: layout.slotHeight)
+    let topFixed = CGRect(x: 402, y: measuredBottom - headSlot, width: 44, height: layout.slotHeight)
+    for slot in [bottomFixed, topFixed] {
+        let capsule = CGRect(x: slot.minX, y: slot.maxY - compact.capsuleHeight,
+                             width: slot.width, height: compact.capsuleHeight)
+        let gap = capsule.minY - DYAIBubbleFit.cleanBottom(clean)
+        precondition(slot.contains(capsule) && capsule.maxY == measuredBottom && capsule.maxY < homeTab.minY)
+        precondition(gap == oldGap + 10 && (gap >= 60) == canAppear)
+        let bubble = DYAIBubbleFit.frame(clean: clean, capsule: capsule, dock: (raw: homeTab, visible: homeTab),
+            window: window, reserved: [CGRect(x: 398, y: 23, width: 60, height: 107)],
+            wasVisible: false, usesNativeBar: true)
+        precondition((bubble != nil) == canAppear, "clean bottom \(cleanBottom)")
+    }
+}
+print("PASS device geometry: top- and bottom-fixed slots both stay above Home and turn 54–55 pt into 64–65 pt")
 
 """
 

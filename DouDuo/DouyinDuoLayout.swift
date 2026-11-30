@@ -308,29 +308,40 @@ private struct DYSystemActionRail<Content: View>: View {
 // MARK: - 折痕 / 摄像头：整组小幅平移，不大挪
 
 enum DYRailCapsuleDensity: Sendable {
-    case full, compact
+    case full, tight, compact
+
+    var showsCounts: Bool { self != .compact }
 }
 
 enum DYShortVideoRailFit {
-    static func resolve(fullRail: CGRect, compactHeight: CGFloat, occlusions: [CGRect],
-                        usableBottom: CGFloat, previous: DYRailCapsuleDensity)
+    static func resolve(fullRail: CGRect, tightHeight: CGFloat, compactHeight: CGFloat,
+                        occlusions: [CGRect], usableBottom: CGFloat, previous: DYRailCapsuleDensity,
+                        allowsDensityChanges: Bool)
         -> (density: DYRailCapsuleDensity, offset: CGFloat, cleared: Bool) {
         let full = avoidOcclusions(rail: fullRail, occlusions: occlusions, usableBottom: usableBottom)
-        guard compactHeight < fullRail.height else { return (.full, full.offset, full.cleared) }
+        guard allowsDensityChanges else { return (.full, full.offset, full.cleared) }
 
-        // Restore counts once the full rail can also clear eight points of extra occlusion.
-        let canRestore = previous == .full || avoidOcclusions(
-            rail: fullRail,
-            occlusions: occlusions.filter { !$0.isEmpty }.map {
-                CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height + 8)
-            },
-            usableBottom: usableBottom
-        ).cleared
-        if full.cleared && canRestore { return (.full, full.offset, true) }
+        func frame(height: CGFloat) -> CGRect {
+            CGRect(x: fullRail.minX, y: fullRail.maxY - height, width: fullRail.width, height: height)
+        }
+        func canRestore(_ rail: CGRect) -> Bool {
+            // Require spare room on the way back to a taller tier.
+            let buffered = occlusions.filter { !$0.isEmpty }.map {
+                CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height + 4)
+            }
+            return avoidOcclusions(rail: rail, occlusions: buffered, usableBottom: usableBottom).cleared
+        }
+        if full.cleared && (previous == .full || canRestore(fullRail)) {
+            return (.full, full.offset, true)
+        }
 
-        let compactRail = CGRect(x: fullRail.minX, y: fullRail.maxY - compactHeight,
-                                 width: fullRail.width, height: compactHeight)
-        let compact = avoidOcclusions(rail: compactRail, occlusions: occlusions, usableBottom: usableBottom)
+        let tightRail = frame(height: tightHeight)
+        let tight = avoidOcclusions(rail: tightRail, occlusions: occlusions, usableBottom: usableBottom)
+        if tight.cleared && (previous != .compact || canRestore(tightRail)) {
+            return (.tight, tight.offset, true)
+        }
+
+        let compact = avoidOcclusions(rail: frame(height: compactHeight), occlusions: occlusions, usableBottom: usableBottom)
         return (.compact, compact.offset, compact.cleared)
     }
 
@@ -357,16 +368,34 @@ enum DYClassicRailDensity: String {
     static let avatarHeight: CGFloat = 52
     static let rowCount = 4
     static let spacing: CGFloat = 4
-    static let verticalPadding: CGFloat = 5
+    private static let slotPadding: CGFloat = 5
 
     var rowHeight: CGFloat { self == .compact ? 36 : 50 }
+    var avatarSpacing: CGFloat { self == .compact ? 2 : Self.spacing }
+    var verticalPadding: CGFloat { self == .compact ? 1 : Self.slotPadding }
+    private var rowsHeight: CGFloat {
+        CGFloat(Self.rowCount) * rowHeight + CGFloat(Self.rowCount - 1) * Self.spacing
+    }
     var capsuleHeight: CGFloat {
-        Self.avatarHeight + CGFloat(Self.rowCount) * (rowHeight + Self.spacing) + 2 * Self.verticalPadding
+        Self.avatarHeight + avatarSpacing + rowsHeight + 2 * verticalPadding
+    }
+    private var minimumSlotHeight: CGFloat {
+        // Keep the original toolbar footprint when the compact capsule shrinks inside it.
+        Self.avatarHeight + Self.spacing + rowsHeight + 2 * Self.slotPadding
     }
 
-    func fitting(availableHeight: CGFloat, minimumGap: CGFloat, restoreGap: CGFloat) -> Self {
-        let requiredGap = self == .full ? minimumGap : restoreGap
-        return availableHeight - Self.full.capsuleHeight >= requiredGap ? .full : .compact
+    static func toolbarLayout(cleanBottom: CGFloat, controlsBottom: CGFloat, windowHeight: CGFloat,
+                              dockClearance: CGFloat, previous: Self?, minimumGap: CGFloat, restoreGap: CGFloat)
+        -> (density: Self, slotHeight: CGFloat) {
+        let bubbleBudget = (windowHeight - dockClearance - cleanBottom).rounded(.down)
+        let requiredGap = previous == .full ? minimumGap : restoreGap
+        let density: Self = bubbleBudget - Self.full.capsuleHeight >= requiredGap ? .full : .compact
+
+        let available = max(0, windowHeight - controlsBottom)
+        let preferred = (available - 112).rounded(.down)
+        let minimum = density.minimumSlotHeight
+        let slotHeight = max(minimum, min(preferred, (available - dockClearance).rounded(.down)))
+        return (density, max(minimum, (slotHeight / 4).rounded(.down) * 4))
     }
 }
 
@@ -399,8 +428,10 @@ struct DYShortVideoRailOcclusion: Equatable, Sendable {
 struct DYShortVideoColumnRail<Content: View>: View {
     let occlusion: DYShortVideoRailOcclusion
     let fullHeight: CGFloat
+    let tightHeight: CGFloat
     let compactHeight: CGFloat
     let railEdge: HorizontalEdge?
+    let allowsDensityChanges: Bool
     @ViewBuilder var content: (DYRailCapsuleDensity) -> Content
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var placement = Placement()
@@ -411,17 +442,17 @@ struct DYShortVideoColumnRail<Content: View>: View {
     }
 
     var body: some View {
-        content(placement.density)
+        content(allowsDensityChanges ? placement.density : .full)
             .fixedSize()
             .offset(placement.offset)
             .background {
                 Color.clear.onGeometryChange(for: Placement.self) { proxy in
                     let frame = proxy.frame(in: .global)
-                    // Both densities share the same unshifted bottom, even while the rows resize.
+                    // All densities share the same unshifted bottom, even while the rows resize.
                     let full = CGRect(x: frame.minX, y: frame.maxY - fullHeight, width: frame.width, height: fullHeight)
-                    let fit = DYShortVideoRailFit.resolve(fullRail: full, compactHeight: compactHeight,
+                    let fit = DYShortVideoRailFit.resolve(fullRail: full, tightHeight: tightHeight, compactHeight: compactHeight,
                                                          occlusions: occlusion.occlusions, usableBottom: occlusion.usableBottom,
-                                                         previous: placement.density)
+                                                         previous: placement.density, allowsDensityChanges: allowsDensityChanges)
                     let offset = DYReservedNudge.offset(in: proxy, railEdge: railEdge, layoutDirection: layoutDirection,
                                                         occlusionOffset: fit.offset)
                     return Placement(density: fit.density, offset: offset)

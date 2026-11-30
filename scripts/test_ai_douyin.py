@@ -576,9 +576,12 @@ def verify_classic_controls():
     native = dock.split("struct DYNativeVideoActions:", 1)[1].split("extension EnvironmentValues", 1)[0]
     assert "private var railHeight: CGFloat { capsuleDensity.capsuleHeight }" in native
     assert "private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }" in native
-    budget = native.split("private var capsuleAndBubbleBudget:", 1)[1].split("private var standaloneBottomClearance:", 1)[0]
-    assert "guard hostsNativeBubble, !anchorFrame.isEmpty else { return nil }" in budget
-    assert "(windowHeight - dockClearance - DYAIBubbleFit.cleanBottom(anchorFrame)).rounded(.down)" in budget
+    layout = native.split("private var bubbleLayout:", 1)[1].split("private var standaloneBottomClearance:", 1)[0]
+    assert "guard hostsNativeBubble, !anchorFrame.isEmpty else { return nil }" in layout
+    assert "DYClassicRailDensity.toolbarLayout(" in layout
+    assert "cleanBottom: DYAIBubbleFit.cleanBottom(anchorFrame), controlsBottom: anchorFrame.maxY," in layout
+    assert "windowHeight: windowHeight, dockClearance: dockClearance, previous: density," in layout
+    assert "minimumGap: DYAIBubbleFit.minimumCapsuleGap, restoreGap: DYAIBubbleFit.restoreCapsuleGap)" in layout
     slot = native.split("private var slotHeight: CGFloat {", 1)[1].split("private var cleanButton:", 1)[0]
     assert slot.strip() == """let minimum = railHeight + standaloneBottomClearance
         guard !anchorFrame.isEmpty else { return minimum }
@@ -587,8 +590,7 @@ def verify_classic_controls():
     }"""
     assert "private var dockClearance: CGFloat { onBack == nil ? 90 : 66 }" in native
     cache_height = native.split("private var toolbarSlotHeight:", 1)[1].split("private var slotHeight:", 1)[0]
-    assert "guard hostsNativeBubble else { return slotHeight }" in cache_height
-    assert "max(railHeight, (slotHeight / 4).rounded(.down) * 4)" in cache_height
+    assert "bubbleLayout?.slotHeight ?? slotHeight" in cache_height
     assert r'ToolbarItem(id: "video-actions-\(Int(toolbarSlotHeight))-\(Int(standaloneBottomClearance))-\(capsuleDensity.rawValue)", placement: .bottomBar)' in native
     assert ".frame(height: toolbarSlotHeight, alignment: .bottom)" in native
     assert "DYAIBubbleOverlay" not in native and "aiButton" not in native and "onOpenAI" not in native

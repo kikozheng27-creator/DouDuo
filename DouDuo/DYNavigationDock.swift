@@ -151,14 +151,16 @@ struct DYNativeVideoActions: View {
     private var hostsNativeBubble: Bool {
         onBack == nil && !isClean && actions != nil && verticalEdge != nil && bubbleAnchors != nil
     }
-    private var capsuleDensity: DYClassicRailDensity { hostsNativeBubble ? (density ?? .full) : .full }
+    private var capsuleDensity: DYClassicRailDensity { bubbleLayout?.density ?? .full }
     private var railHeight: CGFloat { capsuleDensity.capsuleHeight }
     private var dockClearance: CGFloat { onBack == nil ? 90 : 66 }
     private var availableBelowControls: CGFloat { max(0, windowHeight - anchorFrame.maxY) }
-    // The clean control and the dock allowance are independent of the capsule's current size.
-    private var capsuleAndBubbleBudget: CGFloat? {
+    private var bubbleLayout: (density: DYClassicRailDensity, slotHeight: CGFloat)? {
         guard hostsNativeBubble, !anchorFrame.isEmpty else { return nil }
-        return (windowHeight - dockClearance - DYAIBubbleFit.cleanBottom(anchorFrame)).rounded(.down)
+        return DYClassicRailDensity.toolbarLayout(
+            cleanBottom: DYAIBubbleFit.cleanBottom(anchorFrame), controlsBottom: anchorFrame.maxY,
+            windowHeight: windowHeight, dockClearance: dockClearance, previous: density,
+            minimumGap: DYAIBubbleFit.minimumCapsuleGap, restoreGap: DYAIBubbleFit.restoreCapsuleGap)
     }
     private var standaloneBottomClearance: CGFloat {
         guard onBack != nil, !anchorFrame.isEmpty else { return 0 }
@@ -169,9 +171,7 @@ struct DYNativeVideoActions: View {
             && (!DYDuoMetrics.isDuoHardware || (stacksLandscapeComments && !hingeClosed))
     }
     private var toolbarSlotHeight: CGFloat {
-        guard hostsNativeBubble else { return slotHeight }
-        // Keep the rendered size and the native cache key in the same four-point steps.
-        return max(railHeight, (slotHeight / 4).rounded(.down) * 4)
+        bubbleLayout?.slotHeight ?? slotHeight
     }
     private var slotHeight: CGFloat {
         let minimum = railHeight + standaloneBottomClearance
@@ -257,12 +257,12 @@ struct DYNativeVideoActions: View {
             // A new item identity invalidates the native cached fitting size.
             ToolbarItem(id: "video-actions-\(Int(toolbarSlotHeight))-\(Int(standaloneBottomClearance))-\(capsuleDensity.rawValue)", placement: .bottomBar) {
                 if verticalEdge != nil, let actions {
-                    VStack(spacing: DYClassicRailDensity.spacing) {
+                    VStack(spacing: capsuleDensity.avatarSpacing) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
                         actions.rows(capsuleDensity)
                     }
-                    .padding(.vertical, DYClassicRailDensity.verticalPadding)
+                    .padding(.vertical, capsuleDensity.verticalPadding)
                     .glassEffect(.regular, in: .capsule)
                     .environment(\.colorScheme, .dark)
                     .accessibilityElement(children: .contain)
@@ -279,11 +279,8 @@ struct DYNativeVideoActions: View {
             .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
-        .onChange(of: capsuleAndBubbleBudget, initial: true) { _, budget in
-            guard let budget else { return }
-            // The first measurement also needs room for the bubble to appear.
-            density = (density ?? .compact).fitting(availableHeight: budget, minimumGap: DYAIBubbleFit.minimumCapsuleGap,
-                                                    restoreGap: DYAIBubbleFit.restoreCapsuleGap)
+        .onChange(of: bubbleLayout?.density, initial: true) { _, selectedDensity in
+            if let selectedDensity { density = selectedDensity }
         }
     }
 }

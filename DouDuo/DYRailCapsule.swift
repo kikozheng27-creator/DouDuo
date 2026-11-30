@@ -43,10 +43,10 @@ struct DYRailCapsule: View {
     private var railWidth: CGFloat { Self.width(hSize) }
 
     var body: some View {
-        VStack(spacing: theme.media.actionItemSpacing) {
+        VStack(spacing: DDRailMetrics.rowSpacing(theme.media.actionItemSpacing, density: density)) {
             ForEach(slots, id: \.id) { slot in item(slot) }
         }
-        .padding(.vertical, DDRailMetrics.capsulePadding)
+        .padding(.vertical, DDRailMetrics.verticalPadding(for: density))
         .frame(width: railWidth)
         .ddMediaGlassCapsule()
         .frame(width: Self.columnWidth)
@@ -69,7 +69,7 @@ struct DYRailCapsule: View {
                     }
                 }
                 .frame(width: 34, height: 34)
-                if density == .full && !slot.text.isEmpty {
+                if density.showsCounts && !slot.text.isEmpty {
                     Text(slot.text).font(.caption2.weight(.medium)).monospacedDigit()
                         .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
                         .lineLimit(1).minimumScaleFactor(0.7)

@@ -3078,16 +3078,30 @@ enum DDRailMetrics {
     static let capsulePadding: CGFloat = 8
     static let videoRailBottomPadding: CGFloat = 56
 
+    static func rowSpacing(_ spacing: CGFloat, density: DYRailCapsuleDensity) -> CGFloat {
+        density == .tight ? min(spacing, 5) : spacing
+    }
+
+    static func verticalPadding(for density: DYRailCapsuleDensity) -> CGFloat {
+        density == .tight ? 6 : capsulePadding
+    }
+
+    static func moreSpacing(_ groupSpacing: CGFloat, density: DYRailCapsuleDensity) -> CGFloat {
+        density == .tight ? 6 : groupSpacing
+    }
+
     static func rowHeight(hasCount: Bool, density: DYRailCapsuleDensity) -> CGFloat {
-        hasCount && density == .full ? countRowHeight : iconRowHeight
+        hasCount && density.showsCounts ? countRowHeight : iconRowHeight
     }
 
     static func actionRailHeight(countRows: [Bool], density: DYRailCapsuleDensity,
                                  itemSpacing: CGFloat, groupSpacing: CGFloat, hasBack: Bool) -> CGFloat {
         let rowsHeight = countRows.reduce(0) { $0 + rowHeight(hasCount: $1, density: density) }
-        let separateButtons: CGFloat = hasBack ? 2 : 1
-        return rowsHeight + CGFloat(max(0, countRows.count - 1)) * itemSpacing + 2 * capsulePadding
-            + separateButtons * (entryDiameter + groupSpacing)
+        let backHeight = hasBack ? entryDiameter + groupSpacing : 0
+        let moreHeight = entryDiameter + moreSpacing(groupSpacing, density: density)
+        return rowsHeight + CGFloat(max(0, countRows.count - 1)) * rowSpacing(itemSpacing, density: density)
+            + 2 * verticalPadding(for: density)
+            + backHeight + moreHeight
     }
 
     static func actionRailBottomPadding(inset: CGFloat, isVideo: Bool, usesRail: Bool) -> CGFloat {
@@ -4825,7 +4839,8 @@ struct DYUpstreamVideoPage: View {
                                            groupSpacing: theme.media.actionGroupSpacing, hasBack: onBack != nil)
         }
         return DYShortVideoColumnRail(occlusion: railOcclusion, fullHeight: height(.full),
-                                      compactHeight: height(.compact), railEdge: railEdge) { density in
+                                      tightHeight: height(.tight), compactHeight: height(.compact), railEdge: railEdge,
+                                      allowsDensityChanges: usesOuterColumn) { density in
             actions(fg, slots: slots, density: density)
         }
     }
@@ -4855,15 +4870,17 @@ struct DYUpstreamVideoPage: View {
                 .accessibilityLabel("返回上一层")
                 .accessibilityIdentifier(backIdentifier)
             }
-            DYRailCapsule(slots: slots ?? railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost, density: density)
-                .hiddenWhenClean(cleanScreen)
-                .overlay(alignment: .bottom) {
-                    if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil {
-                        cleanExitButton(fg)
-                            .padding(.bottom, 8)
+            VStack(spacing: DDRailMetrics.moreSpacing(theme.media.actionGroupSpacing, density: density)) {
+                DYRailCapsule(slots: slots ?? railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost, density: density)
+                    .hiddenWhenClean(cleanScreen)
+                    .overlay(alignment: .bottom) {
+                        if cleanScreen && !showsOnlyBack && cleanScreenSelection != nil {
+                            cleanExitButton(fg)
+                                .padding(.bottom, 8)
+                        }
                     }
-                }
-            moreMenu(fg).hiddenWhenClean(cleanScreen)
+                moreMenu(fg).hiddenWhenClean(cleanScreen)
+            }
         }
         .themeShadow(.mediaLabel)
     }
