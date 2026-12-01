@@ -383,6 +383,13 @@ extension EnvironmentValues {
     @Entry var dyAIHost: DYAIHost? = nil
     @Entry var dyAIExplicitEntry = false
     @Entry var dyAIBottomCommentSheet = false
+    /// Classic root: AI for the feed's current work, nil when unavailable (offline, live, other tabs).
+    @Entry var dyAIEntry: DYAIEntryAction? = nil
+}
+
+struct DYAIEntryAction {
+    let workID: String
+    let open: () -> Void
 }
 
 struct DYAIHostLifetime: ViewModifier {

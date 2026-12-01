@@ -17,6 +17,9 @@ struct DYVideoOptionsPanel: View {
     var onDislike: (() -> Void)?
     var onSendDanmaku: (() -> Void)?
     var onWatchLater: (() -> Void)?
+    /// Run by the presenter after the panel has dismissed (both present their own screens).
+    var onAI: (() -> Void)?
+    var onSettings: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,7 +38,14 @@ struct DYVideoOptionsPanel: View {
             .modifier(DYPanelDismissGesture(onClose: { dismiss() }))
             ScrollView {
                 VStack(spacing: 12) {
-                    HStack(spacing: 0) {
+                    // Seven shortcuts do not fit one row on the 466 pt outer screen; wrap at four.
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 6) {
+                        if let onAI {
+                            shortcut("AI 抖音", icon: "sparkles", selected: false, toggles: false, id: "douyin.options.ai") {
+                                dismiss()
+                                onAI()
+                            }
+                        }
                         if DYVideoFit.showsLabeledControl(on: .classicOptions) {
                             shortcut(DYVideoFit.title, icon: "arrow.up.left.and.arrow.down.right",
                                      selected: autoFit, id: "douyin.options.fit") { autoFit.toggle() }
@@ -47,10 +57,16 @@ struct DYVideoOptionsPanel: View {
                         shortcut("自动连播", icon: "play.square.stack",
                                  selected: autoNext, id: "douyin.options.autonext") { autoNext.toggle() }
                         if let onDislike {
-                            shortcut("不感兴趣", icon: "hand.thumbsdown", selected: false,
+                            shortcut("不感兴趣", icon: "hand.thumbsdown", selected: false, toggles: false,
                                      id: "douyin.dislike") {
                                 dismiss()
                                 onDislike()
+                            }
+                        }
+                        if let onSettings {
+                            shortcut("设置", icon: "gearshape", selected: false, toggles: false, id: "douyin.options.settings") {
+                                dismiss()
+                                onSettings()
                             }
                         }
                     }
@@ -124,7 +140,7 @@ struct DYVideoOptionsPanel: View {
         .accessibilityIdentifier("douyin.options.panel")
     }
 
-    private func shortcut(_ title: String, icon: String, selected: Bool,
+    private func shortcut(_ title: String, icon: String, selected: Bool, toggles: Bool = true,
                           id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 8) {
@@ -138,7 +154,7 @@ struct DYVideoOptionsPanel: View {
             .contentShape(Rectangle())
         }
         .accessibilityIdentifier(id)
-        .accessibilityValue(selected ? "开启" : "关闭")
+        .accessibilityValue(toggles ? (selected ? "开启" : "关闭") : "")
     }
 
 }

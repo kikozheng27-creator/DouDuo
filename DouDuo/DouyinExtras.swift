@@ -1503,7 +1503,9 @@ struct DYListPlayer: View {
                 DYLiveModel.log("DDSHAREPLAY close hard-stop")
             }
         }
-        .environment(\.dyOpenSettings, { if !offlineLibrary { showSettings = true } })
+        // Offline library has no settings; standalone players never borrow the feed's AI entry.
+        .environment(\.dyOpenSettings, offlineLibrary ? nil : { showSettings = true })
+        .environment(\.dyAIEntry, nil)
         .sheet(isPresented: $showSettings, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYSettingsScreen()
                 .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }   // 设置页也停掉视频

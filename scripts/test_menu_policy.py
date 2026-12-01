@@ -197,11 +197,20 @@ class MenuPolicyTests(unittest.TestCase):
             self.assertIn(token, screen)
         self.assertEqual(FEED.count(".environment(\\.dyOpenSettings, { showSettings = true })"), 2)
         self.assertEqual(FEED.count("DYSettingsScreen(onCacheCleared: { focusCurrent() },"), 2)
-        # 经典长按面板只留当前视频相关：铺满 / 静音 / 听书 / 自动连播 / 不感兴趣 / 倍速 / 发弹幕
+        # 经典长按面板：AI 抖音 / 铺满 / 静音 / 听书 / 自动连播 / 不感兴趣 / 设置（方块，四列折行）+ 倍速 / 发弹幕
         panel = (ROOT / "DouDuo/DYVideoOptionsPanel.swift").read_text()
         for token in ('"douyin.options.fit"', '"douyin.options.muted"', '"douyin.options.bgplay"', '"douyin.options.autonext"',
-                      '"douyin.dislike"', '"douyin.options.rate.', '"发弹幕"'):
+                      '"douyin.dislike"', '"douyin.options.rate.', '"发弹幕"',
+                      '"douyin.options.ai"', '"douyin.options.settings"'):
             self.assertIn(token, panel)
+        tiles = panel.split("LazyVGrid(columns:", 1)[1].split(".padding(.vertical, 12)", 1)[0]
+        self.assertIn("count: 4", tiles)
+        order = ['"douyin.options.ai"', '"douyin.options.fit"', '"douyin.options.muted"', '"douyin.options.bgplay"',
+                 '"douyin.options.autonext"', '"douyin.dislike"', '"douyin.options.settings"']
+        idx = [tiles.index(t) for t in order]
+        self.assertEqual(idx, sorted(idx), "长按面板方块顺序")
+        for name in ("onAI", "onSettings"):
+            self.assertRegex(tiles, r"dismiss\(\)\s*" + name + r"\(\)")
         for gone in ("ambientLevel", "landscapeOnly", "portraitRatio", "landscapeRatio",
                      "danmakuEnabled", "弹幕密度", "内容偏好"):
             self.assertNotIn(gone, panel)
@@ -210,6 +219,37 @@ class MenuPolicyTests(unittest.TestCase):
         # 凑不齐才放宽，横屏限定不放宽
         self.assertIn("if added == 0, !landscapeOnlyActive { added += fill(want, relaxed: true) }", load)
         self.assertIn("static let portraitTarget = 0.7", FEED)
+
+    def test_classic_panel_entries_replace_header_more_on_videos(self):
+        classic = FEED.split("struct DYClassicFeedScreen:", 1)[1].split("struct DYUpstreamVideoPage:", 1)[0]
+        # Header 「更多」 hides only on short videos; image posts, live and empty feeds keep it (no long-press panel there).
+        visible = block(classic, "    private var headerMoreVisible: Bool")
+        self.assertIn("guard let work = selectedCommentWork else { return true }", visible)
+        self.assertIn("return !work.images.isEmpty", visible)
+        for token in (".opacity(headerMoreVisible ? 1 : 0)", ".allowsHitTesting(headerMoreVisible)",
+                      ".accessibilityHidden(!headerMoreVisible)"):
+            self.assertIn(token, classic)
+        self.assertIn(r".environment(\.dyAIEntry, aiEntry)", classic)
+        entry = block(classic, "    private var aiEntry: DYAIEntryAction?")
+        self.assertIn("guard let work = aiEntryWork, let open = openAIAction else { return nil }", entry)
+        page = FEED.split("struct DYClassicVideoPage:", 1)[1].split("enum DYFormat {", 1)[0]
+        # AI only for the feed's current work; both actions run after the panel has dismissed.
+        self.assertIn("entry.workID == item.id ? { afterOptions = entry.open } : nil", page)
+        self.assertIn("onSettings: openSettings.map { open in { afterOptions = open } }", page)
+        sheet = page.split(".dyBottomSheet(isPresented: $showOptions, kind: .options, onDismiss: {", 1)[1].split("}) {", 1)[0]
+        self.assertIn("let action = afterOptions", sheet)
+        self.assertIn("afterOptions = nil", sheet)
+        self.assertIn("action?()", sheet)
+        self.assertIn("afterOptions = nil; showOptions = true", page)
+        # Right rail: filled glyphs (user chose the Douyin-style variant 2026-12-01); no debug style switch left.
+        rail = block(page, "    private func railItem(")
+        self.assertIn('Image(systemName: icon.hasSuffix(".fill") ? icon : icon + ".fill")', rail)
+        self.assertNotIn("DOUDUO_RAIL_STYLE", FEED)
+        self.assertIn('.accessibilityAction(named: "视频设置")', page)
+        self.assertIn('.accessibilityAddTraits(icon.hasSuffix(".fill") ? .isSelected : [])', rail)
+        # Standalone players: no settings tile offline, never the feed's AI entry.
+        self.assertIn(r".environment(\.dyOpenSettings, offlineLibrary ? nil : { showSettings = true })", EXTRAS)
+        self.assertIn(r".environment(\.dyAIEntry, nil)", EXTRAS)
 
     def test_feed_uses_recommend_endpoint_only(self):
         fetch = block(FEED, "func fetchFeed()")

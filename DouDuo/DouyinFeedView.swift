@@ -3763,6 +3763,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
         }
         .environment(\.dyOpenSettings, { showSettings = true })
+        .environment(\.dyAIEntry, aiEntry)
         .dyLandscapeSheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
             syncShortContext()
@@ -4179,6 +4180,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 ZStack {
                     HStack {
                         DYVideoMoreMenu(extras: AnyView(moreExtrasMenu))
+                            // Short videos carry AI 抖音 and 设置 in the long-press panel; keep the
+                            // slot so the tabs do not shift when paging to an image post or live.
+                            .opacity(headerMoreVisible ? 1 : 0)
+                            .allowsHitTesting(headerMoreVisible)
+                            .accessibilityHidden(!headerMoreVisible)
                         Spacer(minLength: 0)
                         if !innerPortrait { headerSearch }
                     }
@@ -4405,6 +4411,18 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             DYAIStore.shared.tab = .ai
             showComments = true
         }
+    }
+
+    private var aiEntry: DYAIEntryAction? {
+        guard let work = aiEntryWork, let open = openAIAction else { return nil }
+        return DYAIEntryAction(workID: work.id, open: open)
+    }
+
+    /// The header 「更多」 stays only where no long-press 视频设置 panel exists:
+    /// image posts, live and empty or failed feeds.
+    private var headerMoreVisible: Bool {
+        guard let work = selectedCommentWork else { return true }
+        return !work.images.isEmpty
     }
 
     /// 经典顶栏「更多」：铺满宽度 / 静音 / 听书 / 自动连播在表层，其余全在设置页（刷新推荐 / 弹幕 / 界面不在这里重复）。
@@ -5135,6 +5153,10 @@ struct DYClassicVideoPage: View {
     @State private var heart = false
     @State private var showShare = false
     @State private var showOptions = false
+    /// Panel action that presents its own screen; runs once the options panel is gone.
+    @State private var afterOptions: (() -> Void)?
+    @Environment(\.dyAIEntry) private var aiEntry
+    @Environment(\.dyOpenSettings) private var openSettings
     @FocusState private var danmakuFocused: Bool
     @StateObject private var dm = DYDanmakuModel()
     @AppStorage(DYVideoFit.preferenceKey) private var autoFit = true
@@ -5201,7 +5223,7 @@ struct DYClassicVideoPage: View {
                                     continuationURL: nil,
                                     onSwipeLeft: onChannelDrag == nil && !cleanScreen ? { (onNavigateLeft ?? onAuthor)() } : nil,
                                     onSwipeRight: onChannelDrag == nil && !cleanScreen ? { onShowFollowing?() } : nil,
-                                    onContextMenu: { if !cleanScreen { showOptions = true } },
+                                    onContextMenu: { if !cleanScreen { afterOptions = nil; showOptions = true } },
                                     boost: boost,
                                     onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
                                     onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd,
@@ -5211,6 +5233,8 @@ struct DYClassicVideoPage: View {
                                     })
                     .environment(\.duoContentInsets, contentInsets)
                     .environment(\.dyUsesClassicVideoLayout, true)
+                    // VoiceOver / Switch Control cannot long-press; the header 「更多」 is hidden on videos.
+                    .accessibilityAction(named: "视频设置") { if !cleanScreen { afterOptions = nil; showOptions = true } }
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
@@ -5276,11 +5300,17 @@ struct DYClassicVideoPage: View {
             DYForwardScreen(item: item, fromOfflineLibrary: usesOfflineFile,
                             onlineActionsAllowed: offlinePlayback?.onlineActionsAllowed != false)
         }
-        .dyBottomSheet(isPresented: $showOptions, kind: .options) {
+        .dyBottomSheet(isPresented: $showOptions, kind: .options, onDismiss: {
+            let action = afterOptions
+            afterOptions = nil
+            action?()
+        }) {
             DYVideoOptionsPanel(onDislike: onDislike, onSendDanmaku: bridge == nil ? nil : {
                 dm.showInput = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { danmakuFocused = true }
-            }, onWatchLater: bridge == nil ? nil : { addWatchLater() })
+            }, onWatchLater: bridge == nil ? nil : { addWatchLater() },
+            onAI: aiEntry.flatMap { entry in entry.workID == item.id ? { afterOptions = entry.open } : nil },
+            onSettings: openSettings.map { open in { afterOptions = open } })
         }
         .onAppear { if isCurrent { publishVisible() } }
         .onChange(of: isCurrent) { _, active in if active { publishVisible() } }
@@ -5450,23 +5480,30 @@ struct DYClassicVideoPage: View {
 
     private func railItem(_ icon: String, _ text: String, tint: Color, _ id: String,
                           density: DYClassicRailDensity = .full, _ act: @escaping () -> Void) -> some View {
-        Button(action: { if !boost.blocksTap { act() } }) {
-            VStack(spacing: 2) {
-                Image(systemName: icon)
-                    .font(.system(size: theme.media.actionGlyphSize, weight: .regular, design: .rounded))
+        let onMedia = theme.media.onMedia.color(for: scheme)
+        return Button(action: { if !boost.blocksTap { act() } }) {
+            VStack(spacing: 1) {
+                // Filled glyphs with the media-label shadow (Douyin / TikTok style); callers pass the outline name.
+                Image(systemName: icon.hasSuffix(".fill") ? icon : icon + ".fill")
+                    .font(.system(size: 25, weight: .regular))
                     .foregroundStyle(tint)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
+                    .themeShadow(.mediaLabel)
                 if density == .full && !text.isEmpty {
-                    Text(text).font(.caption2.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
+                    Text(text)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(onMedia.opacity(0.80))
                         .lineLimit(1).minimumScaleFactor(0.7)
                 }
             }
-            .frame(width: DYRailCapsule.width, height: text.isEmpty ? DYClassicRailDensity.compact.rowHeight : density.rowHeight, alignment: .top)
+            .frame(width: DYRailCapsule.width, height: text.isEmpty ? DYClassicRailDensity.compact.rowHeight : density.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel((id == "douyin.like" ? "点赞" : id == "douyin.comments" ? "评论" : id == "douyin.collect" ? "收藏" : "分享") + "，" + text)
+        // Filled glyphs no longer distinguish liked / collected by shape.
+        .accessibilityAddTraits(icon.hasSuffix(".fill") ? .isSelected : [])
         .accessibilityIdentifier(id)
     }
 
