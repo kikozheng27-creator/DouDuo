@@ -482,9 +482,9 @@ final class VLCPlayerController: NSObject, VLCMediaPlayerDelegate, ObservableObj
         #if DEBUG
         pendingLegacyReplaceMode = nil
         #endif
+        // Bind the next owner before either path can assign media or begin stopping the old load.
+        onAccepted?()
         if useFreshPlayer {
-            // Set the trial queue and watchdog callback before synchronous media assignment.
-            onAccepted?()
             replaceWithFreshPlayer(url: url, headers: headers, cachingMs: cachingMs)
             return true
         }

@@ -20,36 +20,31 @@ final class DYFeedLiveWarm {
 
     struct Handle {
         let roomID: String
+        let source: DYLiveStream
+        let transport: DYLiveTransportPolicy.Attempt
         let controller: VLCPlayerController
         let view: VLCPlayerUIView
+        let assignedAt: TimeInterval
     }
 
     private var warm: Handle?
-    private var startedAt: CFTimeInterval = 0
-
-    struct EnterHandoff {
-        let roomID: String
-        let source: DYLiveStream
-        let controller: VLCPlayerController
-        let view: VLCPlayerUIView
-    }
-    private var entering: EnterHandoff?
-    func handOff(_ h: EnterHandoff) {
-        if let old = entering { Self.dispose(Handle(roomID: old.roomID, controller: old.controller, view: old.view)) }
+    private var entering: Handle?
+    func handOff(_ h: Handle) {
+        if let old = entering { Self.dispose(controller: old.controller, view: old.view) }
         entering = h
         DYLiveModel.log("DDFEEDLIVE handoff room=\(h.roomID.suffix(6)) q=\(h.source.quality)")
         let c = h.controller
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, let e = self.entering, e.controller === c else { return }
+            guard let self, let e = self.entering, e.controller === c, e.transport.id == h.transport.id, e.assignedAt == h.assignedAt else { return }
             self.entering = nil
-            Self.dispose(Handle(roomID: e.roomID, controller: e.controller, view: e.view))
+            Self.dispose(controller: e.controller, view: e.view)
         }
     }
-    func takeEntering(_ roomID: String) -> EnterHandoff? {
+    func takeEntering(_ roomID: String) -> Handle? {
         guard let e = entering else { return nil }
         entering = nil
         guard e.roomID == roomID else {
-            Self.dispose(Handle(roomID: e.roomID, controller: e.controller, view: e.view))
+            Self.dispose(controller: e.controller, view: e.view)
             return nil
         }
         return e
@@ -72,7 +67,7 @@ final class DYFeedLiveWarm {
 
     private(set) var frames: [String: UIImage] = [:]
     private var frameAt: [String: Date] = [:]
-    private var probe: (roomID: String, controller: VLCPlayerController, view: VLCPlayerUIView, task: Task<Void, Never>)?
+    private var probe: (handle: Handle, task: Task<Void, Never>)?
     static let frameFresh: TimeInterval = 20
     static let frameShow: TimeInterval = 90
 
@@ -88,7 +83,7 @@ final class DYFeedLiveWarm {
         guard let live = next?.live, DYFeedExtras.liveEnabled, !DYStream.saving,
               VLCPlayerCensus.releaseBacklog < 2, !DYThreadGuard.pressured else { return }
         if let at = frameAt[live.roomID], Date().timeIntervalSince(at) < Self.frameFresh { return }
-        if probe?.roomID == live.roomID { return }
+        if probe?.handle.roomID == live.roomID { return }
         stopProbe(reason: "switch")
         guard let s = live.room.liveStreams.first, let window = Self.window else { return }
         let c = VLCPlayerController()
@@ -101,7 +96,9 @@ final class DYFeedLiveWarm {
         window.insertSubview(v, at: 0)
         c.boundSurface = v
         c.mediaPlayer.drawable = v
-        c.play(url: s.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
+        let transport = s.transportAttempt()
+        c.play(url: transport.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
+        let assignedAt = ProcessInfo.processInfo.systemUptime
         c.mediaPlayer.audio?.isMuted = true
         let roomID = live.roomID
         let t0 = CACurrentMediaTime()
@@ -110,9 +107,9 @@ final class DYFeedLiveWarm {
                 if c.mediaPlayer.hasVideoOut, c.videoSize.width > 0, c.current > 0 { break }
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            guard !Task.isCancelled, let self, self.probe?.controller === c else { return }
+            guard !Task.isCancelled, let self, self.probe?.handle.controller === c else { return }
             let image = c.mediaPlayer.hasVideoOut && c.videoSize.width > 0 ? await Self.snapshot(c) : nil
-            guard self.probe?.controller === c else { return }
+            guard self.probe?.handle.controller === c else { return }
             if let image {
                 self.frames[roomID] = image
                 self.frameAt[roomID] = Date()
@@ -123,14 +120,15 @@ final class DYFeedLiveWarm {
             DYLiveModel.log("DDFEEDLIVE frame room=\(roomID.suffix(6)) ok=\(image != nil ? 1 : 0) after=\(Int((CACurrentMediaTime() - t0) * 1000))ms")
             self.stopProbe(reason: image == nil ? "miss" : "done")
         }
-        probe = (roomID, c, v, task)
+        let handle = Handle(roomID: roomID, source: s, transport: transport, controller: c, view: v, assignedAt: assignedAt)
+        probe = (handle, task)
     }
 
     func stopProbe(reason: String) {
         guard let p = probe else { return }
         probe = nil
         p.task.cancel()
-        Self.dispose(Handle(roomID: p.roomID, controller: p.controller, view: p.view))
+        Self.dispose(controller: p.handle.controller, view: p.handle.view)
     }
 
     private static let snapshotQueue = DispatchQueue(label: "douduo.feed.live.frame", qos: .userInitiated)
@@ -153,7 +151,7 @@ final class DYFeedLiveWarm {
     /// 上一版在这里把它停了，导致一次都没接上。
     func update(current: DYAweme?, next: DYAweme?) {
         if Self.plain {
-            if let id = current?.live?.roomID, probe?.roomID == id { stopProbe(reason: "current") }
+            if let id = current?.live?.roomID, probe?.handle.roomID == id { stopProbe(reason: "current") }
             captureFrame(next: next)
             return
         }
@@ -175,10 +173,11 @@ final class DYFeedLiveWarm {
         window.insertSubview(v, at: 0)
         c.boundSurface = v
         c.mediaPlayer.drawable = v
-        c.play(url: s.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
+        let transport = s.transportAttempt()
+        c.play(url: transport.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
+        let assignedAt = ProcessInfo.processInfo.systemUptime
         c.mediaPlayer.audio?.volume = 0
-        warm = Handle(roomID: live.roomID, controller: c, view: v)
-        startedAt = CACurrentMediaTime()
+        warm = Handle(roomID: live.roomID, source: s, transport: transport, controller: c, view: v, assignedAt: assignedAt)
         DYLiveModel.log("DDLIVEWARM start room=\(live.roomID.suffix(6)) q=\(s.quality) flv=\(s.isFLV)")
         muteKeeper?.cancel()
         // 用音量 0 而不是静音：iOS 上 VLC 静音 = 暂停音频输出并清空，取消静音要重启输出、重新对时，
@@ -211,7 +210,7 @@ final class DYFeedLiveWarm {
         let hasFrame = h.controller.videoSize.width > 0
         let st = h.controller.mediaPlayer.media?.statistics
         DYLiveModel.log("DDLIVEWARM audio-at-take dec=\(st?.decodedAudio ?? -1) played=\(st?.playedAudioBuffers ?? -1) lost=\(st?.lostAudioBuffers ?? -1) track=\(h.controller.mediaPlayer.currentAudioTrackIndex) tracks=\(h.controller.mediaPlayer.audioTrackIndexes.count) video=\(st?.decodedVideo ?? -1)")
-        DYLiveModel.log("DDLIVEWARM take room=\(roomID.suffix(6)) warmed=\(Int((CACurrentMediaTime() - startedAt) * 1000))ms frame=\(hasFrame) vol=\(h.controller.mediaPlayer.audio?.volume ?? -9) mute=\(h.controller.mediaPlayer.audio?.isMuted == true)")
+        DYLiveModel.log("DDLIVEWARM take room=\(roomID.suffix(6)) warmed=\(Int((ProcessInfo.processInfo.systemUptime - h.assignedAt) * 1000))ms frame=\(hasFrame) vol=\(h.controller.mediaPlayer.audio?.volume ?? -9) mute=\(h.controller.mediaPlayer.audio?.isMuted == true)")
         return h
     }
 
@@ -220,25 +219,25 @@ final class DYFeedLiveWarm {
         muteKeeper?.cancel(); muteKeeper = nil
         guard let h = warm else { return }
         warm = nil
-        DYLiveModel.log("DDLIVEWARM drop room=\(h.roomID.suffix(6)) reason=\(reason) after=\(Int((CACurrentMediaTime() - startedAt) * 1000))ms")
-        Self.dispose(h)
+        DYLiveModel.log("DDLIVEWARM drop room=\(h.roomID.suffix(6)) reason=\(reason) after=\(Int((ProcessInfo.processInfo.systemUptime - h.assignedAt) * 1000))ms")
+        Self.dispose(controller: h.controller, view: h.view)
     }
 
     /// 停播 + 摘掉视图（页面用完也走这里）。
     /// ⚠️ 不能停完立刻放掉控制器：VLC 停播是异步的，排在主线程的回调还拿着播放器，
     /// 最后一次释放就会落在主线程上 → libvlc_media_player_destroy 等线程结束卡死 → 系统杀掉 App
     /// 。先留 10 秒等停播彻底完成，再放（控制器 deinit 会把释放交给后台线程）。
-    static func dispose(_ h: Handle) {
-        h.controller.onError = nil
-        h.controller.stop()
+    static func dispose(controller: VLCPlayerController, view: VLCPlayerUIView) {
+        controller.onError = nil
+        controller.stop()
         DDAudioSessionGate.noteVLCStopping()
-        h.view.removeFromSuperview()
-        retired.append(h)
+        view.removeFromSuperview()
+        retired.append((controller, view))
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-            if let i = retired.firstIndex(where: { $0.controller === h.controller }) { retired.remove(at: i) }
+            if let i = retired.firstIndex(where: { $0.controller === controller }) { retired.remove(at: i) }
         }
     }
-    private static var retired: [Handle] = []
+    private static var retired: [(controller: VLCPlayerController, view: VLCPlayerUIView)] = []
 
     /// 离开直播：声音立刻拉到 0，真正停播往后挪这么久。（「立刻」现在是抬手那一刻，见 DYFeedLeaving）
     static let stopDelay: TimeInterval = 0.6
@@ -254,7 +253,7 @@ final class DYFeedLiveWarm {
     static func disposeLater(_ h: Handle) {
         h.controller.onError = nil
         silenceNow(h.controller)
-        DispatchQueue.main.asyncAfter(deadline: .now() + stopDelay) { dispose(h) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + stopDelay) { dispose(controller: h.controller, view: h.view) }
     }
 
     /// 页面自己连的那一路：先静音，0.6 秒后再停播；停完再留 10 秒才放（同 dispose 的说明，防主线程析构卡死）

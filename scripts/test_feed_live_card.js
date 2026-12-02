@@ -41,4 +41,61 @@ assert(/private var feedLive = true/.test(settings) && /private var feedProduct 
 assert(s.includes('withoutDisabledLive(candidates.filter'), '关掉直播时推荐过滤掉直播条目');
 const pill = fs.readFileSync(path.join(__dirname, '..', 'DouDuo', 'DYProductPill.swift'), 'utf8');
 assert(pill.includes('if enabled { pill }'), '关掉商品时不画胶囊');
+const swift = name => fs.readFileSync(path.join(__dirname, '..', 'DouDuo', name + '.swift'), 'utf8');
+const method = (code, declaration) => {
+  const start = code.indexOf(declaration);
+  const end = code.indexOf('\n    }', start);
+  assert(start >= 0 && end > start, declaration);
+  return code.slice(start, end);
+};
+const ordered = (code, ...parts) => {
+  let offset = 0;
+  for (const part of parts) {
+    const index = code.indexOf(part, offset);
+    assert(index >= 0, `missing or out of order: ${part}`);
+    offset = index + part.length;
+  }
+};
+
+const card = swift('DYFeedLivePage');
+ordered(method(card, 'private func start('), 'sources.firstIndex(of: h.source)',
+  'source: h.source, transport: h.transport, assignedAt: h.assignedAt',
+  's.transportAttempt()', 'c.play(url: attempt.url', 'bindAttempt(c, source: s, transport: attempt');
+ordered(method(card, 'private func bindAttempt('), 'let load = c.loadID', 'let id = transport.id',
+  'c.onError =', 'handleFailure(.error, controller: c, attemptID: id, load: load)',
+  'armStallWatch(c, attemptID: id, load: load)');
+const check = method(card, 'private func isCurrentAttempt(');
+for (const guard of ['started && isCurrent', 'c === (warm?.controller ?? player)', 'c.loadID == load',
+  'playback?.loadID == load', 'playback?.transport.id == attemptID']) assert(check.includes(guard), guard);
+ordered(method(card, 'private func armStallWatch('), '!Task.isCancelled',
+  'isCurrentAttempt(c, attemptID: attemptID, load: load)', 'handleFailure(.stall, controller: c, attemptID: attemptID, load: load)');
+ordered(method(card, 'private func handleFailure('), 'isCurrentAttempt(', 'reason == .stall',
+  'guard stallRetries < 2', 'stallRetries += 1',
+  'transport.consumeFallback(for: attemptID, reason: reason)',
+  'if fallback != nil || rebuild || wasWarm', 'start(reusing: transport)', 'sourceIndex += 1');
+ordered(method(card, 'private func stop()'), 'invalidateAttempt()', 'DYFeedLiveWarm.stopLater(player)');
+ordered(method(card, 'private func handOffOrStop()'), 'playback.loadID == c.loadID',
+  'invalidateAttempt()', 'c.onError = nil', 'source: playback.source',
+  'transport: playback.transport', 'assignedAt: playback.assignedAt');
+ordered(method(card, 'private func invalidateAttempt()'), 'started = false', 'playback = nil', 'stallTask?.cancel()');
+
+const warm = swift('DYFeedLiveWarm');
+for (const path of ['func captureFrame(', 'func update(current:']) {
+  ordered(method(warm, path), 'let transport = s.transportAttempt()', 'c.play(url: transport.url',
+    'let assignedAt = ProcessInfo.processInfo.systemUptime', 'source: s, transport: transport', 'assignedAt: assignedAt');
+}
+assert(method(warm, 'func takeEntering(').includes('return e'));
+
+const room = swift('DouyinLiveRoom');
+ordered(method(room, 'func updateWarmNext()'), 'let transport = source.transportAttempt()',
+  'c.play(url: transport.url', 'source: source, transport: transport');
+assert(method(room, 'private func capturePreview(').includes('warm?.controller === c'));
+ordered(method(room, 'func open(_ room:'), 'takeEntering(room.id)',
+  'source: h.source, transport: h.transport', 'assignedAt: h.assignedAt', 'play(room)');
+ordered(method(room, 'private func adoptWarm('), 'policy.candidates.first == w.source',
+  'sourceAttempt = w.transport', 'attemptID: w.transport.id, loadID: w.controller.loadID',
+  'sources = [w.source]', 'assignedAt: w.assignedAt');
+assert(settings.includes('@AppStorage(DYLiveHTTPSPreference.key) private var liveHTTPS = DYLiveHTTPSPreference.defaultValue'));
+assert(settings.includes('static let defaultValue = true'));
+assert(settings.includes('Toggle("直播优先使用 HTTPS", isOn: $liveHTTPS)'));
 console.log('ok feed live card');

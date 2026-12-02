@@ -236,6 +236,12 @@ enum DDLogWriter {
     }
 }
 
+extension DYLiveStream {
+    func transportAttempt() -> DYLiveTransportPolicy.Attempt {
+        .init(url: url, isFLV: isFLV, preferHTTPS: DYLiveHTTPSPreference.enabled)
+    }
+}
+
 @MainActor
 final class DYLiveModel: ObservableObject {
     @Published var rooms: [DYLiveRoom] = []
@@ -578,6 +584,14 @@ final class DYLiveModel: ObservableObject {
     }
     private var roomRef: DYLiveRoom?
     private var sources: [DYLiveStream] = []
+    private struct SourceLoad: Equatable {
+        let attemptID: UUID
+        let loadID: Int
+    }
+    private var sourceAttempt: DYLiveTransportPolicy.Attempt?
+    /// Nil until the accepted replacement actually assigns its media (including legacy replacement).
+    private var sourceLoad: SourceLoad?
+    private var awaitingSourceAssignment: Bool { sourceAttempt != nil && sourceLoad == nil }
     private var automaticSources = DYLiveAutomaticSources()
     private var adaptiveNotice: (generation: UUID, load: Int, tier: String)?
     private struct AdaptiveTrial {
@@ -619,6 +633,8 @@ final class DYLiveModel: ObservableObject {
         didSet {
             if streamGeneration != oldValue {
                 adaptiveTrial = nil
+                sourceAttempt = nil
+                sourceLoad = nil
                 pipDeferral = DYLivePiPDeferral()
             }
         }
@@ -775,6 +791,7 @@ final class DYLiveModel: ObservableObject {
         #endif
         c.onProgress = { [weak self, weak c] time in
             guard let self, let c, c === self.vlc,
+                  self.sourceLoad?.loadID == c.loadID,
                   !self.isPausedAfterPiPReturn, !self.pipSession.isAudibleOwner else { return }
             #if DEBUG
             self.traceProgress(time)
@@ -811,29 +828,35 @@ final class DYLiveModel: ObservableObject {
         }
         c.onVideoSize = { [weak self, weak c] size in
             guard let self, let c, c === self.vlc, let room = self.loadedRoom,
+                  self.sourceLoad?.loadID == c.loadID,
                   room == self.currentID, room == self.roomRef?.id else { return }
             let load = DYLiveLandscapeContext.Load(generation: self.streamGeneration, id: c.loadID)
             if self.landscapeSizeLoad != load { self.landscapeSizeLoad = load }
             if self.playbackVideoSize != size { self.playbackVideoSize = size }
         }
         c.onError = { [weak self, weak c] in
+            // The bridge checks the emitting player's callback epoch before invoking this closure.
             guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
+                  let load = self.sourceLoad, load.loadID == c.loadID,
                   roomID == self.currentID, roomID == self.roomRef?.id, self.liveCanProgress else { return }
+            if self.retryHTTP(after: .error, from: load) { return }
             self.tryNextSource(reason: .playback, generation: self.streamGeneration)
         }
         c.onEnd = { [weak self, weak c] in
+            guard let self, let c, self.sourceLoad?.loadID == c.loadID else { return }
             #if DEBUG
-            if let self, let c, c === self.vlc, let roomID = self.loadedRoom,
+            if c === self.vlc, let roomID = self.loadedRoom,
                roomID == self.currentID, roomID == self.roomRef?.id {
                 self.stallProbe.sourceEnded()
             }
             #endif
-            guard let self, let c, c === self.vlc, let roomID = self.loadedRoom,
+            guard c === self.vlc, let roomID = self.loadedRoom,
                   roomID == self.currentID, roomID == self.roomRef?.id, self.liveCanProgress else { return }
             if self.ownedAdaptiveTrial != nil {
                 self.tryNextSource(reason: .playback, generation: self.streamGeneration)
                 return
             }
+            self.sourceAttempt = nil
             self.recordNetworkCapFailure()
             self.cancelPiPHandoffPreparation()
             self.playbackError = "直播已结束或连接中断，可重试或上滑换台"
@@ -900,7 +923,8 @@ final class DYLiveModel: ObservableObject {
         if let upgraded, upgraded.matches(room) { activeH264Room = upgraded }
         roomRef = room
         // AVPlayer 接管后 VLC 是停着的，那不是要重开同一间的信号。
-        let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && !vlc.hasPendingStart && DYLivePlaybackGate.shouldRestartSameRoom(
+        let restart = loadedRoom != room.id || (!pipSession.hasTakenOver && !awaitingSourceAssignment
+            && !vlc.hasPendingStart && DYLivePlaybackGate.shouldRestartSameRoom(
             state: playbackState(), ready: ready, hasMedia: vlc.mediaPlayer.media != nil))
         let applicationActive = UIApplication.shared.applicationState == .active
         let canStart = DYLivePlaybackGate.acceptsRoomChange(
@@ -986,9 +1010,9 @@ final class DYLiveModel: ObservableObject {
     private struct WarmSlot {
         let roomID: String
         let source: DYLiveStream
+        let transport: DYLiveTransportPolicy.Attempt
         let controller: VLCPlayerController
         let view: VLCPlayerUIView
-        let startedAt: CFTimeInterval
         let assignedAt: TimeInterval
         /// preview 模式：只播到第一帧截图就停，不留着给划过去接手
         let preview: Bool
@@ -1069,10 +1093,11 @@ final class DYLiveModel: ObservableObject {
         window.insertSubview(v, at: 0)
         c.boundSurface = v
         c.mediaPlayer.drawable = v
-        c.play(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
+        let transport = source.transportAttempt()
+        c.play(url: transport.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS)
         let assignedAt = ProcessInfo.processInfo.systemUptime
         c.mediaPlayer.audio?.volume = 0
-        warm = WarmSlot(roomID: room.id, source: source, controller: c, view: v, startedAt: CACurrentMediaTime(),
+        warm = WarmSlot(roomID: room.id, source: source, transport: transport, controller: c, view: v,
                         assignedAt: assignedAt, preview: mode == .preview)
         Self.log("DDLIVEWARM2 start room=\(room.id.suffix(6)) q=\(source.quality) flv=\(source.isFLV) mode=\(mode.rawValue)")
         // 音量 0 而不是静音：静音会停掉音频输出，接过来时要重开、声音晚一截（同 DYFeedLiveWarm）。
@@ -1157,8 +1182,8 @@ final class DYLiveModel: ObservableObject {
         warmCap?.cancel(); warmCap = nil
         guard let w = warm else { return }
         warm = nil
-        Self.log("DDLIVEWARM2 drop room=\(w.roomID.suffix(6)) reason=\(reason) after=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms")
-        DYFeedLiveWarm.dispose(DYFeedLiveWarm.Handle(roomID: w.roomID, controller: w.controller, view: w.view))
+        Self.log("DDLIVEWARM2 drop room=\(w.roomID.suffix(6)) reason=\(reason) after=\(Int((ProcessInfo.processInfo.systemUptime - w.assignedAt) * 1000))ms")
+        DYFeedLiveWarm.dispose(controller: w.controller, view: w.view)
     }
 
     /// 划到预加载好的那间：接过那一路当当前播放器。那一路坏了（出错 / 已结束）返回 false，照常现连。
@@ -1178,7 +1203,7 @@ final class DYLiveModel: ObservableObject {
         // preview 那一路本来马上就要停，还没出画就不接，照常现连（屏幕上先垫着截到的画面）
         guard state != .error, state != .ended, state != .stopped, !(w.preview && !warmHasFrame) else {
             Self.log("DDLIVEWARM2 drop room=\(w.roomID.suffix(6)) reason=broken state=\(state.rawValue)")
-            DYFeedLiveWarm.dispose(DYFeedLiveWarm.Handle(roomID: w.roomID, controller: w.controller, view: w.view))
+            DYFeedLiveWarm.dispose(controller: w.controller, view: w.view)
             return false
         }
         beginLiveStream()
@@ -1193,6 +1218,9 @@ final class DYLiveModel: ObservableObject {
         videoView = w.view
         bind(vlc)
         loadedRoom = room.id
+        // Keep the already-running transport even if the preference changed while it was warm.
+        sourceAttempt = w.transport
+        sourceLoad = SourceLoad(attemptID: w.transport.id, loadID: w.controller.loadID)
         applyQualityPolicy(policy)
         sources = [w.source] + sources.filter { $0.url != w.source.url }
         if quality == nil, loadedRoom == currentID { automaticSources.accept(tier: w.source.quality) }
@@ -1214,7 +1242,8 @@ final class DYLiveModel: ObservableObject {
         ready = hasFrame
         #if DEBUG
         if stallEligibility.sameRoom {
-            stallProbe.mediaAssigned(generation: streamGeneration, quality: w.source.quality, isFLV: w.source.isFLV)
+            stallProbe.mediaAssigned(generation: streamGeneration, quality: w.source.quality, isFLV: w.source.isFLV,
+                                     transport: w.transport)
         }
         DYLiveTrace.mark("room-selected", gen: streamGeneration,
                          "room#=\(Self.roomTraceTag(room.id)) flvCount=\(sources.filter(\.isFLV).count) sourceCount=\(sources.count) warm=true")
@@ -1225,7 +1254,7 @@ final class DYLiveModel: ObservableObject {
             armSourceTimeout(generation: streamGeneration, room: room.id, startedAt: startedAt,
                              assignedAt: w.assignedAt, flv: w.source.isFLV, controller: w.controller)
         }
-        Self.log("DDLIVEPLAY protocol=\(w.source.isFLV ? "FLV" : "HLS") q=\(w.source.quality) warm=1 warmed=\(Int((CACurrentMediaTime() - w.startedAt) * 1000))ms frame=\(hasFrame)")
+        Self.log("DDLIVEPLAY protocol=\(w.source.isFLV ? "FLV" : "HLS") q=\(w.source.quality) warm=1 warmed=\(Int((ProcessInfo.processInfo.systemUptime - w.assignedAt) * 1000))ms frame=\(hasFrame)")
         if hasFrame {
             Self.log("DDLIVE_READY elapsed=0.000 videoOut=true warm=1")
             showQualityNoticeIfNeeded()
@@ -1889,6 +1918,7 @@ final class DYLiveModel: ObservableObject {
     private func playbackStatsHandler(at time: TimeInterval) -> (@MainActor (DYLiveMediaStatsRead?) -> Void)? {
         let controller = vlc
         let load = controller.loadID
+        guard let eventLoad = sourceLoad, eventLoad.loadID == load else { return nil }
         let watchPicture = pictureWatchdog?.load == load && canWatchVLCPicture
         if !watchPicture, pictureWatchdog != nil { suspendPictureWatchdog() }
         let applyAdaptive = adaptiveQualityStatsHandler(at: time)
@@ -1905,7 +1935,7 @@ final class DYLiveModel: ObservableObject {
         return { [weak self, weak controller] read in
             guard let self, let controller, controller === self.vlc,
                   self.loadedRoom == room, self.currentID == room, self.roomRef?.id == room,
-                  self.streamGeneration == generation, controller.loadID == load,
+                  self.streamGeneration == generation, self.sourceLoad == eventLoad, controller.loadID == load,
                   let currentPlayer = controller.mediaPlayer, ObjectIdentifier(currentPlayer) == playerID,
                   let currentMedia = currentPlayer.media, ObjectIdentifier(currentMedia) == mediaID else { return }
             if let read, watchPicture, self.pictureEpoch == epoch, self.pictureWatchdog?.load == load {
@@ -1916,7 +1946,9 @@ final class DYLiveModel: ObservableObject {
                     #if DEBUG
                     self.stallProbe.event("picture-stall")
                     #endif
-                    self.tryNextSource(reason: .playback, generation: generation, noPicture: true)
+                    if !self.retryHTTP(after: .watchdog, from: eventLoad) {
+                        self.tryNextSource(reason: .playback, generation: generation, noPicture: true)
+                    }
                     if self.streamGeneration == generation, self.vlc.loadID == load,
                        self.pictureWatchdog?.load == load {
                         self.pictureWatchdog?.policy.rearm(at: ProcessInfo.processInfo.systemUptime)
@@ -2037,6 +2069,13 @@ final class DYLiveModel: ObservableObject {
     private func downgradeAdaptiveQuality(reason: DYLiveAdaptiveQuality.Reason, at time: TimeInterval) -> Bool {
         guard quality == nil, requiredQuality == nil, adaptiveBlock == nil,
               let room = roomRef, let source = sources.first else { return false }
+        #if DEBUG
+        let mayRetryTransport = !Self.adaptiveDryRun
+        #else
+        let mayRetryTransport = true
+        #endif
+        if mayRetryTransport, reason != .network, let sourceLoad,
+           retryHTTP(after: .downgrade, from: sourceLoad) { return true }
         var available = Set(room.hls.keys)
         if let flv = room.flv { available.formUnion(flv.keys) }
         let lowerTiers = DYLiveAdaptiveQuality.lowerTiers(after: source.quality, available: available)
@@ -2561,12 +2600,23 @@ final class DYLiveModel: ObservableObject {
 
     @discardableResult
     private func startVLCSources(generation: UUID, source: DYLiveStream, requireFreshPlayer: Bool = false,
-                                 trial: AdaptiveTrial? = nil, onAccepted: (() -> Void)? = nil) -> Bool {
-        guard vlc.acceptsReplacement, !requireFreshPlayer || vlc.canReplaceWithFreshPlayer else { return false }
+                                 trial: AdaptiveTrial? = nil, onAccepted: (() -> Void)? = nil,
+                                 retry: (transport: DYLiveTransportPolicy.Attempt, load: SourceLoad)? = nil) -> Bool {
+        let transport = retry?.transport ?? source.transportAttempt()
         var sessionOK = false
         func configureSourceStart() {
+            onAccepted?()
+            if retry != nil {
+                retryTask?.cancel()
+                cancelPiPHandoffPreparation()
+                ready = false; playbackError = nil; playbackVideoSize = .zero
+            } else {
+                adaptiveNotice = nil
+            }
             adaptiveTrial = trial
-            adaptiveNotice = nil
+            adaptiveTrial?.mediaOwner = nil
+            sourceAttempt = transport
+            sourceLoad = nil
             resetAdaptiveEvidence()
             upgradeGate = DYLiveUpgradeGate()
             pictureWatchdog = nil
@@ -2585,23 +2635,26 @@ final class DYLiveModel: ObservableObject {
             stallProbe.startSampling()
             controller.onReplaceMode = { [weak self, weak controller] mode in
                 guard let self, let controller, controller === self.vlc,
-                      self.streamGeneration == generation, self.startedAt == attemptStartedAt,
+                      self.streamGeneration == generation, self.sourceAttempt?.id == transport.id,
                       self.loadedRoom == roomID, self.currentID == roomID, self.roomRef?.id == roomID else { return }
                 self.stallProbe.event("replace", detail: "mode=\(mode)")
             }
             #endif
             controller.onMediaAssigned = { [weak self, weak controller] in
                 guard let self, let controller, controller === self.vlc,
-                      self.streamGeneration == generation, self.startedAt == attemptStartedAt,
-                      self.loadedRoom == roomID, self.currentID == roomID, self.roomRef?.id == roomID else { return }
+                      self.streamGeneration == generation, self.sourceAttempt?.id == transport.id else { return }
+                let previousLoad = self.sourceLoad ?? retry?.load
+                self.sourceLoad = SourceLoad(attemptID: transport.id, loadID: controller.loadID)
+                guard self.loadedRoom == roomID, self.currentID == roomID, self.roomRef?.id == roomID else { return }
                 let assignedAt = ProcessInfo.processInfo.systemUptime
+                self.rebindAdaptiveLoad(from: previousLoad?.loadID, generation: generation, to: controller.loadID)
                 #if DEBUG
-                self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv)
+                self.stallProbe.mediaAssigned(generation: generation, quality: stallQuality, isFLV: flv, transport: transport)
                 DYLiveTrace.mark("vlc-media-assigned", gen: generation)
                 #endif
                 if let player = controller.mediaPlayer, let media = player.media {
                     self.pictureWatchdog = (controller.loadID, DYLivePictureWatchdog(assignedAt: assignedAt))
-                    if self.adaptiveTrial?.generation == generation, self.adaptiveTrial?.mediaOwner == nil {
+                    if self.adaptiveTrial?.generation == generation {
                         self.adaptiveTrial?.mediaOwner = (controller.loadID, ObjectIdentifier(player), ObjectIdentifier(media))
                     }
                 }
@@ -2615,25 +2668,33 @@ final class DYLiveModel: ObservableObject {
             // 两个 VLC 并用时先回收未接手的预热，给可能的新换流实例腾出解码资源。
             if vlc.canReplaceWithFreshPlayer { releaseWarm(reason: "replace") }
         }
-        // 试升被拒绝时保留正在播放的流与它的回调。
-        let prepareTrial: (() -> Void)?
-        if let onAccepted {
-            prepareTrial = {
-                onAccepted()
-                configureSourceStart()
-            }
-        } else {
-            prepareTrial = nil
-            configureSourceStart()
-        }
-        guard vlc.replace(url: source.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS,
-                          requireFreshPlayer: requireFreshPlayer, onAccepted: prepareTrial) else {
-            if onAccepted == nil { adaptiveTrial = nil }
-            return false
-        }
+        guard vlc.replace(url: transport.url, headers: DYMedia.liveHeaders, cachingMs: source.cacheMS,
+                          requireFreshPlayer: requireFreshPlayer, onAccepted: configureSourceStart) else { return false }
         startPlaybackSampling()
         Self.log("DDLIVEPLAY protocol=\(source.isFLV ? "FLV" : "HLS") q=\(source.quality) cache=\(source.cacheMS) drawable=\(vlc.mediaPlayer.drawable != nil) session=\(sessionOK ? 1 : 0)")
         return true
+    }
+
+    /// All VLC FLV failure paths offer the same-source protocol retry before their terminal action.
+    private func retryHTTP(after reason: DYLiveTransportPolicy.Failure, from load: SourceLoad) -> Bool {
+        guard sourceLoad == load, load.loadID == vlc.loadID, liveCanProgress, vlc.mediaPlayer?.state != .ended,
+              let room = loadedRoom, room == currentID, room == roomRef?.id,
+              let source = sources.first, var transport = sourceAttempt, transport.originalURL == source.url,
+              transport.consumeFallback(for: load.attemptID, reason: reason) != nil else { return false }
+        let trial = ownedAdaptiveTrial
+        // Commit the transition only when VLC accepts the replacement. Interruption recovery owns a rejected load.
+        startVLCSources(generation: streamGeneration, source: source, trial: trial, retry: (transport, load))
+        return true
+    }
+
+    private func rebindAdaptiveLoad(from previousLoad: Int?, generation: UUID, to load: Int) {
+        guard let previousLoad else { return }
+        if let notice = adaptiveNotice, notice.generation == generation, notice.load == previousLoad {
+            adaptiveNotice = (generation, load, notice.tier)
+        }
+        if let cap = networkCap, cap.room == loadedRoom, cap.generation == generation, cap.load == previousLoad {
+            networkCap = (cap.room, generation, load, cap.from)
+        }
     }
 
     private func fallbackFromHLSToVLC(generation: UUID) {
@@ -2679,7 +2740,7 @@ final class DYLiveModel: ObservableObject {
         // 不在入口看 ready：换流时旧流的进度回调可能先把 ready 置真，入口拦掉就没有计时推进候选了。
         // 与原实现一致，到点时才检查 ready（见 canHandleStartupTimeout）。
         guard controller === vlc, let room, room == currentID, room == loadedRoom, room == roomRef?.id,
-              generation == streamGeneration, startedAt == self.startedAt else { return }
+              generation == streamGeneration, startedAt == self.startedAt, let eventLoad = sourceLoad else { return }
         if !flv {
             // VLC can replay the same candidate. Keep its original timer and anchor.
             guard startupAnchor == nil else { return }
@@ -2692,7 +2753,8 @@ final class DYLiveModel: ObservableObject {
             do { try await Task.sleep(for: .seconds(max(0, deadline - ProcessInfo.processInfo.systemUptime))) }
             catch { return }
             guard let self, let controller,
-                  self.canHandleStartupTimeout(generation: generation, room: room, startedAt: startedAt, controller: controller) else { return }
+                  self.canHandleStartupTimeout(generation: generation, room: room, startedAt: startedAt, controller: controller),
+                  !flv || (self.sourceLoad == eventLoad && controller.loadID == eventLoad.loadID) else { return }
 
             if !flv, let player = controller.mediaPlayer, player.hasVideoOut,
                ![.ended, .error].contains(player.state),
@@ -2706,6 +2768,7 @@ final class DYLiveModel: ObservableObject {
             if self.didExtendStartup {
                 Self.logStartupExtension("DDLIVE_STARTUP_EXTEND_FAILED", anchor: assignedAt)
             }
+            if self.retryHTTP(after: .timeout, from: eventLoad) { return }
             self.tryNextSource(reason: .timeout, generation: generation)
         }
     }
@@ -2773,6 +2836,8 @@ final class DYLiveModel: ObservableObject {
             dismissQualityNotice()
             playbackError = reason.message(requiredQualityName: requiredQuality.map(Self.qualityName))
             ready = false
+            sourceAttempt = nil
+            sourceLoad = nil
             vlc.stop()
             return
         }
@@ -2959,8 +3024,8 @@ final class DYLiveModel: ObservableObject {
         clean = false
         fetchedAt = Date()
         if let h = DYFeedLiveWarm.shared.takeEntering(room.id) {
-            warm = WarmSlot(roomID: room.id, source: h.source, controller: h.controller, view: h.view,
-                            startedAt: CACurrentMediaTime(), assignedAt: ProcessInfo.processInfo.systemUptime, preview: false)
+            warm = WarmSlot(roomID: room.id, source: h.source, transport: h.transport, controller: h.controller,
+                            view: h.view, assignedAt: h.assignedAt, preview: false)
             Self.log("DDLIVE_ENTER handoff room=\(room.id.suffix(6))")
         }
         play(room)
@@ -3002,10 +3067,11 @@ final class DYLiveModel: ObservableObject {
             requestH264(rooms[idx])
         }
         for idx in ids {
-            guard let source = qualityPolicy(for: rooms[idx]).candidates.first,
-                  warmed.insert(source.url).inserted else { continue }
+            guard let source = qualityPolicy(for: rooms[idx]).candidates.first else { continue }
+            let requestURL = source.transportAttempt().url
+            guard warmed.insert(requestURL).inserted else { continue }
             if warmed.count > 40 { warmed.removeAll() }
-            var req = URLRequest(url: source.url, timeoutInterval: 6)
+            var req = URLRequest(url: requestURL, timeoutInterval: 6)
             for (k, v) in DYMedia.liveHeaders { req.setValue(v, forHTTPHeaderField: k) }
             req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
             let start = ProcessInfo.processInfo.systemUptime

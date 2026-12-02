@@ -31,7 +31,13 @@ struct DYFeedLivePage: View {
     let onEnter: (DYLiveRoom) -> Void
     @StateObject private var holder = DYFeedLivePlayerHolder()
     private var player: VLCPlayerController { holder.player }
-    @State private var playingSource: DYLiveStream?
+    private struct Playback {
+        let source: DYLiveStream
+        let transport: DYLiveTransportPolicy.Attempt
+        let loadID: Int
+        let assignedAt: TimeInterval
+    }
+    @State private var playback: Playback?
     @State private var started = false
     @State private var sourceIndex = 0
     @State private var failed = false
@@ -91,7 +97,10 @@ struct DYFeedLivePage: View {
             }
             if isCurrent {
                 // 预热过（上一条时已在后台连上）就用那一路，划到就有画面；否则现连
-                DYFeedLiveVideo(controller: warm?.controller ?? player, warmView: warm?.view, portrait: live.portrait, fillWidth: fillWidth) {
+                let controller = warm?.controller ?? player
+                let displayed = playback
+                DYFeedLiveVideo(controller: controller, warmView: warm?.view, portrait: live.portrait, fillWidth: fillWidth) {
+                    guard let displayed, isCurrentAttempt(controller, attemptID: displayed.transport.id, load: displayed.loadID) else { return }
                     stallRetries = 0
                     guard shownAt > 0 else { return }
                     DYLiveModel.log("DDFEEDLIVE firstframe room=\(live.roomID.suffix(6)) wait=\(Int((CACurrentMediaTime() - shownAt) * 1000))ms src=\(sourceIndex) warm=\(warm != nil)")
@@ -227,92 +236,135 @@ struct DYFeedLivePage: View {
 
     private func handOffOrStop() {
         let c = warm?.controller ?? player
-        guard started, let source = playingSource, c.mediaPlayer.hasVideoOut, c.videoSize.width > 0,
+        guard started, let playback, playback.loadID == c.loadID,
+              c.mediaPlayer.hasVideoOut, c.videoSize.width > 0,
               let view = warm?.view ?? (c.boundSurface as? VLCPlayerUIView) else { stop(); return }
-        started = false
+        invalidateAttempt()
         shownAt = 0
-        restoreTask?.cancel(); restoreTask = nil
         c.onError = nil
         view.handedOff = true
         if warm != nil { warm = nil } else { holder.detach() }
-        DYFeedLiveWarm.shared.handOff(.init(roomID: live.roomID, source: source, controller: c, view: view))
+        DYFeedLiveWarm.shared.handOff(.init(roomID: live.roomID, source: playback.source,
+            transport: playback.transport, controller: c, view: view, assignedAt: playback.assignedAt))
     }
 
-    private func start() {
-        if warm == nil, let h = DYFeedLiveWarm.shared.take(live.roomID) {
-            warm = h
-            playingSource = live.room.liveStreams.first
-            started = true
-            failed = false
-            shownAt = CACurrentMediaTime()
-            // 预热时是音量 0、没静音：直接把音量拉回来，声音立刻有（不走取消静音，那会重启音频输出）
-            // 只有拿到出声权（分页器已提交到这一页）才拉音量；预热可以提前，出声不行
-            let token = muted ? nil : DDAudioFloor.token(item.id)
-            h.controller.outputMuted = token == nil
-            if token == nil { h.controller.mediaPlayer.audio?.isMuted = true }
-            h.controller.mediaPlayer.audio?.volume = token == nil ? 0 : 100
-            if let token { noteGranted(h.controller, token: token) }
-            h.controller.onError = {
-                Task { @MainActor in
-                    // 预热那一路断了：丢掉它，走现连
-                    guard started, isCurrent, let w = warm else { return }
-                    warm = nil; DYFeedLiveWarm.dispose(w); started = false; start()
-                }
-            }
-            DYLiveModel.log("DDFEEDLIVE play room=\(live.roomID) warm=1 title=\(live.title.prefix(20))")
-            Self.traceAudio(h.controller, room: live.roomID, tag: "warm")
-            return
-        }
+    private func start(reusing transport: DYLiveTransportPolicy.Attempt? = nil) {
+        guard !started else { return }
         let sources = room.liveStreams
         guard !sources.isEmpty else { failed = true; return }
+        if transport == nil, let h = DYFeedLiveWarm.shared.take(live.roomID) {
+            if let index = sources.firstIndex(of: h.source) {
+                sourceIndex = index
+                warm = h
+                started = true
+                failed = false
+                shownAt = CACurrentMediaTime()
+                // 预热时音量为 0。分页器交出出声权后才把音量拉回来。
+                let token = muted ? nil : DDAudioFloor.token(item.id)
+                h.controller.outputMuted = token == nil
+                if token == nil { h.controller.mediaPlayer.audio?.isMuted = true }
+                h.controller.mediaPlayer.audio?.volume = token == nil ? 0 : 100
+                if let token { noteGranted(h.controller, token: token) }
+                bindAttempt(h.controller, source: h.source, transport: h.transport, assignedAt: h.assignedAt)
+                DYLiveModel.log("DDFEEDLIVE play warm=1")
+                Self.traceAudio(h.controller, room: live.roomID, tag: "warm")
+                return
+            }
+            DYFeedLiveWarm.dispose(controller: h.controller, view: h.view)
+        }
         if sourceIndex >= sources.count { sourceIndex = 0 }
         let s = sources[sourceIndex]
+        let attempt = transport.flatMap { $0.originalURL == s.url ? $0 : nil } ?? s.transportAttempt()
         failed = false
         started = true
+        let c = player
         // 刚离开 0.6 秒内又划回来：取消还没执行的停播；离开时音量拉到了 0，这里拉回来
-        DYFeedLiveWarm.cancelPendingStop(player)
+        DYFeedLiveWarm.cancelPendingStop(c)
         if DYFeedLiveWarm.plain {
-            player.outputMuted = muted
+            c.outputMuted = muted
         } else {
             let token = muted ? nil : DDAudioFloor.token(item.id)
-            player.outputMuted = token == nil
-            if let token { restoreVolume(player, token: token) }
-        }
-        player.onError = { [sourceIndex] in
-            Task { @MainActor in
-                // 当前线路起不来就换下一条（FLV → HLS / 换清晰度），全挂了显示「加载失败」
-                guard started, isCurrent else { return }
-                if sourceIndex + 1 < sources.count { self.sourceIndex = sourceIndex + 1; start() } else { failed = true }
-            }
+            c.outputMuted = token == nil
+            if let token { restoreVolume(c, token: token) }
         }
         if shownAt == 0 { shownAt = CACurrentMediaTime() }
-        playingSource = s
-        DYLiveModel.log("DDFEEDLIVE play room=\(live.roomID) q=\(s.quality) flv=\(s.isFLV) title=\(live.title.prefix(20))")
-        player.play(url: s.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
-        Self.traceAudio(player, room: live.roomID, tag: "cold")
-        armStallWatch(player)
+        DYLiveModel.log("DDFEEDLIVE play q=\(s.quality) flv=\(s.isFLV)")
+        c.play(url: attempt.url, headers: DYMedia.liveHeaders, cachingMs: s.cacheMS)
+        bindAttempt(c, source: s, transport: attempt, assignedAt: ProcessInfo.processInfo.systemUptime)
+        Self.traceAudio(c, room: live.roomID, tag: "cold")
     }
 
-    private func armStallWatch(_ c: VLCPlayerController) {
+    private func bindAttempt(_ c: VLCPlayerController, source: DYLiveStream,
+                             transport: DYLiveTransportPolicy.Attempt, assignedAt: TimeInterval) {
+        let load = c.loadID
+        let id = transport.id
+        playback = Playback(source: source, transport: transport, loadID: load, assignedAt: assignedAt)
+        c.onError = { [weak c] in
+            guard let c else { return }
+            handleFailure(.error, controller: c, attemptID: id, load: load)
+        }
+        #if DEBUG
+        DYLiveStallProbe.logCardTransport(transport)
+        #endif
+        armStallWatch(c, attemptID: id, load: load)
+    }
+
+    private func isCurrentAttempt(_ c: VLCPlayerController, attemptID: UUID, load: Int) -> Bool {
+        started && isCurrent && c === (warm?.controller ?? player) && c.loadID == load
+            && playback?.loadID == load && playback?.transport.id == attemptID
+    }
+
+    private func armStallWatch(_ c: VLCPlayerController, attemptID: UUID, load: Int) {
         stallTask?.cancel()
         stallTask = Task { @MainActor [weak c] in
             var waited = 0.0
             while waited < 5 {
                 try? await Task.sleep(for: .milliseconds(250))
                 waited += 0.25
-                guard !Task.isCancelled, let c, started, isCurrent, warm == nil, c === player,
+                guard !Task.isCancelled, let c, isCurrentAttempt(c, attemptID: attemptID, load: load),
                       c.videoSize.width <= 0 else { return }
                 if waited >= 2, (c.mediaPlayer.media?.statistics.decodedAudio ?? 0) <= 0,
                    (c.mediaPlayer.media?.statistics.decodedVideo ?? 0) <= 0 { break }
             }
-            guard !Task.isCancelled, let c, started, isCurrent, warm == nil, c === player,
-                  c.videoSize.width <= 0, stallRetries < 2 else { return }
-            stallRetries += 1
-            DYLiveModel.log("DDFEEDLIVE stall-rebuild room=\(live.roomID.suffix(6)) state=\(c.mediaPlayer.state.rawValue) try=\(stallRetries)")
-            stop()
-            holder.detach()
-            start()
+            guard let c, !Task.isCancelled, c.videoSize.width <= 0 else { return }
+            handleFailure(.stall, controller: c, attemptID: attemptID, load: load)
         }
+    }
+
+    private func handleFailure(_ reason: DYLiveTransportPolicy.Failure, controller c: VLCPlayerController,
+                               attemptID: UUID, load: Int) {
+        guard isCurrentAttempt(c, attemptID: attemptID, load: load), var transport = playback?.transport else { return }
+        let rebuild = reason == .stall
+        if rebuild {
+            guard stallRetries < 2 else { return }
+            stallRetries += 1
+            DYLiveModel.log("DDFEEDLIVE stall-rebuild state=\(c.mediaPlayer.state.rawValue) try=\(stallRetries)")
+        }
+        let fallback = transport.consumeFallback(for: attemptID, reason: reason)
+        let wasWarm = warm != nil
+        if rebuild || wasWarm {
+            stop()
+            if rebuild && !wasWarm { holder.detach() }
+        } else {
+            invalidateAttempt()
+            c.onError = nil
+        }
+        if fallback != nil || rebuild || wasWarm {
+            start(reusing: transport)
+        } else if sourceIndex + 1 < room.liveStreams.count {
+            sourceIndex += 1
+            start()
+        } else {
+            DYFeedLiveWarm.stopLater(c)
+            failed = true
+        }
+    }
+
+    private func invalidateAttempt() {
+        started = false
+        playback = nil
+        restoreTask?.cancel(); restoreTask = nil
+        stallTask?.cancel(); stallTask = nil
     }
 
     /// 划到直播后 3 秒内每 100ms 记一笔音频状态：解出几块音频、播出几块、音轨号、音量、静音。
@@ -341,9 +393,7 @@ struct DYFeedLivePage: View {
         guard started else { return }
         let t0 = CACurrentMediaTime()
         defer { let ms = Int((CACurrentMediaTime() - t0) * 1000); if ms > 8 { DYLiveModel.log("DDFEEDLIVE stop-main=\(ms)ms") } }
-        started = false
-        restoreTask?.cancel(); restoreTask = nil
-        stallTask?.cancel(); stallTask = nil
+        invalidateAttempt()
         // 先静音、0.6 秒后再停播：别跟下一条视频开播撞在同一刻（见 DYFeedLiveWarm.stopDelay）
         if let w = warm { warm = nil; DYFeedLiveWarm.disposeLater(w); return }
         DYFeedLiveWarm.stopLater(player)

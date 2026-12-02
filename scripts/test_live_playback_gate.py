@@ -231,7 +231,8 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn("pendingStartEpoch = nil", pause)
         self.assertIn("pendingAutoplay = false", pause)
         self.assertIn("pendingStartEpoch != nil || (pendingURL != nil && pendingAutoplay)", bridge)
-        self.assertIn("loadedRoom != room.id || (!pipSession.hasTakenOver && !vlc.hasPendingStart", SOURCE)
+        self.assertRegex(SOURCE, r"loadedRoom != room\.id \|\| \(!pipSession\.hasTakenOver && !awaitingSourceAssignment\s+"
+                         r"&& !vlc\.hasPendingStart && DYLivePlaybackGate\.shouldRestartSameRoom")
         stop = bridge.split("func stop()", 1)[1].split("private nonisolated func", 1)[0]
         self.assertIn("replacementToken += 1", stop)
         self.assertIn("syncMuteOnAudio = true", fresh)

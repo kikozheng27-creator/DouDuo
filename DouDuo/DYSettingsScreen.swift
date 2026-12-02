@@ -1,5 +1,11 @@
 import SwiftUI
 
+enum DYLiveHTTPSPreference {
+    static let key = "douyin_live_prefer_https_v1"
+    static let defaultValue = true
+    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue }
+}
+
 /// 完整设置页：「更多 → 设置」点进来。行样式与 GuoDuo 一致：左侧彩色圆角图标块 + 标题 / 小字说明 + 右侧控件。
 /// 当前视频相关的操作（转发 / 不感兴趣 / 下载 / 倍速 / 静音 / 听书 / 自动连播 / 发弹幕）和铺满宽度都在播放页菜单，这里不重复。
 struct DYSettingsScreen: View {
@@ -33,6 +39,8 @@ struct DYSettingsScreen: View {
     @AppStorage("douyin_portrait_mix_v1") private var portraitMix = false
     @AppStorage(DYVideoQuality.wifiKey) private var wifiQuality = DYVideoQuality.auto.rawValue
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
+    @AppStorage(DYLiveHTTPSPreference.key) private var liveHTTPS = DYLiveHTTPSPreference.defaultValue
+    @State private var showsLiveHTTPSHelp = false
     @State private var showsLandscapeHelp = false
     @State private var cacheBytes: Int64?
 
@@ -121,6 +129,15 @@ struct DYSettingsScreen: View {
                         .labelsHidden()
                         .disabled(!danmakuEnabled)
                         .accessibilityIdentifier("douyin.danmaku.density")
+                    }
+                    DDSettingRow(icon: "lock", tint: .green, title: "直播优先使用 HTTPS") {
+                        HStack(spacing: 12) {
+                            Button("直播优先使用 HTTPS 说明", systemImage: "info.circle") { showsLiveHTTPSHelp = true }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                            Toggle("直播优先使用 HTTPS", isOn: $liveHTTPS).labelsHidden().tint(accent)
+                                .accessibilityIdentifier("settings.live.preferHTTPS")
+                        }
                     }
                     DDSettingRow(icon: "pip.enter", tint: .indigo, title: "离开应用时自动画中画") {
                         Toggle("离开应用时自动画中画", isOn: $autoPiP).labelsHidden().tint(accent)
@@ -235,6 +252,11 @@ struct DYSettingsScreen: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text("在 iPhone Duo 外屏看横屏直播时，横拿手机可自动进全屏，即使开启系统方向锁。关闭后恢复原来的方向行为。")
+            }
+            .alert("直播优先使用 HTTPS", isPresented: $showsLiveHTTPSHelp) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("直播（FLV）先走 HTTPS，失败自动回退 HTTP；关掉后从下一次加载生效；服务器本来给的 HTTPS 地址不受影响。")
             }
             .task { await loadCacheSize() }
         }

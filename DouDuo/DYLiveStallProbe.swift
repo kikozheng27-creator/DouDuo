@@ -212,6 +212,7 @@ final class DYLiveStallProbe {
     private var lastLoadID = 0
     private var quality = "unknown"
     private var sourceProtocol = "unknown"
+    private var transportFields = "scheme=- fallbackReason=none"
     private let idleTimerOwner = UUID()
     private var lastFrameAttempt: Int?
     private var assignedGeneration: UUID?
@@ -431,7 +432,23 @@ final class DYLiveStallProbe {
         samplingEpoch = UUID()
     }
 
-    func mediaAssigned(generation: UUID, quality: String, isFLV: Bool) {
+    private static func fields(for transport: DYLiveTransportPolicy.Attempt) -> String {
+        let scheme: String
+        switch transport.url.scheme?.lowercased() {
+        case "https": scheme = "https"
+        case "http": scheme = "http"
+        default: scheme = "-"
+        }
+        return "scheme=\(scheme) fallbackReason=\(transport.fallbackReason?.rawValue ?? "none")"
+    }
+
+    static func logCardTransport(_ transport: DYLiveTransportPolicy.Attempt) {
+        let fields = fields(for: transport)
+        ddWrite("DDFEEDLIVE_TRANSPORT \(fields)")
+        DYLiveStallLog.event("ev=card-transport \(fields)")
+    }
+
+    func mediaAssigned(generation: UUID, quality: String, isFLV: Bool, transport: DYLiveTransportPolicy.Attempt) {
         // Reset a deferred restore if the normal playback path already opened the saved quality.
         if deferredRestore?.generation != generation { deferredRestore = nil }
         self.quality = Self.knownQualities.contains(quality) ? quality : "unknown"
@@ -439,6 +456,9 @@ final class DYLiveStallProbe {
         updateAttempt()
         assignedGeneration = generation
         assignedAttempt = attempt
+        transportFields = Self.fields(for: transport)
+        event("transport", detail: transportFields)
+        ddWrite("DDLIVE_TRANSPORT \(transportFields)")
         resetObsoleteFrame(generation: generation)
         let now = DYLiveStallLog.uptime
         if var test, !test.failed, test.target == quality, test.mediaDeadline == nil,
@@ -579,6 +599,7 @@ final class DYLiveStallProbe {
         let battery = UIDevice.current.batteryLevel
         let bat = battery >= 0 ? String(battery) : "-"
         let fields = "attempt=\(attempt) load=\(lastLoadID) q=\(quality) proto=\(sourceProtocol) state=\(state) mt=\(mt) "
+            + (assignedAttempt == attempt ? transportFields : "scheme=- fallbackReason=none") + " "
             + "vout=\(vout.bit) width=\(size.width) height=\(size.height) switching=\(switching.bit) "
             + "\(eligibility.fields) th=\(ProcessInfo.processInfo.thermalState.rawValue) bat=\(bat) net=\(Self.network) "
             + "retiring=\(model.vlc.retiringPlayers) layers=\(model.vlc.boundSurface?.subviews.count ?? -1) "

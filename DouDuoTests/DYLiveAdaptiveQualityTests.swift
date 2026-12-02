@@ -422,6 +422,32 @@ struct DYLiveAdaptiveTrialOutcomeTests {
         #expect(nextTarget == hls)
     }
 
+    @Test func protocolRetryKeepsTheTrialOpenUntilTheSameCandidateIsExhausted() throws {
+        let original = try #require(URL(string: "http://example.test/trial.flv"))
+        var transport = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true)
+        var trial = DYLiveAdaptiveTrialOutcome(tier: "HD1")
+        var history = DYLiveAutomaticSources()
+        history.setRecoveryCeilingIfNeeded("SD2")
+
+        func fail(at time: TimeInterval) {
+            if transport.consumeFallback(for: transport.id, reason: .timeout) != nil { return }
+            history.recordFailure(transport.originalURL)
+            _ = trial.finishFailure(at: time, history: &history)
+        }
+
+        fail(at: 6)
+        #expect(transport.url == original)
+        #expect(history.excludedURLs.isEmpty)
+        #expect(!history.isBlocked(tier: "HD1", at: 6))
+
+        fail(at: 12)
+        fail(at: 13)
+        #expect(history.excludedURLs == [original])
+        #expect(history.tier == "SD2")
+        #expect(history.isBlocked(tier: "HD1", at: 611))
+        #expect(!history.isBlocked(tier: "HD1", at: 612))
+    }
+
     @Test func trialMakesNilRecoveryCeilingExplicitUntilConfirmation() {
         var history = DYLiveAutomaticSources()
         let previous = URL(filePath: "/playing")
