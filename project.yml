@@ -80,6 +80,7 @@ targets:
       - path: DouDuo/DYLivePiPPolicy.swift
       - path: DouDuo/DYLiveQualityPolicy.swift
       - path: DouDuo/DYLiveAdaptiveQuality.swift
+      - path: DouDuo/DYLiveTransportPolicy.swift
       - path: DouDuoTests
     settings:
       base:
