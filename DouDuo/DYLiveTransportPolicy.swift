@@ -2,7 +2,19 @@ import Foundation
 
 enum DYLiveTransportPolicy {
     enum Failure: String {
-        case error, timeout, watchdog, downgrade, stall
+        case error, timeout, watchdog, stall
+    }
+
+    /// Owned by one room visit or one recommendation card.
+    struct FallbackMemo {
+        private var reasons: [URL: Failure] = [:]
+
+        subscript(url: URL) -> Failure? { reasons[url] }
+
+        mutating func record(_ attempt: Attempt) {
+            guard let reason = attempt.fallbackReason else { return }
+            reasons[attempt.originalURL] = reason
+        }
     }
 
     struct Attempt {
@@ -10,18 +22,24 @@ enum DYLiveTransportPolicy {
         private(set) var url: URL
         private(set) var id = UUID()
         private(set) var fallbackReason: Failure?
+        private var hasShownPicture = false
         private var mayFallback: Bool
 
-        init(url: URL, isFLV: Bool, preferHTTPS: Bool) {
+        init(url: URL, isFLV: Bool, preferHTTPS: Bool, fallbackMemo: FallbackMemo = .init()) {
             originalURL = url
-            let https = isFLV && preferHTTPS ? DYLiveTransportPolicy.httpsURL(from: url) : nil
+            fallbackReason = isFLV ? fallbackMemo[url] : nil
+            let https = isFLV && preferHTTPS && fallbackReason == nil ? DYLiveTransportPolicy.httpsURL(from: url) : nil
             self.url = https ?? url
             mayFallback = https != nil
         }
 
+        mutating func notePicture() {
+            hasShownPicture = true
+        }
+
         /// A physical replay keeps this attempt ID. A protocol transition replaces it.
         mutating func consumeFallback(for attemptID: UUID, reason: Failure) -> URL? {
-            guard id == attemptID, mayFallback else { return nil }
+            guard id == attemptID, mayFallback, !hasShownPicture else { return nil }
             mayFallback = false
             fallbackReason = reason
             id = UUID()

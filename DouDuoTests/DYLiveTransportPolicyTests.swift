@@ -51,10 +51,10 @@ struct DYLiveTransportPolicyTests {
         let staleFallback = current.consumeFallback(for: old.id, reason: .timeout)
         #expect(staleFallback == nil)
         #expect(current.url.scheme == "https")
-        let fallback = current.consumeFallback(for: beforeRetry, reason: .downgrade)
+        let fallback = current.consumeFallback(for: beforeRetry, reason: .watchdog)
         #expect(fallback == original)
         #expect(current.id != beforeRetry)
-        #expect(current.fallbackReason == .downgrade)
+        #expect(current.fallbackReason == .watchdog)
         let repeatedFallback = current.consumeFallback(for: current.id, reason: .error)
         #expect(repeatedFallback == nil)
         #expect(current.url == original)
@@ -70,5 +70,66 @@ struct DYLiveTransportPolicyTests {
         #expect(Set([upgraded.originalURL, native.originalURL]).count == 2)
         let fallback = upgraded.consumeFallback(for: upgraded.id, reason: .stall)
         #expect(fallback == http)
+    }
+
+    @Test(arguments: [DYLiveTransportPolicy.Failure.error, .timeout, .watchdog, .stall])
+    func fallbackIsAvailableOnlyBeforeTheFirstPicture(reason: DYLiveTransportPolicy.Failure) throws {
+        let original = try #require(URL(string: "http://example.test/live.flv"))
+        var beforePicture = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true)
+        var afterPicture = beforePicture
+        afterPicture.notePicture()
+
+        let refused = afterPicture.consumeFallback(for: afterPicture.id, reason: reason)
+        #expect(refused == nil)
+        #expect(afterPicture.url.scheme == "https")
+        #expect(afterPicture.fallbackReason == nil)
+        let fallback = beforePicture.consumeFallback(for: beforePicture.id, reason: reason)
+        #expect(fallback == original)
+    }
+
+    @Test func memoRemembersOnlyRecordedFallbackForTheOriginalCandidate() throws {
+        let original = try #require(URL(string: "http://example.test/live.flv?variant=1"))
+        let other = try #require(URL(string: "http://example.test/live.flv?variant=2"))
+        let native = try #require(URL(string: "https://example.test/live.flv?variant=1"))
+        var memo = DYLiveTransportPolicy.FallbackMemo()
+        var first = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true)
+        memo.record(first)
+        #expect(memo[original] == nil)
+        let fallback = first.consumeFallback(for: first.id, reason: .timeout)
+        #expect(fallback == original)
+        #expect(memo[original] == nil)
+        memo.record(first)
+
+        var reconnect = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true, fallbackMemo: memo)
+        #expect(reconnect.id != first.id)
+        #expect(reconnect.url == original)
+        #expect(reconnect.fallbackReason == .timeout)
+        let duplicate = reconnect.consumeFallback(for: reconnect.id, reason: .error)
+        #expect(duplicate == nil)
+
+        let otherCandidate = DYLiveTransportPolicy.Attempt(url: other, isFLV: true, preferHTTPS: true, fallbackMemo: memo)
+        #expect(otherCandidate.url.scheme == "https")
+        let hls = DYLiveTransportPolicy.Attempt(url: original, isFLV: false, preferHTTPS: true, fallbackMemo: memo)
+        #expect(hls.url == original)
+        #expect(hls.fallbackReason == nil)
+        var nativeHTTPS = DYLiveTransportPolicy.Attempt(url: native, isFLV: true, preferHTTPS: true, fallbackMemo: memo)
+        memo.record(nativeHTTPS)
+        #expect(memo[native] == nil)
+        #expect(nativeHTTPS.url == native)
+        let nativeFallback = nativeHTTPS.consumeFallback(for: nativeHTTPS.id, reason: .error)
+        #expect(nativeFallback == nil)
+
+        var adoptingRoom = DYLiveTransportPolicy.FallbackMemo()
+        let inAnotherRoom = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true, fallbackMemo: adoptingRoom)
+        #expect(inAnotherRoom.url == native)
+        adoptingRoom.record(reconnect)
+        let afterHandoff = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true, fallbackMemo: adoptingRoom)
+        #expect(afterHandoff.url == original)
+        #expect(afterHandoff.fallbackReason == .timeout)
+
+        memo = .init()
+        let afterRoomChange = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true, fallbackMemo: memo)
+        #expect(afterRoomChange.url == native)
+        #expect(afterRoomChange.fallbackReason == nil)
     }
 }

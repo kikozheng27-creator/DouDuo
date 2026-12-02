@@ -261,6 +261,9 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
                 "                  let load = self.sourceLoad, load.loadID == c.loadID,\n",
                 "            if self.retryHTTP(after: .error, from: load) { return }\n",
             ),
+            "    func leaveRoom() {": (
+                "        fallbackMemo = .init()\n",
+            ),
         }
         for begin, end in (
             ("    private func armSourceTimeout(", "    /// 沿用当前会话之后"),

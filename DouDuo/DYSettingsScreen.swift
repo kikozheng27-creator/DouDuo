@@ -256,7 +256,7 @@ struct DYSettingsScreen: View {
             .alert("直播优先使用 HTTPS", isPresented: $showsLiveHTTPSHelp) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text("直播（FLV）先走 HTTPS，失败自动回退 HTTP；关掉后从下一次加载生效；服务器本来给的 HTTPS 地址不受影响。")
+                Text("直播（FLV）先走 HTTPS，首帧前失败会自动回退 HTTP。关掉后从下一次加载生效，服务器本来给的 HTTPS 地址不受影响。")
             }
             .task { await loadCacheSize() }
         }
