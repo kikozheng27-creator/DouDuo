@@ -102,7 +102,7 @@ struct DYFeedLivePage: View {
                 let displayed = playback
                 DYFeedLiveVideo(controller: controller, warmView: warm?.view, portrait: live.portrait, fillWidth: fillWidth) {
                     guard let displayed, isCurrentAttempt(controller, attemptID: displayed.transport.id, load: displayed.loadID) else { return }
-                    playback?.transport.notePicture()
+                    playback?.transport.noteDisplayedPictures(controller.mediaPlayer.media?.statistics.displayedPictures)
                     stallRetries = 0
                     guard shownAt > 0 else { return }
                     DYLiveModel.log("DDFEEDLIVE firstframe room=\(live.roomID.suffix(6)) wait=\(Int((CACurrentMediaTime() - shownAt) * 1000))ms src=\(sourceIndex) warm=\(warm != nil)")
@@ -241,7 +241,7 @@ struct DYFeedLivePage: View {
         guard started, var playback, playback.loadID == c.loadID,
               c.mediaPlayer.hasVideoOut, c.videoSize.width > 0,
               let view = warm?.view ?? (c.boundSurface as? VLCPlayerUIView) else { stop(); return }
-        playback.transport.notePicture()
+        playback.transport.noteDisplayedPictures(c.mediaPlayer.media?.statistics.displayedPictures)
         invalidateAttempt()
         shownAt = 0
         c.onError = nil
@@ -281,7 +281,7 @@ struct DYFeedLivePage: View {
         let attempt = transport.flatMap { $0.originalURL == s.url ? $0 : nil }
             ?? s.transportAttempt(fallbackMemo: fallbackMemo)
         let c = player
-        guard c.acceptsReplacement else { return }
+        guard c.acceptsReplacement else { failed = true; return }
         failed = false
         started = true
         // 刚离开 0.6 秒内又划回来：取消还没执行的停播；离开时音量拉到了 0，这里拉回来
@@ -306,7 +306,7 @@ struct DYFeedLivePage: View {
         let id = transport.id
         fallbackMemo.record(transport)
         playback = Playback(source: source, transport: transport, loadID: load, assignedAt: assignedAt)
-        if c.videoSize.width > 0 { playback?.transport.notePicture() }
+        playback?.transport.noteDisplayedPictures(c.mediaPlayer.media?.statistics.displayedPictures)
         c.onError = { [weak c] in
             guard let c else { return }
             handleFailure(.error, controller: c, attemptID: id, load: load)
@@ -348,7 +348,7 @@ struct DYFeedLivePage: View {
             stallRetries += 1
             DYLiveModel.log("DDFEEDLIVE stall-rebuild state=\(c.mediaPlayer.state.rawValue) try=\(stallRetries)")
         }
-        if c.videoSize.width > 0 { transport.notePicture() }
+        transport.noteDisplayedPictures(c.mediaPlayer.media?.statistics.displayedPictures)
         let fallback = c.mediaPlayer.state == .ended ? nil : transport.consumeFallback(for: attemptID, reason: reason)
         let wasWarm = warm != nil
         if rebuild || wasWarm {

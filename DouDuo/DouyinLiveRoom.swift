@@ -805,9 +805,6 @@ final class DYLiveModel: ObservableObject {
             }
             guard let roomID = self.loadedRoom, roomID == self.currentID,
                   roomID == self.roomRef?.id, time > 0 else { return }
-            if c.mediaPlayer.hasVideoOut, c.videoSize.width > 0 {
-                self.sourceAttempt?.notePicture()
-            }
             if self.ready {
                 self.showQualityNoticeIfNeeded()
                 return
@@ -1245,7 +1242,7 @@ final class DYLiveModel: ObservableObject {
         let hasFrame = vlc.mediaPlayer.hasVideoOut && vlc.current > 0
         pictureWatchdog = (w.controller.loadID, DYLivePictureWatchdog(assignedAt: w.assignedAt))
         if hasFrame { pictureWatchdog?.policy.noteVideoOutput() }
-        if hasFrame, vlc.videoSize.width > 0 { sourceAttempt?.notePicture() }
+        sourceAttempt?.noteDisplayedPictures(vlc.mediaPlayer.media?.statistics.displayedPictures)
         ready = hasFrame
         #if DEBUG
         if stallEligibility.sameRoom {
@@ -1945,7 +1942,7 @@ final class DYLiveModel: ObservableObject {
                   self.streamGeneration == generation, self.sourceLoad == eventLoad, controller.loadID == load,
                   let currentPlayer = controller.mediaPlayer, ObjectIdentifier(currentPlayer) == playerID,
                   let currentMedia = currentPlayer.media, ObjectIdentifier(currentMedia) == mediaID else { return }
-            if (read?.stats?.displayedPictures ?? 0) > 0 { self.sourceAttempt?.notePicture() }
+            self.sourceAttempt?.noteDisplayedPictures(read?.stats?.displayedPictures)
             if let read, watchPicture, self.pictureEpoch == epoch, self.pictureWatchdog?.load == load {
                 let eligible = self.canWatchVLCPicture
                 if self.pictureWatchdog?.policy.sample(at: read.completedAt, displayedPictures: read.stats?.displayedPictures,
@@ -2681,12 +2678,13 @@ final class DYLiveModel: ObservableObject {
 
     /// Startup errors may retry the same VLC FLV candidate before normal recovery.
     private func retryHTTP(after reason: DYLiveTransportPolicy.Failure, from load: SourceLoad) -> Bool {
-        guard sourceLoad == load, load.loadID == vlc.loadID, liveCanProgress,
+        guard sourceLoad == load, load.loadID == vlc.loadID, vlc.acceptsReplacement, liveCanProgress,
               !audioInterrupted, !browsing, !DDPlayback.shared.coverHold,
               !isPausedAfterPiPReturn, pipIdleForVLCPicture, vlc.mediaPlayer?.state != .ended,
               let room = loadedRoom, room == currentID, room == roomRef?.id,
-              let source = sources.first, var transport = sourceAttempt, transport.originalURL == source.url,
-              transport.consumeFallback(for: load.attemptID, reason: reason) != nil else { return false }
+              let source = sources.first, var transport = sourceAttempt, transport.originalURL == source.url else { return false }
+        transport.noteDisplayedPictures(vlc.mediaPlayer.media?.statistics.displayedPictures)
+        guard transport.consumeFallback(for: load.attemptID, reason: reason) != nil else { return false }
         let trial = ownedAdaptiveTrial
         return startVLCSources(generation: streamGeneration, source: source, trial: trial, retry: (transport, load))
     }

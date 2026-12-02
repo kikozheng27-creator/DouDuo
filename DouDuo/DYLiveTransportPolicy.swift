@@ -33,8 +33,8 @@ enum DYLiveTransportPolicy {
             mayFallback = https != nil
         }
 
-        mutating func notePicture() {
-            hasShownPicture = true
+        mutating func noteDisplayedPictures(_ count: Int32?) {
+            if let count, count > 0 { hasShownPicture = true }
         }
 
         /// A physical replay keeps this attempt ID. A protocol transition replaces it.

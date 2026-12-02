@@ -76,8 +76,13 @@ struct DYLiveTransportPolicyTests {
     func fallbackIsAvailableOnlyBeforeTheFirstPicture(reason: DYLiveTransportPolicy.Failure) throws {
         let original = try #require(URL(string: "http://example.test/live.flv"))
         var beforePicture = DYLiveTransportPolicy.Attempt(url: original, isFLV: true, preferHTTPS: true)
+        beforePicture.noteDisplayedPictures(nil)
+        beforePicture.noteDisplayedPictures(-1)
+        beforePicture.noteDisplayedPictures(0)
         var afterPicture = beforePicture
-        afterPicture.notePicture()
+        afterPicture.noteDisplayedPictures(1)
+        afterPicture.noteDisplayedPictures(0)
+        afterPicture.noteDisplayedPictures(nil)
 
         let refused = afterPicture.consumeFallback(for: afterPicture.id, reason: reason)
         #expect(refused == nil)

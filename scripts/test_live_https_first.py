@@ -73,11 +73,13 @@ class LiveHTTPSFirstTests(unittest.TestCase):
 
     def test_picture_ends_retry_eligibility_and_recovery_excludes_downgrade_network_and_ended(self):
         progress = self.room.split("c.onProgress =", 1)[1].split("c.onVideoSize =", 1)[0]
-        self.assert_order(progress, "self.sourceLoad?.loadID == c.loadID", "time > 0",
-                          "if c.mediaPlayer.hasVideoOut, c.videoSize.width > 0", "sourceAttempt?.notePicture()")
+        self.assertNotIn("sourceAttempt", progress)
         stats = method(self.room, "private func playbackStatsHandler(")
-        self.assert_order(stats, "self.sourceLoad == eventLoad", "(read?.stats?.displayedPictures ?? 0) > 0",
-                          "self.sourceAttempt?.notePicture()", "retryHTTP(after: .watchdog")
+        self.assert_order(stats, "self.sourceLoad == eventLoad", "ObjectIdentifier(currentMedia) == mediaID",
+                          "self.sourceAttempt?.noteDisplayedPictures(read?.stats?.displayedPictures)",
+                          "retryHTTP(after: .watchdog")
+        note = method(self.policy, "mutating func noteDisplayedPictures(")
+        self.assertIn("if let count, count > 0 { hasShownPicture = true }", note)
         consume = method(self.policy, "mutating func consumeFallback(")
         self.assertIn("guard id == attemptID, mayFallback, !hasShownPicture else { return nil }", consume)
         downgrade = method(self.room, "private func downgradeAdaptiveQuality(")
@@ -91,10 +93,12 @@ class LiveHTTPSFirstTests(unittest.TestCase):
 
     def test_retry_commits_after_acceptance_and_rebinds_trial_and_timers(self):
         retry = method(self.room, "private func retryHTTP(")
-        self.assert_order(retry, "sourceLoad == load", "load.loadID == vlc.loadID", "liveCanProgress",
+        self.assert_order(retry, "guard sourceLoad == load", "load.loadID == vlc.loadID", "vlc.acceptsReplacement", "liveCanProgress",
                           "!audioInterrupted", "pipIdleForVLCPicture",
                           "vlc.mediaPlayer?.state != .ended", "room == currentID", "room == roomRef?.id",
-                          "transport.originalURL == source.url", "transport.consumeFallback(for: load.attemptID",
+                          "transport.originalURL == source.url else { return false }",
+                          "transport.noteDisplayedPictures(vlc.mediaPlayer.media?.statistics.displayedPictures)",
+                          "transport.consumeFallback(for: load.attemptID",
                           "let trial = ownedAdaptiveTrial",
                           "return startVLCSources(generation: streamGeneration, source: source, trial: trial, retry: (transport, load))")
         self.assertNotIn("automaticSources", retry)
@@ -161,7 +165,7 @@ class LiveHTTPSFirstTests(unittest.TestCase):
         self.assert_order(warm, "policy.candidates.first == w.source", "sourceAttempt = w.transport",
                           "fallbackMemo.record(w.transport)",
                           "sources = [w.source] + sources.filter { $0.url != w.source.url }",
-                          "if hasFrame, vlc.videoSize.width > 0 { sourceAttempt?.notePicture() }")
+                          "sourceAttempt?.noteDisplayedPictures(vlc.mediaPlayer.media?.statistics.displayedPictures)")
         ranges = method(self.room, "func warmNeighbors()")
         self.assert_order(ranges, "let requestURL = source.transportAttempt().url",
                           "warmed.insert(requestURL)", "URLRequest(url: requestURL",
