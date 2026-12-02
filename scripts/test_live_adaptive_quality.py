@@ -250,6 +250,18 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
     def test_preview_and_trial_use_the_baseline_watchdog_and_error_gate(self):
         model = swift("DouyinLiveRoom.swift")
         baseline = baseline_source("DouyinLiveRoom.swift")
+        https_first_additions = {
+            "    private func armSourceTimeout(": (
+                ", let eventLoad = sourceLoad",
+                ",\n                  !flv || (self.sourceLoad == eventLoad && controller.loadID == eventLoad.loadID)",
+                "            if self.retryHTTP(after: .timeout, from: eventLoad) { return }\n",
+            ),
+            "        c.onError =": (
+                "            // The bridge checks the emitting player's callback epoch before invoking this closure.\n",
+                "                  let load = self.sourceLoad, load.loadID == c.loadID,\n",
+                "            if self.retryHTTP(after: .error, from: load) { return }\n",
+            ),
+        }
         for begin, end in (
             ("    private func armSourceTimeout(", "    /// 沿用当前会话之后"),
             ("        c.onError =", "        c.onEnd ="),
@@ -258,6 +270,9 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
         ):
             with self.subTest(section=begin):
                 actual = model.split(begin, 1)[1].split(end, 1)[0]
+                for addition in https_first_additions.get(begin, ()):
+                    self.assertEqual(actual.count(addition), 1, addition)
+                    actual = actual.replace(addition, "", 1)
                 if begin == "    private func tryNextSource(":
                     actual = actual.replace(", noPicture: Bool = false", "", 1)
                 self.assertEqual(actual, baseline.split(begin, 1)[1].split(end, 1)[0])
@@ -273,9 +288,13 @@ class AdaptiveQualityIntegrationTests(unittest.TestCase):
     def test_bridge_keeps_the_baseline_outside_acceptance_and_interruption_lifecycle(self):
         bridge = swift("VLCPlayerBridge.swift")
         baseline = baseline_source("VLCPlayerBridge.swift")
+        https_first_acceptance = (
+            "        // Bind the next owner before either path can assign media or begin stopping the old load.\n"
+            "        onAccepted?()\n"
+        )
+        self.assertEqual(bridge.count(https_first_acceptance), 1)
         normalize = bridge.replace(", onAccepted: (() -> Void)? = nil", "", 1).replace(
-            "            // Set the trial queue and watchdog callback before synchronous media assignment.\n"
-            "            onAccepted?()\n", "", 1)
+            https_first_acceptance, "", 1)
         # The interruption lifecycle changes have their own checks in test_live_stall_followups.py.
         # The rebased baseline already counts the retired-player release.
         normalize = normalize.replace("        // 换档/换台退下来的旧播放器也算进上游 v1.7.2 的释放计数：卡住的释放要能挡住直播预热（DYFeedLiveWarm.allowed）。\n", "", 1)
